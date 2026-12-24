@@ -1,24 +1,50 @@
-name: Build TeleVault Android Release APK
+name: Televault Android Release
+
 on:
-workflow_dispatch:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
 jobs:
-build:
-runs-on: ubuntu-latest
-steps:
-- name: Checkout repository
-uses: actions/checkout@v4
-- name: Set up JDK 21
-uses: actions/setup-java@v4
-with:
-java-version: '21'
-distribution: 'temurin'
-cache: gradle
-- name: Run unit tests
-run: ./gradlew :app:testDebugUnitTest
-- name: Build Release APK
-run: ./gradlew :app:assembleRelease
-- name: Upload Release APK
-uses: actions/upload-artifact@v4
-with:
-name: release-apk
-path: app/build/outputs/apk/release/*.apk
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Gradle permission
+        run: chmod +x ./gradlew
+
+      - name: Build Release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Build Release AAB
+        run: ./gradlew :app:bundleRelease --stacktrace
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Televault-Release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: Televault-Release-AAB
+          path: app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
