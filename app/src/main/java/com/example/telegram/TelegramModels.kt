@@ -99,7 +99,8 @@ data class TelegramMessageRecord(
 data class ChannelHistoryPage(
     val records: List<TelegramMessageRecord>,
     val rawCount: Int,
-    val oldestRawMessageId: Long?
+    val oldestRawMessageId: Long?,
+    val totalCount: Int? = null
 )
 
 sealed class TdLibUpdateEvent {

@@ -158,6 +158,7 @@ import com.example.ui.theme.NeuProgressBar
 import com.example.ui.theme.NeuSwitch
 import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.SyncProgressBanner
 import com.example.ui.theme.TeleVaultMotion
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
@@ -177,6 +178,8 @@ fun FilesScreen(
     folders: List<VirtualFolderEntity>,
     pendingUploads: List<PendingUploadEntity>,
     uploadProgressFlow: StateFlow<Map<String, Float>>? = null,
+    syncState: SyncProgressState = SyncProgressState(),
+    onRetrySync: () -> Unit = {},
     isGridView: Boolean = false,
     @Suppress("UNUSED_PARAMETER") storageUsedPercent: Int = 62,
     @Suppress("UNUSED_PARAMETER") storageDetailLabel: String? = null,
@@ -682,6 +685,13 @@ fun FilesScreen(
                 }
             }
         }
+
+        SyncProgressBanner(
+            syncState = syncState,
+            onRetrySync = onRetrySync,
+            tagPrefix = "files_sync",
+            showUpToDateConfirmation = false
+        )
 
         // Breadcrumbs & quick actions when inside a subfolder
         if (currentFolderId != null) {

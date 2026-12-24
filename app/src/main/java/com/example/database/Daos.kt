@@ -90,6 +90,9 @@ interface CloudFileDao {
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId")
     suspend fun getAllFilesForChannel(channelId: Long): List<CloudFileEntity>
 
+    @Query("SELECT MAX(telegramMessageId) FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0")
+    suspend fun getMaxMessageIdForChannel(channelId: Long): Long?
+
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
     suspend fun findBySha256(channelId: Long, sha256: String): CloudFileEntity?
 

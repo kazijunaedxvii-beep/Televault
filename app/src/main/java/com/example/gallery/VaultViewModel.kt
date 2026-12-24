@@ -710,7 +710,8 @@ class VaultViewModel @Inject constructor(
                         if (snap.selectedChannelId == null) {
                             refreshChannelsSilentOnStartup()
                         } else {
-                            if (snap.lastSyncTimestamp == 0L && allFiles.value.isEmpty()) {
+                            val selectedChannelId = snap.selectedChannelId
+                            if (!channelSyncEngine.hasCachedSyncState(selectedChannelId)) {
                                 syncChannelHistory()
                             } else {
                                 channelSyncEngine.syncIncremental()
@@ -822,11 +823,12 @@ class VaultViewModel @Inject constructor(
     }
 
     fun syncCloudSilently(reconcileIfStale: Boolean = false) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val snap = settingsRepository.getSnapshot()
-            if (authState.value !is TelegramAuthState.Ready || snap.selectedChannelId == null) return@launch
+            val selectedChannelId = snap.selectedChannelId ?: return@launch
+            if (authState.value !is TelegramAuthState.Ready) return@launch
             if (syncState.value.isSyncing) return@launch
-            val needsInitialHistory = reconcileIfStale && snap.lastSyncTimestamp == 0L && allFiles.value.isEmpty()
+            val needsInitialHistory = reconcileIfStale && !channelSyncEngine.hasCachedSyncState(selectedChannelId)
             if (needsInitialHistory) {
                 channelSyncEngine.reconstructFromChannelHistory()
             } else {

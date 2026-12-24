@@ -52,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +66,7 @@ import com.example.database.MediaItemEntity
 import com.example.database.PhotoAlbumEntity
 import com.example.gallery.UriRecoveryResult
 import com.example.gallery.ViewerImageCacheHelper
+import com.example.gallery.ViewerPaginationHelper
 import com.example.storage.DeleteMediaScope
 import com.example.storage.DownloadToGalleryOutcome
 import com.example.storage.EditedSaveMode
@@ -165,7 +167,13 @@ fun TeleVaultPhotoViewer(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val pagerPhotos = remember(photos) { photos.filter { !it.isVideo }.distinctBy { it.id } }
+    val initialDisplayMetrics = remember(context) { context.resources.displayMetrics }
+    var viewerContainerW by remember { mutableIntStateOf(initialDisplayMetrics.widthPixels) }
+    var viewerContainerH by remember { mutableIntStateOf(initialDisplayMetrics.heightPixels) }
+
+    val pagerPhotos = remember(photos) {
+        ViewerPaginationHelper.deduplicateById(photos.filter { !it.isVideo }) { it.id }
+    }
     val initialIndex = remember(initialMediaId, pagerPhotos.size) {
         pagerPhotos.indexOfFirst { it.id == initialMediaId }.coerceAtLeast(0)
     }
@@ -299,8 +307,8 @@ fun TeleVaultPhotoViewer(
         NetworkAdaptiveImagePolicy.detectNetworkTier(context)
     }
 
-    // Keep adjacent preload requests alive until pages leave the [current-1, current+1] window
-    // or the viewer exits composition (prevents cancelling Coil prefetches right after enqueue).
+    // Keep adjacent preload requests alive until pages leave the [current-2, current+2] window
+    // or the viewer exits composition, matching SubsampledPhotoCanvas cache keys identically.
     val activePreloadHandles = remember { mutableMapOf<String, Disposable>() }
     DisposableEffect(Unit) {
         onDispose {
@@ -308,25 +316,28 @@ fun TeleVaultPhotoViewer(
             activePreloadHandles.clear()
         }
     }
-    LaunchedEffect(pagerState.currentPage, pagerPhotos.size, hasAlignedInitialPage, networkTier) {
+    LaunchedEffect(
+        pagerState.currentPage,
+        pagerPhotos.size,
+        hasAlignedInitialPage,
+        networkTier,
+        viewerContainerW,
+        viewerContainerH
+    ) {
         if (!hasAlignedInitialPage || pagerPhotos.isEmpty()) return@LaunchedEffect
-        delay(40L)
-        val dm = context.resources.displayMetrics
-        val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
-        val prefetchPx = NetworkAdaptiveImagePolicy.resolveViewerTargetPx(
-            baseMaxPx = baseTargetPx,
-            tier = networkTier,
-            isZoomedOrFullRequested = false
-        )
+        val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(viewerContainerW, viewerContainerH)
         val currentIdx = pagerState.currentPage
-        val desiredIndices = listOf(currentIdx + 1, currentIdx - 1, currentIdx + 2, currentIdx - 2)
-            .filter { it in pagerPhotos.indices }
+        val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
+            currentPage = currentIdx,
+            totalCount = pagerPhotos.size,
+            radius = 2
+        )
         val desiredIds = desiredIndices.map { pagerPhotos[it].id }.toSet()
 
         val iter = activePreloadHandles.entries.iterator()
         while (iter.hasNext()) {
             val entry = iter.next()
-            if (entry.key !in desiredIds) {
+            if (entry.key !in desiredIds && !desiredIds.any { entry.key == "${it}_thumb" }) {
                 entry.value.dispose()
                 iter.remove()
             }
@@ -335,7 +346,6 @@ fun TeleVaultPhotoViewer(
         for (idx in desiredIndices) {
             currentCoroutineContext().ensureActive()
             val adj = pagerPhotos.getOrNull(idx) ?: continue
-            if (activePreloadHandles.containsKey(adj.id)) continue
             val verifiedLocal = if (onVerifyOrRecoverLocalUri != null && !adj.localUri.isNullOrBlank()) {
                 when (val recovery = onVerifyOrRecoverLocalUri(adj, false)) {
                     is UriRecoveryResult.Valid -> recovery.uriString
@@ -354,6 +364,21 @@ fun TeleVaultPhotoViewer(
                 cloudUniqueId = adj.cloudInternalId?.let { cloudUniqueIdsById[it] }
             )
             val adjUri = verifiedLocal?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val prefetchPx = NetworkAdaptiveImagePolicy.resolveViewerTargetPx(
+                baseMaxPx = baseTargetPx,
+                tier = networkTier,
+                isZoomedOrFullRequested = (adjUri != null)
+            )
+            val fullPreloadKey = ViewerImageCacheHelper.buildViewerCacheKey(baseKey, prefetchPx)
+            if (!activePreloadHandles.containsKey("${adj.id}_thumb")) {
+                val cloudThumb = adj.cloudInternalId?.let { thumbnailFilesById[it] }
+                ViewerImageCacheHelper.preloadThumbForViewer(
+                    context = context,
+                    thumbFile = cloudThumb,
+                    fullCacheKey = fullPreloadKey
+                )?.let { activePreloadHandles["${adj.id}_thumb"] = it }
+            }
+            if (activePreloadHandles.containsKey(adj.id)) continue
             val handle = if (adjUri != null) {
                 ViewerImageCacheHelper.preloadLocalOrBytePhoto(
                     context = context,
@@ -593,6 +618,12 @@ fun TeleVaultPhotoViewer(
         modifier = Modifier
             .fillMaxSize()
             .background(viewerBackdrop.copy(alpha = canvasAlpha))
+            .onSizeChanged { sz ->
+                if (sz.width > 0 && sz.height > 0) {
+                    viewerContainerW = sz.width
+                    viewerContainerH = sz.height
+                }
+            }
     ) {
         if (pagerPhotos.isEmpty()) {
             Text(
@@ -616,7 +647,8 @@ fun TeleVaultPhotoViewer(
                     .fillMaxSize()
                     .testTag("photo_viewer_pager")
             ) { pageIndex ->
-                val pageItem = pagerPhotos[pageIndex]
+                val pageItem = pagerPhotos.getOrNull(pageIndex) ?: return@HorizontalPager
+                key(pageItem.id) {
                 val retryNonce = retryNonceById[pageItem.id] ?: 0
                 val localState = localResolveStates[pageItem.id]
                 val cloudState = cloudResolveStates[pageItem.id]
@@ -798,8 +830,7 @@ fun TeleVaultPhotoViewer(
 
                 val viewerResetKey = "${pageItem.id}_${pageItem.dateModifiedSec}_${pageItem.size}_${effectiveUriForKey.orEmpty().hashCode()}_$retryNonce"
                 val isCurrentPage = pageIndex == pagerState.currentPage
-                key(pageItem.id) {
-                    SubsampledPhotoCanvas(
+                SubsampledPhotoCanvas(
                         imageData = resolvedSource,
                         localUriForRegion = verifiedLocalUri,
                         thumbnailPreviewFile = cloudThumbFile,

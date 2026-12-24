@@ -249,10 +249,12 @@ fun DeviceMediaViewerScreen(
     }
     LaunchedEffect(pagerState.currentPage, pagerItems, viewerTargetPx, hasAligned) {
         if (!hasAligned || pagerItems.isEmpty()) return@LaunchedEffect
-        delay(40L)
         val current = pagerState.currentPage
-        val desiredIndices = listOf(current + 1, current - 1, current + 2, current - 2)
-            .filter { it in pagerItems.indices }
+        val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
+            currentPage = current,
+            totalCount = pagerItems.size,
+            radius = 2
+        )
         val desiredKeys = desiredIndices.map { pagerItems[it].uniqueKey }.toSet()
 
         val iter = activePreloadHandles.entries.iterator()
@@ -481,7 +483,8 @@ fun DeviceMediaViewerScreen(
                     .fillMaxSize()
                     .testTag("device_media_viewer_pager")
             ) { pageIndex ->
-                val pageItem = pagerItems[pageIndex]
+                val pageItem = pagerItems.getOrNull(pageIndex) ?: return@HorizontalPager
+                key(pageItem.uniqueKey) {
                 val resetKey = "${pageItem.uniqueKey}_${pageItem.dateModifiedSec}_${pageItem.sizeBytes}"
 
                 Box(
@@ -600,8 +603,7 @@ fun DeviceMediaViewerScreen(
                         )
                         val isCurrentPage = pageIndex == pagerState.currentPage
 
-                        key(pageItem.uniqueKey) {
-                            com.example.viewer.SubsampledPhotoCanvas(
+                        com.example.viewer.SubsampledPhotoCanvas(
                                 imageData = resolvedUri,
                                 localUriForRegion = resolvedUri?.toString(),
                                 thumbnailPreviewData = thumbPreviewData,

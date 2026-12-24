@@ -14,15 +14,21 @@ import com.example.database.VirtualFolderEntity
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.storage.CloudMetadataCodec
 import com.example.storage.DeletedMediaTombstoneStore
+import com.example.telegram.ChannelHistoryPage
 import com.example.telegram.TdLibGateway
-import java.io.File
+import com.example.telegram.TelegramMessageRecord
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -38,6 +44,8 @@ enum class GallerySyncPhase {
 data class SyncProgressState(
     val isSyncing: Boolean = false,
     val scannedMessages: Int = 0,
+    val processedCount: Int = 0,
+    val totalCount: Int = 0,
     val recoveredFiles: Int = 0,
     val recoveredFolders: Int = 0,
     val recoveredAlbums: Int = 0,
@@ -48,7 +56,96 @@ data class SyncProgressState(
     val newItemKeys: Set<String> = emptySet(),
     val lastUpdatedMs: Long = 0L,
     val isOffline: Boolean = false
-)
+) {
+    val isIndeterminate: Boolean
+        get() = isSyncing && totalCount <= 0
+
+    val progressFraction: Float
+        get() = if (totalCount > 0) {
+            (processedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
+
+/**
+ * Pure helper utilities for incremental delta cutoffs, indeterminate-to-determinate
+ * progress transitions, and consistent status label formatting.
+ */
+object SyncProgressHelper {
+
+    fun computeDeltaCutoffMessageId(
+        dbMaxMessageId: Long?,
+        persistedChannelId: Long?,
+        persistedMessageId: Long,
+        targetChannelId: Long
+    ): Long {
+        val dbMax = (dbMaxMessageId ?: 0L).coerceAtLeast(0L)
+        val cursorMax = if (persistedChannelId == targetChannelId) {
+            persistedMessageId.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return maxOf(dbMax, cursorMax)
+    }
+
+    fun hasReachedIncrementalOverlap(
+        records: List<TelegramMessageRecord>,
+        oldestRawMessageId: Long?,
+        deltaCutoffMessageId: Long,
+        newRecordsInPage: Int,
+        pageIndex: Int
+    ): Boolean {
+        if (deltaCutoffMessageId > 0L) {
+            if (oldestRawMessageId != null && oldestRawMessageId <= deltaCutoffMessageId) {
+                return true
+            }
+            if (records.any { it.messageId in 1L..deltaCutoffMessageId }) {
+                return true
+            }
+        }
+        return pageIndex > 0 && newRecordsInPage == 0
+    }
+
+    /**
+     * Computes `(processed, total)` for UI progress bars:
+     * - Returns `total = 0` when total count is unknown (renders indeterminate progress bar).
+     * - Switches deterministically to `processed / total` as soon as total is known.
+     */
+    fun computeProgressCounts(
+        processed: Int,
+        reportedTotal: Int?,
+        existingCount: Int,
+        isIncremental: Boolean,
+        overlapReached: Boolean
+    ): Pair<Int, Int> {
+        val safeProcessed = processed.coerceAtLeast(0)
+        if (overlapReached) {
+            return if (safeProcessed > 0) safeProcessed to safeProcessed else 0 to 0
+        }
+        val known = reportedTotal?.takeIf { it > 0 } ?: return safeProcessed to 0
+        return if (!isIncremental || existingCount <= 0) {
+            val total = maxOf(known, safeProcessed)
+            safeProcessed.coerceIn(0, total) to total
+        } else if (known > existingCount) {
+            val deltaTarget = maxOf(known - existingCount, safeProcessed)
+            safeProcessed.coerceIn(0, deltaTarget) to deltaTarget
+        } else {
+            // Incremental delta when reported total includes existing channel items:
+            // stay indeterminate until overlap confirms exact delta count.
+            safeProcessed to 0
+        }
+    }
+
+    fun formatSyncLabel(state: SyncProgressState): String {
+        return if (state.totalCount > 0) {
+            val clamped = state.processedCount.coerceIn(0, state.totalCount)
+            "Syncing $clamped / ${state.totalCount}..."
+        } else {
+            "Checking for new files"
+        }
+    }
+}
 
 /**
  * Pure multi-device conflict detector ensuring that simultaneous edits or conflicting files at the
@@ -75,7 +172,7 @@ object SyncConflictResolver {
                 !first.sha256Hash.equals(file.sha256Hash, ignoreCase = true)
             ) {
                 conflictingIds[first.internalId] = "Multi-device conflict: original retained (#${first.telegramMessageId})"
-                conflictingIds[file.internalId] = "Multi-device conflict: newer edit kept alongside original (#${file.telegramMessageId})"
+                conflictingIds[file.internalId] = "Multi-device conflict: newer edit kept alongside original (#${first.telegramMessageId})"
             }
         }
 
@@ -119,6 +216,12 @@ object SyncConflictResolver {
  * Reconstructs & continuously synchronizes the cloud index (files, nested folders, albums,
  * favorites, recycle bin, vault state, and multi-device conflict preservation) from Telegram
  * private channel history.
+ *
+ * Sync invariants:
+ * - Room cache renders immediately on startup/reopen; remote sync runs in background on [Dispatchers.IO].
+ * - Pipelines page fetches concurrently while parsing and emitting partial batches into Room so files
+ *   appear progressively instead of waiting for full history traversal.
+ * - Uses persisted message ID cursors to short-circuit incremental delta syncs cleanly.
  */
 @Singleton
 class ChannelSyncEngine @Inject constructor(
@@ -140,7 +243,12 @@ class ChannelSyncEngine @Inject constructor(
                 val channelId = channelIdOverride ?: settingsRepository.getSnapshot().selectedChannelId
                     ?: return@withContext Result.failure(IllegalStateException("No Telegram storage channel selected."))
 
-                _syncState.value = SyncProgressState(isSyncing = true)
+                _syncState.value = SyncProgressState(
+                    isSyncing = true,
+                    phase = GallerySyncPhase.CHECKING,
+                    processedCount = 0,
+                    totalCount = 0
+                )
 
                 val existingFiles = cloudFileDao.getAllFilesForChannel(channelId)
                 // Coalesce any pre-existing duplicate rows sharing the same telegramMessageId cleanly
@@ -151,7 +259,6 @@ class ChannelSyncEngine @Inject constructor(
                     if (current == null) {
                         existingByMessageId[entry.telegramMessageId] = entry
                     } else {
-                        // Prefer entry with cached path or richer metadata
                         val keepNew = current.localCachedPath == null && entry.localCachedPath != null
                         if (keepNew) {
                             duplicateOldIds.add(current.internalId)
@@ -164,7 +271,9 @@ class ChannelSyncEngine @Inject constructor(
                 if (duplicateOldIds.isNotEmpty()) {
                     cloudFileDao.deleteByIds(duplicateOldIds)
                 }
-                val existingByInternalId = existingByMessageId.values.associateBy { it.internalId }
+                val existingByInternalId = existingByMessageId.values.associateByTo(mutableMapOf()) { it.internalId }
+                val existingFoldersById = virtualFolderDao.getAllFolders().associateByTo(mutableMapOf()) { it.folderId }
+                val existingAlbumsById = photoAlbumDao.getAllAlbums().associateByTo(mutableMapOf()) { it.albumId }
 
                 val recoveredFiles = mutableListOf<CloudFileEntity>()
                 val batchIdOwners = mutableMapOf<String, Pair<Long, Long>>()
@@ -174,169 +283,160 @@ class ChannelSyncEngine @Inject constructor(
 
                 var fromMessageId = 0L
                 var totalScanned = 0
+                var maxSeenMessageId = 0L
+                var knownTotalMessages: Int? = null
                 val seenMessageIds = mutableSetOf<Long>()
 
                 tdLibGateway.openChat(channelId)
                 try {
-                    while (true) {
-                        val pageResult = tdLibGateway.getChatHistoryPage(
-                            chatId = channelId,
-                            fromMessageId = fromMessageId,
-                            limit = 100
-                        )
-                        val page = pageResult.getOrElse { err ->
-                            val failed = _syncState.value.copy(isSyncing = false, errorMessage = err.message)
-                            _syncState.value = failed
-                            return@withContext Result.failure(err)
+                    coroutineScope {
+                        var currentDeferred: Deferred<Result<ChannelHistoryPage>> = async(Dispatchers.IO) {
+                            tdLibGateway.getChatHistoryPage(
+                                chatId = channelId,
+                                fromMessageId = fromMessageId,
+                                limit = FULL_SYNC_PAGE_SIZE
+                            )
                         }
 
-                        if (page.rawCount == 0) break
-
-                        for (msg in page.records) {
-                            if (!seenMessageIds.add(msg.messageId)) continue
-                            totalScanned++
-
-                            val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(msg.caption)
-                            if (indexSnapshot != null) {
-                                if (msg.messageId >= latestIndexSnapshotMsgId) {
-                                    latestIndexSnapshotMsgId = msg.messageId
-                                    latestFolders = indexSnapshot.folders.map {
-                                        VirtualFolderEntity(
-                                            folderId = it.folderId,
-                                            name = it.name,
-                                            parentFolderId = it.parentFolderId,
-                                            createdAt = it.createdAt,
-                                            colorHex = it.colorHex,
-                                            telegramIndexMessageId = msg.messageId
-                                        )
-                                    }
-                                    latestAlbums = indexSnapshot.albums.map {
-                                        PhotoAlbumEntity(
-                                            albumId = it.albumId,
-                                            name = it.name,
-                                            coverFileId = it.coverFileId,
-                                            createdAt = it.createdAt,
-                                            telegramIndexMessageId = msg.messageId,
-                                            isHidden = it.isHidden
-                                        )
-                                    }
-                                }
-                                continue
-                            }
-
-                            if (msg.isSending || (msg.fileId == null && msg.remoteFileId.isNullOrBlank())) continue
-
-                            val meta = CloudMetadataCodec.decodeFileCaption(msg.caption)
-                            val existing = existingByMessageId[msg.messageId]
-                                ?: meta?.internalId?.let { candidateId ->
-                                    existingByInternalId[candidateId]?.takeIf {
-                                        it.telegramChannelId == channelId && it.telegramMessageId == msg.messageId
-                                    }
-                                }
-
-                            val internalId = MediaIdentityUtils.resolveUniqueInternalId(
-                                preferredId = meta?.internalId ?: existing?.internalId,
-                                channelId = channelId,
-                                messageId = msg.messageId,
-                                existingOwner = (meta?.internalId ?: existing?.internalId)?.let { existingByInternalId[it] },
-                                inBatchIds = batchIdOwners
-                            )
-                            val isTombstoned = tombstoneStore.isCloudDeleted(internalId, channelId, msg.messageId)
-                            if (isTombstoned && existing?.isDeleted != true) {
-                                continue
-                            }
-                            batchIdOwners[internalId] = channelId to msg.messageId
-
-                            val resolvedName = meta?.originalFilename
-                                ?: msg.fileName?.takeIf { it.isNotBlank() }
-                                ?: existing?.originalFilename
-                                ?: "file_${msg.messageId}"
-                            val resolvedMime = com.example.core.util.CloudHiddenFilter.inferMimeType(
-                                mimeType = meta?.mimeType ?: msg.mimeType ?: existing?.mimeType,
-                                fileName = resolvedName
-                            )
-                            val resolvedSize = listOfNotNull(
-                                meta?.fileSize?.takeIf { it > 0L },
-                                msg.fileSize.takeIf { it > 0L },
-                                existing?.fileSize?.takeIf { it > 0L }
-                            ).firstOrNull() ?: 0L
-                            val resolvedSha = meta?.sha256Hash ?: existing?.sha256Hash.orEmpty()
-                            val resolvedVersion = meta?.versionNumber ?: existing?.versionNumber ?: 1
-                            val contentChanged = existing != null && MediaIdentityUtils.hasContentIdentityChanged(
-                                old = existing,
-                                newSize = resolvedSize,
-                                newSha256 = resolvedSha,
-                                newVersion = resolvedVersion,
-                                newMessageId = msg.messageId
-                            )
-                            if (contentChanged) {
-                                existing?.localCachedPath?.let { runCatching { File(it).delete() } }
-                                existing?.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
-                            }
-                            val retainedCachePath = if (contentChanged) null else existing?.localCachedPath
-                            val retainedThumbPath = if (contentChanged) null else existing?.thumbnailLocalPath
-
-                            recoveredFiles.add(
-                                CloudFileEntity(
-                                    internalId = internalId,
-                                    telegramChannelId = channelId,
-                                    telegramMessageId = msg.messageId,
-                                    telegramFileId = msg.fileId ?: existing?.telegramFileId,
-                                    telegramRemoteFileId = msg.remoteFileId ?: existing?.telegramRemoteFileId,
-                                    originalFilename = resolvedName,
-                                    mimeType = resolvedMime,
-                                    fileSize = resolvedSize,
-                                    sha256Hash = resolvedSha,
-                                    uploadTimestamp = meta?.uploadTimestamp ?: (msg.dateEpochSeconds * 1000L),
-                                    folderId = meta?.folderId ?: existing?.folderId,
-                                    relativePath = meta?.relativePath ?: existing?.relativePath,
-                                    albumId = meta?.albumId ?: existing?.albumId,
-                                    thumbnailLocalPath = retainedThumbPath,
-                                    thumbnailFileId = msg.thumbnailFileId ?: existing?.thumbnailFileId,
-                                    thumbnailRemoteFileId = msg.thumbnailRemoteFileId ?: existing?.thumbnailRemoteFileId,
-                                    localCachedPath = retainedCachePath,
-                                    isOfflinePinned = existing?.isOfflinePinned ?: false,
-                                    mediaWidth = meta?.mediaWidth ?: msg.width.takeIf { it > 0 } ?: existing?.mediaWidth ?: 0,
-                                    mediaHeight = meta?.mediaHeight ?: msg.height.takeIf { it > 0 } ?: existing?.mediaHeight ?: 0,
-                                    durationSeconds = meta?.durationSeconds ?: msg.durationSeconds.takeIf { it > 0 } ?: existing?.durationSeconds ?: 0,
-                                    syncStatus = SyncStatus.SYNCED.name,
-                                    isFavorite = meta?.isFavorite ?: existing?.isFavorite ?: false,
-                                    lastViewedAt = existing?.lastViewedAt ?: 0L,
-                                    isDeleted = (meta?.isDeleted == true) || (existing?.isDeleted == true) || isTombstoned,
-                                    deletedAt = existing?.deletedAt ?: meta?.deletedAt
-                                        ?: if (isTombstoned) System.currentTimeMillis() else null,
-                                    isVaultLocked = meta?.isVaultLocked ?: existing?.isVaultLocked ?: false,
-                                    isClientEncrypted = meta?.isClientEncrypted ?: existing?.isClientEncrypted ?: false,
-                                    ocrText = existing?.ocrText,
-                                    aiLabels = meta?.aiLabels ?: existing?.aiLabels,
-                                    exifSummary = MediaViewerMetadataHelper.appendCapturedTimestampIfMissing(
-                                        existing?.exifSummary,
-                                        meta?.capturedTimestamp ?: 0L
-                                    ),
-                                    versionNumber = resolvedVersion,
-                                    conflictNote = existing?.conflictNote
+                        while (true) {
+                            val page = currentDeferred.await().getOrElse { err ->
+                                val offline = isLikelyOfflineError(err)
+                                val failed = _syncState.value.copy(
+                                    isSyncing = false,
+                                    phase = GallerySyncPhase.ERROR,
+                                    errorMessage = if (offline) "Offline • Showing saved gallery" else err.message,
+                                    isOffline = offline
                                 )
+                                _syncState.value = failed
+                                return@coroutineScope Result.failure<Unit>(err)
+                            }
+
+                            if (page.totalCount != null && page.totalCount > 0) {
+                                knownTotalMessages = maxOf(knownTotalMessages ?: 0, page.totalCount)
+                            }
+                            if (page.rawCount == 0) {
+                                break
+                            }
+
+                            val oldestId = page.oldestRawMessageId
+                            val canFetchNext = oldestId != null && oldestId != fromMessageId
+                            val nextDeferred: Deferred<Result<ChannelHistoryPage>>? = if (canFetchNext) {
+                                fromMessageId = oldestId
+                                async(Dispatchers.IO) {
+                                    tdLibGateway.getChatHistoryPage(
+                                        chatId = channelId,
+                                        fromMessageId = oldestId,
+                                        limit = FULL_SYNC_PAGE_SIZE
+                                    )
+                                }
+                            } else {
+                                null
+                            }
+
+                            val pageBatchEntities = ArrayList<CloudFileEntity>(page.records.size)
+                            for (msg in page.records) {
+                                if (!seenMessageIds.add(msg.messageId)) continue
+                                totalScanned++
+                                if (msg.messageId > maxSeenMessageId) {
+                                    maxSeenMessageId = msg.messageId
+                                }
+
+                                val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(msg.caption)
+                                if (indexSnapshot != null) {
+                                    if (msg.messageId >= latestIndexSnapshotMsgId) {
+                                        latestIndexSnapshotMsgId = msg.messageId
+                                        latestFolders = indexSnapshot.folders.map {
+                                            VirtualFolderEntity(
+                                                folderId = it.folderId,
+                                                name = it.name,
+                                                parentFolderId = it.parentFolderId,
+                                                createdAt = it.createdAt,
+                                                colorHex = it.colorHex,
+                                                telegramIndexMessageId = msg.messageId
+                                            )
+                                        }
+                                        latestAlbums = indexSnapshot.albums.map {
+                                            PhotoAlbumEntity(
+                                                albumId = it.albumId,
+                                                name = it.name,
+                                                coverFileId = it.coverFileId,
+                                                createdAt = it.createdAt,
+                                                telegramIndexMessageId = msg.messageId,
+                                                isHidden = it.isHidden
+                                            )
+                                        }
+                                        // Emit new folders/albums progressively as soon as snapshot arrives
+                                        val changedFolders = latestFolders.filter { existingFoldersById[it.folderId] != it }
+                                        if (changedFolders.isNotEmpty()) {
+                                            virtualFolderDao.upsertAll(changedFolders)
+                                            changedFolders.forEach { existingFoldersById[it.folderId] = it }
+                                        }
+                                        val changedAlbums = latestAlbums.filter { existingAlbumsById[it.albumId] != it }
+                                        if (changedAlbums.isNotEmpty()) {
+                                            photoAlbumDao.upsertAll(changedAlbums)
+                                            changedAlbums.forEach { existingAlbumsById[it.albumId] = it }
+                                        }
+                                    }
+                                    continue
+                                }
+
+                                if (msg.isSending || (msg.fileId == null && msg.remoteFileId.isNullOrBlank())) continue
+
+                                val entity = mapMessageToEntity(
+                                    msg = msg,
+                                    channelId = channelId,
+                                    existing = existingByMessageId[msg.messageId]
+                                        ?: CloudMetadataCodec.decodeFileCaption(msg.caption)?.internalId?.let { candidateId ->
+                                            existingByInternalId[candidateId]?.takeIf {
+                                                it.telegramChannelId == channelId && it.telegramMessageId == msg.messageId
+                                            }
+                                        },
+                                    existingByInternalId = existingByInternalId,
+                                    batchIdOwners = batchIdOwners
+                                ) ?: continue
+
+                                batchIdOwners[entity.internalId] = channelId to msg.messageId
+                                recoveredFiles.add(entity)
+                                pageBatchEntities.add(entity)
+                            }
+
+                            // Progressive batch emit: write changed items from this batch immediately so UI shows files right away
+                            val changedBatch = pageBatchEntities.filter { existingByInternalId[it.internalId] != it }
+                            if (changedBatch.isNotEmpty()) {
+                                cloudFileDao.upsertAll(changedBatch)
+                                changedBatch.forEach { existingByInternalId[it.internalId] = it }
+                            }
+
+                            val (processed, total) = SyncProgressHelper.computeProgressCounts(
+                                processed = totalScanned,
+                                reportedTotal = knownTotalMessages,
+                                existingCount = 0,
+                                isIncremental = false,
+                                overlapReached = nextDeferred == null
                             )
+                            _syncState.value = SyncProgressState(
+                                isSyncing = true,
+                                phase = GallerySyncPhase.CHECKING,
+                                scannedMessages = totalScanned,
+                                processedCount = processed,
+                                totalCount = total,
+                                recoveredFiles = recoveredFiles.size,
+                                recoveredFolders = latestFolders.size,
+                                recoveredAlbums = latestAlbums.size
+                            )
+
+                            if (nextDeferred == null) break
+                            currentDeferred = nextDeferred
                         }
-
-                        // Always paginate using oldestRawMessageId so service/non-media messages never stop scanning early
-                        val oldestId = page.oldestRawMessageId ?: break
-                        if (oldestId == fromMessageId) break
-                        fromMessageId = oldestId
-
-                        _syncState.value = SyncProgressState(
-                            isSyncing = true,
-                            scannedMessages = totalScanned,
-                            recoveredFiles = recoveredFiles.size,
-                            recoveredFolders = latestFolders.size,
-                            recoveredAlbums = latestAlbums.size
-                        )
+                        Result.success(Unit)
+                    }.getOrElse { err ->
+                        return@withContext Result.failure(err)
                     }
                 } finally {
                     tdLibGateway.closeChat(channelId)
                 }
 
-                // Reconcile folders & albums
+                // Reconcile folders & albums cleanly at end of full reconstruction
                 if (latestIndexSnapshotMsgId > 0L) {
                     virtualFolderDao.clearAll()
                     photoAlbumDao.clearAll()
@@ -401,20 +501,30 @@ class ChannelSyncEngine @Inject constructor(
                     cloudFileDao.deleteByIds(deletedRemotelyIds)
                     backupTrackedFileDao.clearCloudLinksForDeleted(deletedRemotelyIds)
                 }
-                if (resolvedFiles.isNotEmpty()) {
-                    cloudFileDao.upsertAll(resolvedFiles)
+                val finalDiffs = resolvedFiles.filter { existingByInternalId[it.internalId] != it }
+                if (finalDiffs.isNotEmpty()) {
+                    cloudFileDao.upsertAll(finalDiffs)
                 }
 
-                settingsRepository.setLastSyncTimestamp(System.currentTimeMillis())
+                val nowMs = System.currentTimeMillis()
+                settingsRepository.setLastSyncCursor(
+                    channelId = channelId,
+                    latestMessageId = maxSeenMessageId,
+                    timestamp = nowMs
+                )
 
                 val finalState = SyncProgressState(
                     isSyncing = false,
+                    phase = GallerySyncPhase.UP_TO_DATE,
                     scannedMessages = totalScanned,
+                    processedCount = totalScanned,
+                    totalCount = totalScanned,
                     recoveredFiles = resolvedFiles.size,
                     recoveredFolders = latestFolders.size,
                     recoveredAlbums = latestAlbums.size,
                     conflictsDetected = conflictsCount,
-                    errorMessage = null
+                    errorMessage = null,
+                    lastUpdatedMs = nowMs
                 )
                 _syncState.value = finalState
                 Result.success(finalState)
@@ -438,24 +548,50 @@ class ChannelSyncEngine @Inject constructor(
     }
 
     /**
-     * Foreground incremental sync paginating recent channel messages until catching up with local DB
-     * so newly uploaded items from any device always appear without duplicates.
+     * Checks persistent Room + cursor state on [Dispatchers.IO] so cold starts with cached files
+     * never misclassify a warm cache as empty before Compose subscribes to UI flows.
+     */
+    suspend fun hasCachedSyncState(channelId: Long): Boolean = withContext(Dispatchers.IO) {
+        val snap = settingsRepository.getSnapshot()
+        if (snap.lastSyncTimestamp > 0L) return@withContext true
+        if (snap.lastSyncedChannelId == channelId && snap.lastSyncedMessageId > 0L) return@withContext true
+        (cloudFileDao.getMaxMessageIdForChannel(channelId) ?: 0L) > 0L
+    }
+
+    /**
+     * Foreground incremental delta sync:
+     * - Starts with Room cache already visible, then fetches only newer messages above the stored
+     *   [SyncProgressHelper.computeDeltaCutoffMessageId] cursor on [Dispatchers.IO].
+     * - Emits changed batches directly to Room after each page so files appear progressively.
+     * - Updates deterministic `(processedCount / totalCount)` progress once total is known and hides
+     *   the indicator on completion.
      */
     suspend fun syncIncremental(): Result<SyncProgressState> = syncMutex.withLock {
         withContext(Dispatchers.IO) {
-            val channelId = settingsRepository.getSnapshot().selectedChannelId
+            val snap = settingsRepository.getSnapshot()
+            val channelId = snap.selectedChannelId
                 ?: return@withContext Result.success(_syncState.value)
 
             _syncState.value = _syncState.value.copy(
                 isSyncing = true,
                 phase = GallerySyncPhase.CHECKING,
+                processedCount = 0,
+                totalCount = 0,
+                scannedMessages = 0,
                 errorMessage = null,
                 isOffline = false
             )
 
             val existing = cloudFileDao.getAllFilesForChannel(channelId)
             val existingByMsg = existing.associateBy { it.telegramMessageId }
-            val existingById = existing.associateBy { it.internalId }
+            val existingById = existing.associateByTo(mutableMapOf()) { it.internalId }
+            val deltaCutoffMsgId = SyncProgressHelper.computeDeltaCutoffMessageId(
+                dbMaxMessageId = cloudFileDao.getMaxMessageIdForChannel(channelId)
+                    ?: existing.maxOfOrNull { it.telegramMessageId },
+                persistedChannelId = snap.lastSyncedChannelId,
+                persistedMessageId = snap.lastSyncedMessageId,
+                targetChannelId = channelId
+            )
             val existingFoldersById = virtualFolderDao.getAllFolders().associateByTo(mutableMapOf()) { it.folderId }
             val existingAlbumsById = photoAlbumDao.getAllAlbums().associateByTo(mutableMapOf()) { it.albumId }
             val merged = mutableListOf<CloudFileEntity>()
@@ -463,24 +599,39 @@ class ChannelSyncEngine @Inject constructor(
             val batchIdOwners = mutableMapOf<String, Pair<Long, Long>>()
             val seenIds = mutableSetOf<Long>()
             var fromMessageId = 0L
+            var maxSeenMessageId = deltaCutoffMsgId
+            var knownReportedTotal: Int? = null
+            var anyBatchWritten = false
 
-            for (pageIdx in 0 until 5) {
-                val page = tdLibGateway.getChatHistoryPage(chatId = channelId, fromMessageId = fromMessageId, limit = 50)
-                    .getOrElse { err ->
-                        val offline = isLikelyOfflineError(err)
-                        _syncState.value = _syncState.value.copy(
-                            isSyncing = false,
-                            phase = GallerySyncPhase.ERROR,
-                            errorMessage = if (offline) "Offline • Showing saved gallery" else (err.message ?: "Sync failed"),
-                            isOffline = offline
-                        )
-                        return@withContext Result.failure(err)
-                    }
+            for (pageIdx in 0 until INCREMENTAL_MAX_PAGES) {
+                val page = tdLibGateway.getChatHistoryPage(
+                    chatId = channelId,
+                    fromMessageId = fromMessageId,
+                    limit = INCREMENTAL_PAGE_SIZE
+                ).getOrElse { err ->
+                    val offline = isLikelyOfflineError(err)
+                    _syncState.value = _syncState.value.copy(
+                        isSyncing = false,
+                        phase = GallerySyncPhase.ERROR,
+                        errorMessage = if (offline) "Offline • Showing saved gallery" else (err.message ?: "Sync failed"),
+                        isOffline = offline
+                    )
+                    return@withContext Result.failure(err)
+                }
+
+                if (page.totalCount != null && page.totalCount > 0) {
+                    knownReportedTotal = maxOf(knownReportedTotal ?: 0, page.totalCount)
+                }
                 if (page.rawCount == 0) break
 
                 var newRecordsInPage = 0
+                val pageEntities = ArrayList<CloudFileEntity>(page.records.size)
                 for (msg in page.records) {
                     if (!seenIds.add(msg.messageId)) continue
+                    if (msg.messageId > maxSeenMessageId) {
+                        maxSeenMessageId = msg.messageId
+                    }
+
                     val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(msg.caption)
                     if (indexSnapshot != null) {
                         val changedFolders = indexSnapshot.folders.map {
@@ -499,115 +650,89 @@ class ChannelSyncEngine @Inject constructor(
                         }
                         continue
                     }
+
                     if (msg.isSending || (msg.fileId == null && msg.remoteFileId.isNullOrBlank())) continue
-                    val meta = CloudMetadataCodec.decodeFileCaption(msg.caption)
                     val prev = existingByMsg[msg.messageId]
                     if (prev == null) newRecordsInPage++
 
-                    val candidateId = meta?.internalId ?: prev?.internalId
-                    val internalId = MediaIdentityUtils.resolveUniqueInternalId(
-                        preferredId = candidateId,
+                    val entity = mapMessageToEntity(
+                        msg = msg,
                         channelId = channelId,
-                        messageId = msg.messageId,
-                        existingOwner = candidateId?.let { existingById[it] },
-                        inBatchIds = batchIdOwners
-                    )
-                    val isTombstoned = tombstoneStore.isCloudDeleted(internalId, channelId, msg.messageId)
-                    if (isTombstoned && prev?.isDeleted != true) {
-                        continue
-                    }
+                        existing = prev,
+                        existingByInternalId = existingById,
+                        batchIdOwners = batchIdOwners
+                    ) ?: continue
+
                     if (prev == null) {
-                        newCloudKeys.add("cloud_$internalId")
+                        newCloudKeys.add("cloud_${entity.internalId}")
                     }
-                    batchIdOwners[internalId] = channelId to msg.messageId
-
-                    val resolvedName = meta?.originalFilename
-                        ?: msg.fileName?.takeIf { it.isNotBlank() }
-                        ?: prev?.originalFilename
-                        ?: "file_${msg.messageId}"
-                    val resolvedMime = com.example.core.util.CloudHiddenFilter.inferMimeType(
-                        mimeType = meta?.mimeType ?: msg.mimeType ?: prev?.mimeType,
-                        fileName = resolvedName
-                    )
-                    val resolvedSize = listOfNotNull(
-                        meta?.fileSize?.takeIf { it > 0L },
-                        msg.fileSize.takeIf { it > 0L },
-                        prev?.fileSize?.takeIf { it > 0L }
-                    ).firstOrNull() ?: 0L
-                    val resolvedSha = meta?.sha256Hash ?: prev?.sha256Hash.orEmpty()
-                    val resolvedVersion = meta?.versionNumber ?: prev?.versionNumber ?: 1
-                    val contentChanged = prev != null && MediaIdentityUtils.hasContentIdentityChanged(
-                        old = prev,
-                        newSize = resolvedSize,
-                        newSha256 = resolvedSha,
-                        newVersion = resolvedVersion,
-                        newMessageId = msg.messageId
-                    )
-                    if (contentChanged) {
-                        prev?.localCachedPath?.let { runCatching { File(it).delete() } }
-                        prev?.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
-                    }
-                    val retainedCachePath = if (contentChanged) null else prev?.localCachedPath
-                    val retainedThumbPath = if (contentChanged) null else prev?.thumbnailLocalPath
-
-                    merged.add(
-                        CloudFileEntity(
-                            internalId = internalId,
-                            telegramChannelId = channelId,
-                            telegramMessageId = msg.messageId,
-                            telegramFileId = msg.fileId ?: prev?.telegramFileId,
-                            telegramRemoteFileId = msg.remoteFileId ?: prev?.telegramRemoteFileId,
-                            originalFilename = resolvedName,
-                            mimeType = resolvedMime,
-                            fileSize = resolvedSize,
-                            sha256Hash = resolvedSha,
-                            uploadTimestamp = meta?.uploadTimestamp ?: prev?.uploadTimestamp ?: (msg.dateEpochSeconds * 1000L),
-                            folderId = meta?.folderId ?: prev?.folderId,
-                            relativePath = meta?.relativePath ?: prev?.relativePath,
-                            albumId = meta?.albumId ?: prev?.albumId,
-                            thumbnailLocalPath = retainedThumbPath,
-                            thumbnailFileId = msg.thumbnailFileId ?: prev?.thumbnailFileId,
-                            thumbnailRemoteFileId = msg.thumbnailRemoteFileId ?: prev?.thumbnailRemoteFileId,
-                            localCachedPath = retainedCachePath,
-                            isOfflinePinned = prev?.isOfflinePinned ?: false,
-                            mediaWidth = meta?.mediaWidth ?: msg.width.takeIf { it > 0 } ?: prev?.mediaWidth ?: 0,
-                            mediaHeight = meta?.mediaHeight ?: msg.height.takeIf { it > 0 } ?: prev?.mediaHeight ?: 0,
-                            durationSeconds = meta?.durationSeconds ?: msg.durationSeconds.takeIf { it > 0 } ?: prev?.durationSeconds ?: 0,
-                            syncStatus = SyncStatus.SYNCED.name,
-                            isFavorite = meta?.isFavorite ?: prev?.isFavorite ?: false,
-                            lastViewedAt = prev?.lastViewedAt ?: 0L,
-                            isDeleted = (meta?.isDeleted == true) || (prev?.isDeleted == true) || isTombstoned,
-                            deletedAt = prev?.deletedAt ?: meta?.deletedAt
-                                ?: if (isTombstoned) System.currentTimeMillis() else null,
-                            isVaultLocked = meta?.isVaultLocked ?: prev?.isVaultLocked ?: false,
-                            isClientEncrypted = meta?.isClientEncrypted ?: prev?.isClientEncrypted ?: false,
-                            ocrText = prev?.ocrText,
-                            aiLabels = meta?.aiLabels ?: prev?.aiLabels,
-                            exifSummary = MediaViewerMetadataHelper.appendCapturedTimestampIfMissing(
-                                prev?.exifSummary,
-                                meta?.capturedTimestamp ?: 0L
-                            ),
-                            versionNumber = resolvedVersion,
-                            conflictNote = prev?.conflictNote
-                        )
-                    )
+                    batchIdOwners[entity.internalId] = channelId to msg.messageId
+                    merged.add(entity)
+                    pageEntities.add(entity)
                 }
 
-                // Stop paging incrementally once we've overlapped with existing records on an earlier page
-                if (pageIdx > 0 && newRecordsInPage == 0) break
+                // Progressive UI emission: emit changed items from this page immediately
+                val batchChanged = SyncConflictResolver.computeChangedEntities(
+                    existing = existingById.values.toList(),
+                    merged = pageEntities
+                )
+                if (batchChanged.isNotEmpty()) {
+                    cloudFileDao.upsertAll(batchChanged)
+                    batchChanged.forEach { existingById[it.internalId] = it }
+                    anyBatchWritten = true
+                }
+
+                val overlapReached = SyncProgressHelper.hasReachedIncrementalOverlap(
+                    records = page.records,
+                    oldestRawMessageId = page.oldestRawMessageId,
+                    deltaCutoffMessageId = deltaCutoffMsgId,
+                    newRecordsInPage = newRecordsInPage,
+                    pageIndex = pageIdx
+                )
+
+                val (processed, total) = SyncProgressHelper.computeProgressCounts(
+                    processed = seenIds.size,
+                    reportedTotal = knownReportedTotal,
+                    existingCount = existing.size,
+                    isIncremental = true,
+                    overlapReached = overlapReached
+                )
+
+                _syncState.value = _syncState.value.copy(
+                    isSyncing = true,
+                    phase = GallerySyncPhase.CHECKING,
+                    scannedMessages = seenIds.size,
+                    processedCount = processed,
+                    totalCount = total,
+                    newItemsCount = newCloudKeys.size
+                )
+
+                if (overlapReached) break
                 val oldestId = page.oldestRawMessageId ?: break
                 if (oldestId == fromMessageId) break
                 fromMessageId = oldestId
             }
 
-            val changedEntities = SyncConflictResolver.computeChangedEntities(
-                existing = existing,
-                merged = merged
-            )
+            // Final conflict reconciliation pass across all accumulated entities if anything changed
+            val finalChanges = if (merged.isNotEmpty()) {
+                SyncConflictResolver.computeChangedEntities(
+                    existing = existingById.values.toList(),
+                    merged = merged
+                )
+            } else {
+                emptyList()
+            }
             val nowMs = System.currentTimeMillis()
-            if (changedEntities.isNotEmpty()) {
-                cloudFileDao.upsertAll(changedEntities)
-                settingsRepository.setLastSyncTimestamp(nowMs)
+            if (finalChanges.isNotEmpty()) {
+                cloudFileDao.upsertAll(finalChanges)
+                anyBatchWritten = true
+            }
+            if (anyBatchWritten || maxSeenMessageId > deltaCutoffMsgId || snap.lastSyncTimestamp == 0L) {
+                settingsRepository.setLastSyncCursor(
+                    channelId = channelId,
+                    latestMessageId = maxSeenMessageId,
+                    timestamp = nowMs
+                )
             }
             val updatedNewKeys = if (newCloudKeys.isNotEmpty()) {
                 _syncState.value.newItemKeys + newCloudKeys
@@ -620,6 +745,8 @@ class ChannelSyncEngine @Inject constructor(
                 errorMessage = null,
                 isOffline = false,
                 scannedMessages = seenIds.size,
+                processedCount = seenIds.size,
+                totalCount = seenIds.size,
                 newItemsCount = newCloudKeys.size,
                 newItemKeys = updatedNewKeys,
                 lastUpdatedMs = nowMs
@@ -628,5 +755,102 @@ class ChannelSyncEngine @Inject constructor(
 
             Result.success(completedState)
         }
+    }
+
+    private fun mapMessageToEntity(
+        msg: TelegramMessageRecord,
+        channelId: Long,
+        existing: CloudFileEntity?,
+        existingByInternalId: Map<String, CloudFileEntity>,
+        batchIdOwners: Map<String, Pair<Long, Long>>
+    ): CloudFileEntity? {
+        val meta = CloudMetadataCodec.decodeFileCaption(msg.caption)
+        val candidateId = meta?.internalId ?: existing?.internalId
+        val internalId = MediaIdentityUtils.resolveUniqueInternalId(
+            preferredId = candidateId,
+            channelId = channelId,
+            messageId = msg.messageId,
+            existingOwner = candidateId?.let { existingByInternalId[it] },
+            inBatchIds = batchIdOwners
+        )
+        val isTombstoned = tombstoneStore.isCloudDeleted(internalId, channelId, msg.messageId)
+        if (isTombstoned && existing?.isDeleted != true) {
+            return null
+        }
+
+        val resolvedName = meta?.originalFilename
+            ?: msg.fileName?.takeIf { it.isNotBlank() }
+            ?: existing?.originalFilename
+            ?: "file_${msg.messageId}"
+        val resolvedMime = com.example.core.util.CloudHiddenFilter.inferMimeType(
+            mimeType = meta?.mimeType ?: msg.mimeType ?: existing?.mimeType,
+            fileName = resolvedName
+        )
+        val resolvedSize = listOfNotNull(
+            meta?.fileSize?.takeIf { it > 0L },
+            msg.fileSize.takeIf { it > 0L },
+            existing?.fileSize?.takeIf { it > 0L }
+        ).firstOrNull() ?: 0L
+        val resolvedSha = meta?.sha256Hash ?: existing?.sha256Hash.orEmpty()
+        val resolvedVersion = meta?.versionNumber ?: existing?.versionNumber ?: 1
+        val contentChanged = existing != null && MediaIdentityUtils.hasContentIdentityChanged(
+            old = existing,
+            newSize = resolvedSize,
+            newSha256 = resolvedSha,
+            newVersion = resolvedVersion,
+            newMessageId = msg.messageId
+        )
+        if (contentChanged) {
+            existing?.localCachedPath?.let { runCatching { File(it).delete() } }
+            existing?.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+        }
+        val retainedCachePath = if (contentChanged) null else existing?.localCachedPath
+        val retainedThumbPath = if (contentChanged) null else existing?.thumbnailLocalPath
+
+        return CloudFileEntity(
+            internalId = internalId,
+            telegramChannelId = channelId,
+            telegramMessageId = msg.messageId,
+            telegramFileId = msg.fileId ?: existing?.telegramFileId,
+            telegramRemoteFileId = msg.remoteFileId ?: existing?.telegramRemoteFileId,
+            originalFilename = resolvedName,
+            mimeType = resolvedMime,
+            fileSize = resolvedSize,
+            sha256Hash = resolvedSha,
+            uploadTimestamp = meta?.uploadTimestamp ?: existing?.uploadTimestamp ?: (msg.dateEpochSeconds * 1000L),
+            folderId = meta?.folderId ?: existing?.folderId,
+            relativePath = meta?.relativePath ?: existing?.relativePath,
+            albumId = meta?.albumId ?: existing?.albumId,
+            thumbnailLocalPath = retainedThumbPath,
+            thumbnailFileId = msg.thumbnailFileId ?: existing?.thumbnailFileId,
+            thumbnailRemoteFileId = msg.thumbnailRemoteFileId ?: existing?.thumbnailRemoteFileId,
+            localCachedPath = retainedCachePath,
+            isOfflinePinned = existing?.isOfflinePinned ?: false,
+            mediaWidth = meta?.mediaWidth ?: msg.width.takeIf { it > 0 } ?: existing?.mediaWidth ?: 0,
+            mediaHeight = meta?.mediaHeight ?: msg.height.takeIf { it > 0 } ?: existing?.mediaHeight ?: 0,
+            durationSeconds = meta?.durationSeconds ?: msg.durationSeconds.takeIf { it > 0 } ?: existing?.durationSeconds ?: 0,
+            syncStatus = SyncStatus.SYNCED.name,
+            isFavorite = meta?.isFavorite ?: existing?.isFavorite ?: false,
+            lastViewedAt = existing?.lastViewedAt ?: 0L,
+            isDeleted = (meta?.isDeleted == true) || (existing?.isDeleted == true) || isTombstoned,
+            deletedAt = existing?.deletedAt ?: meta?.deletedAt
+                ?: if (isTombstoned) System.currentTimeMillis() else null,
+            isVaultLocked = meta?.isVaultLocked ?: existing?.isVaultLocked ?: false,
+            isClientEncrypted = meta?.isClientEncrypted ?: existing?.isClientEncrypted ?: false,
+            ocrText = existing?.ocrText,
+            aiLabels = meta?.aiLabels ?: existing?.aiLabels,
+            exifSummary = MediaViewerMetadataHelper.appendCapturedTimestampIfMissing(
+                existing?.exifSummary,
+                meta?.capturedTimestamp ?: 0L
+            ),
+            versionNumber = resolvedVersion,
+            conflictNote = existing?.conflictNote
+        )
+    }
+
+    companion object {
+        private const val FULL_SYNC_PAGE_SIZE = 100
+        private const val INCREMENTAL_PAGE_SIZE = 100
+        private const val INCREMENTAL_MAX_PAGES = 20
     }
 }

@@ -173,6 +173,7 @@ import com.example.ui.theme.NeuIconWell
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.SyncProgressBanner
 import com.example.ui.theme.TeleVaultMotion
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.neuPressed
@@ -2373,142 +2374,13 @@ private fun GallerySyncStatusStrip(
     onRetrySync: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = TeleVaultTheme.colors
-    var showUpToDateBanner by remember { mutableStateOf(false) }
-
-    LaunchedEffect(syncState.phase, syncState.lastUpdatedMs) {
-        if (syncState.phase == GallerySyncPhase.UP_TO_DATE && syncState.lastUpdatedMs > 0L) {
-            showUpToDateBanner = true
-            delay(3200L)
-            showUpToDateBanner = false
-        } else {
-            showUpToDateBanner = false
-        }
-    }
-
-    val isVisible = syncState.phase == GallerySyncPhase.CHECKING ||
-        syncState.phase == GallerySyncPhase.ERROR ||
-        (syncState.phase == GallerySyncPhase.UP_TO_DATE && showUpToDateBanner)
-
-    AnimatedVisibility(
-        visible = isVisible,
-        enter = expandVertically(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
-        exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
-        modifier = modifier
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("gallery_sync_status_strip")
-        ) {
-            if (syncState.phase == GallerySyncPhase.CHECKING) {
-                LinearProgressIndicator(
-                    color = colors.accent,
-                    trackColor = colors.shadowDark.copy(alpha = 0.22f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .testTag("gallery_sync_progress_bar")
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 4.dp)
-            ) {
-                when (syncState.phase) {
-                    GallerySyncPhase.CHECKING -> {
-                        Text(
-                            text = "Checking for new files",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = colors.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("gallery_sync_status_checking")
-                        )
-                    }
-                    GallerySyncPhase.UP_TO_DATE -> {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudDone,
-                            contentDescription = "Up to date",
-                            tint = colors.accent,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        val label = if (syncState.newItemsCount > 0) {
-                            "Up to date \u2022 ${syncState.newItemsCount} new"
-                        } else {
-                            "Up to date"
-                        }
-                        Text(
-                            text = label,
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = colors.mutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("gallery_sync_status_up_to_date")
-                        )
-                    }
-                    GallerySyncPhase.ERROR -> {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudOff,
-                            contentDescription = "Offline or sync failed",
-                            tint = colors.errorTint,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = if (syncState.isOffline) {
-                                "Offline \u2022 Showing saved gallery"
-                            } else {
-                                syncState.errorMessage?.takeIf { it.isNotBlank() }
-                                    ?.let { "Sync paused \u2022 Showing saved gallery" }
-                                    ?: "Sync failed \u2022 Showing saved gallery"
-                            },
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = colors.mutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("gallery_sync_status_error")
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(onClick = onRetrySync)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .testTag("gallery_sync_retry_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Retry sync",
-                                tint = colors.accent,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = "Retry",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                color = colors.accent
-                            )
-                        }
-                    }
-                    GallerySyncPhase.IDLE -> Unit
-                }
-            }
-        }
-    }
+    SyncProgressBanner(
+        syncState = syncState,
+        onRetrySync = onRetrySync,
+        modifier = modifier,
+        tagPrefix = "gallery_sync",
+        showUpToDateConfirmation = true
+    )
 }
 
 @Composable

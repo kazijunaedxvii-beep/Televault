@@ -768,6 +768,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
                                 val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val syncState by viewModel.syncState.collectAsStateWithLifecycle()
                                 val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
 
                                 FilesScreen(
@@ -775,6 +776,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     folders = folders,
                                     pendingUploads = pendingUploads,
                                     uploadProgressFlow = viewModel.uploadProgress,
+                                    syncState = syncState,
+                                    onRetrySync = viewModel::retryGallerySync,
                                     isGridView = settings.driveGridView,
                                     storageUsedPercent = storagePercent,
                                     storageDetailLabel = storageDetail,
@@ -1486,9 +1489,12 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         .getOrDefault(HomeStorageCategory.PHOTOS)
                                 }
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val syncState by viewModel.syncState.collectAsStateWithLifecycle()
                                 CloudCategoryFilesScreen(
                                     category = category,
                                     allFiles = allFiles,
+                                    syncState = syncState,
+                                    onRetrySync = viewModel::retryGallerySync,
                                     onBack = { navController.popBackStack() },
                                     onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
                                     onDownloadFile = { id -> viewModel.downloadFile(id, true) },

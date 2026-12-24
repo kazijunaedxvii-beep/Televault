@@ -37,6 +37,8 @@ data class AppSettings(
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val dynamicColor: Boolean = false,
     val lastSyncTimestamp: Long = 0L,
+    val lastSyncedMessageId: Long = 0L,
+    val lastSyncedChannelId: Long? = null,
     val maxCacheSizeMb: Int = 512,
     val photoGridColumns: Int = 3,
     val vaultBiometricEnabled: Boolean = true,
@@ -69,6 +71,8 @@ class AppSettingsRepository @Inject constructor(
         val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
+        val LAST_SYNCED_MESSAGE_ID = longPreferencesKey("last_synced_message_id")
+        val LAST_SYNCED_CHANNEL_ID = longPreferencesKey("last_synced_channel_id")
         val MAX_CACHE_SIZE_MB = intPreferencesKey("max_cache_size_mb")
         val PHOTO_GRID_COLUMNS = intPreferencesKey("photo_grid_columns")
         val VAULT_BIOMETRIC_ENABLED = booleanPreferencesKey("vault_biometric_enabled")
@@ -100,6 +104,8 @@ class AppSettingsRepository @Inject constructor(
             } ?: ThemePreference.SYSTEM,
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             lastSyncTimestamp = prefs[Keys.LAST_SYNC_TIMESTAMP] ?: 0L,
+            lastSyncedMessageId = prefs[Keys.LAST_SYNCED_MESSAGE_ID] ?: 0L,
+            lastSyncedChannelId = prefs[Keys.LAST_SYNCED_CHANNEL_ID],
             maxCacheSizeMb = prefs[Keys.MAX_CACHE_SIZE_MB] ?: 512,
             photoGridColumns = prefs[Keys.PHOTO_GRID_COLUMNS] ?: 3,
             vaultBiometricEnabled = prefs[Keys.VAULT_BIOMETRIC_ENABLED] ?: true,
@@ -199,6 +205,19 @@ class AppSettingsRepository @Inject constructor(
 
     suspend fun setLastSyncTimestamp(timestamp: Long) {
         context.dataStore.edit { it[Keys.LAST_SYNC_TIMESTAMP] = timestamp }
+    }
+
+    suspend fun setLastSyncCursor(channelId: Long, latestMessageId: Long, timestamp: Long) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.LAST_SYNC_TIMESTAMP] = timestamp
+            if (latestMessageId > 0L) {
+                val prevChannel = prefs[Keys.LAST_SYNCED_CHANNEL_ID]
+                val prevMsg = prefs[Keys.LAST_SYNCED_MESSAGE_ID] ?: 0L
+                val nextMsg = if (prevChannel == channelId) maxOf(prevMsg, latestMessageId) else latestMessageId
+                prefs[Keys.LAST_SYNCED_CHANNEL_ID] = channelId
+                prefs[Keys.LAST_SYNCED_MESSAGE_ID] = nextMsg
+            }
+        }
     }
 
     suspend fun setMaxCacheSizeMb(sizeMb: Int) {

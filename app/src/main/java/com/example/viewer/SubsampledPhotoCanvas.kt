@@ -144,7 +144,7 @@ fun SubsampledPhotoCanvas(
     var fullResPromoted by remember(resetKey) { mutableStateOf(false) }
 
     LaunchedEffect(resetKey) {
-        snapshotFlow { scale > 1.06f }
+        snapshotFlow { scale > 1.01f }
             .distinctUntilChanged()
             .collect { zoomed ->
                 onZoomChanged(zoomed)
@@ -272,17 +272,16 @@ fun SubsampledPhotoCanvas(
         val activeFallbackBitmap = fallbackBitmap?.takeIf { !it.isRecycled }
         val hasError = effectiveError != null || (!combinedLoading && fullRequest == null && activeFallbackBitmap == null)
 
-        // Real progressive blur-to-unblur crossfade only when preview transitions to a newly decoded image.
-        // Memory-cached full images render sharp immediately with zero artificial blur.
-        val transitionMs = if (resolvedInstantly || !animationsEnabled) 0 else 220
+        // Instant zero-crossfade swap from cached preview thumbnail to decoded full image for lag-free swiping.
+        val transitionMs = 0
         val fullRevealAlpha by animateFloatAsState(
             targetValue = if (fullLoaded) 1f else 0f,
             animationSpec = tween(durationMillis = transitionMs, easing = FastOutSlowInEasing),
             label = "fullPhotoRevealAlpha"
         )
         val previewBlurRadius by animateDpAsState(
-            targetValue = if (fullLoaded || hasError || !animationsEnabled) 0.dp else 10.dp,
-            animationSpec = tween(durationMillis = if (hasError) 0 else transitionMs, easing = FastOutSlowInEasing),
+            targetValue = 0.dp,
+            animationSpec = tween(durationMillis = 0, easing = FastOutSlowInEasing),
             label = "previewBlurToClear"
         )
 
@@ -394,7 +393,7 @@ fun SubsampledPhotoCanvas(
                             do {
                                 val event = awaitPointerEvent()
                                 val pressedCount = event.changes.count { it.pressed }
-                                if (pressedCount > 1 || (zoomGestureActive && pressedCount >= 1) || scale > 1.06f) {
+                                if (pressedCount > 1 || (zoomGestureActive && pressedCount >= 1) || scale > 1.01f) {
                                     if (!isRotationPreview) {
                                         if (!zoomGestureActive) {
                                             zoomGestureActive = true
@@ -456,7 +455,7 @@ fun SubsampledPhotoCanvas(
                         }
 
                         // Snap near-1x float drift cleanly back to 1f so HorizontalPager never gets stuck locked.
-                        if (scale in 0.99f..1.08f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+                        if (scale <= 1.04f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
                             scale = 1f
                             offsetX = 0f
                             offsetY = 0f

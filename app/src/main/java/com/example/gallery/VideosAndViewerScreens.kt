@@ -1197,7 +1197,7 @@ fun MediaViewerScreen(
     val targetId = initialTargetId.ifBlank { file?.internalId.orEmpty() }
 
     val pagerItems = remember(files, file) {
-        val distinctFiles = files.distinctBy { it.internalId }
+        val distinctFiles = ViewerPaginationHelper.deduplicateById(files) { it.internalId }
         when {
             distinctFiles.isNotEmpty() -> {
                 if (file != null && distinctFiles.none { it.internalId == file.internalId }) {
@@ -1372,24 +1372,38 @@ fun MediaViewerScreen(
     }
 
     val viewerContext = LocalContext.current
-    val adjacentFiles = remember(pagerState.currentPage, pagerItems, hasAlignedInitialPage) {
-        if (!hasAlignedInitialPage || pagerItems.isEmpty()) {
-            emptyList()
-        } else {
-            val current = pagerState.currentPage
-            listOf(current + 1, current - 1)
-                .filter { it in pagerItems.indices }
-                .map { pagerItems[it] }
+    val activePreloadHandles = remember(targetId) { mutableMapOf<String, coil.request.Disposable>() }
+    DisposableEffect(targetId) {
+        onDispose {
+            activePreloadHandles.values.forEach { it.dispose() }
+            activePreloadHandles.clear()
         }
     }
-    DisposableEffect(
-        adjacentFiles,
+    LaunchedEffect(
+        pagerState.currentPage,
+        pagerItems,
         viewerTargetPx,
+        hasAlignedInitialPage,
         localFileCache.size,
         cloudImageMemoryCache.size
     ) {
-        val handles = mutableListOf<coil.request.Disposable>()
-        for (adjFile in adjacentFiles) {
+        if (!hasAlignedInitialPage || pagerItems.isEmpty()) return@LaunchedEffect
+        val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
+            currentPage = pagerState.currentPage,
+            totalCount = pagerItems.size,
+            radius = 2
+        )
+        val desiredIds = desiredIndices.map { pagerItems[it].internalId }.toSet()
+        val iter = activePreloadHandles.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in desiredIds && !desiredIds.any { entry.key == "${it}_thumb" }) {
+                entry.value.dispose()
+                iter.remove()
+            }
+        }
+        for (adjIdx in desiredIndices) {
+            val adjFile = pagerItems.getOrNull(adjIdx) ?: continue
             if (!adjFile.isImage) continue
             val adjIdentity = "${adjFile.internalId}|${adjFile.telegramChannelId}|${adjFile.telegramMessageId}|v${adjFile.versionNumber}|${adjFile.fileSize}|${adjFile.sha256Hash.take(8)}"
             val adjBytes = cloudImageMemoryCache[adjIdentity]?.takeIf { it.isNotEmpty() }
@@ -1401,26 +1415,38 @@ fun MediaViewerScreen(
                 }
             if (adjBytes != null) {
                 val baseKey = MediaIdentityUtils.coilCacheKey("viewer_cloud_mem_${adjBytes.size}", adjFile, null)
-                ViewerImageCacheHelper.preloadLocalOrBytePhoto(
-                    context = viewerContext,
-                    imageBytes = adjBytes,
-                    baseCacheKey = baseKey,
-                    targetPx = viewerTargetPx,
-                    disableDiskCache = !adjFile.isOfflinePinned
-                )?.let { handles.add(it) }
+                if (!activePreloadHandles.containsKey(adjFile.internalId)) {
+                    ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                        context = viewerContext,
+                        imageBytes = adjBytes,
+                        baseCacheKey = baseKey,
+                        targetPx = viewerTargetPx,
+                        disableDiskCache = !adjFile.isOfflinePinned
+                    )?.let { activePreloadHandles[adjFile.internalId] = it }
+                }
             } else if (adjLocal != null) {
                 val baseKey = MediaIdentityUtils.coilCacheKey("viewer_orig", adjFile, adjLocal)
-                ViewerImageCacheHelper.preloadLocalOrBytePhoto(
-                    context = viewerContext,
-                    imageFile = adjLocal,
-                    baseCacheKey = baseKey,
-                    targetPx = viewerTargetPx,
-                    disableDiskCache = !adjFile.isOfflinePinned
-                )?.let { handles.add(it) }
+                if (!activePreloadHandles.containsKey(adjFile.internalId)) {
+                    ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                        context = viewerContext,
+                        imageFile = adjLocal,
+                        baseCacheKey = baseKey,
+                        targetPx = viewerTargetPx,
+                        disableDiskCache = !adjFile.isOfflinePinned
+                    )?.let { activePreloadHandles[adjFile.internalId] = it }
+                }
+                val thumbFile = adjFile.thumbnailLocalPath?.takeIf { path ->
+                    MediaIdentityUtils.doesCachePathMatchEntityVersion(path, adjFile) &&
+                        File(path).let { it.exists() && it.length() > 0L }
+                }?.let(::File)
+                if (thumbFile != null && !activePreloadHandles.containsKey("${adjFile.internalId}_thumb")) {
+                    ViewerImageCacheHelper.preloadThumbForViewer(
+                        context = viewerContext,
+                        thumbFile = thumbFile,
+                        fullCacheKey = ViewerImageCacheHelper.buildViewerCacheKey(baseKey, viewerTargetPx)
+                    )?.let { activePreloadHandles["${adjFile.internalId}_thumb"] = it }
+                }
             }
-        }
-        onDispose {
-            handles.forEach { it.dispose() }
         }
     }
 
@@ -1468,7 +1494,8 @@ fun MediaViewerScreen(
                     .fillMaxSize()
                     .testTag("media_viewer_pager")
             ) { pageIndex ->
-                val pageFile = pagerItems[pageIndex]
+                val pageFile = pagerItems.getOrNull(pageIndex) ?: return@HorizontalPager
+                key(pageFile.internalId) {
                 val pageIdentityKey = remember(
                     pageFile.internalId,
                     pageFile.telegramChannelId,
@@ -2028,6 +2055,7 @@ fun MediaViewerScreen(
                         }
                     }
                 }
+                }
             }
         }
 
@@ -2550,7 +2578,7 @@ internal fun ZoomablePhotoView(
     var activeAnimJob by remember(resetKey) { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(resetKey) {
-        snapshotFlow { scale > 1.02f }
+        snapshotFlow { scale > 1.01f }
             .distinctUntilChanged()
             .collect { zoomed ->
                 onZoomChanged(zoomed)
@@ -2649,12 +2677,12 @@ internal fun ZoomablePhotoView(
 
         val fullRevealAlpha by androidx.compose.animation.core.animateFloatAsState(
             targetValue = if (fullLoaded) 1f else 0f,
-            animationSpec = if (resolvedInstantly) tween(durationMillis = 0) else tween(durationMillis = 220, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+            animationSpec = tween(durationMillis = 0, easing = androidx.compose.animation.core.FastOutSlowInEasing),
             label = "cloudFullRevealAlpha"
         )
         val previewBlurRadius by androidx.compose.animation.core.animateDpAsState(
-            targetValue = if (fullLoaded || hasError) 0.dp else 12.dp,
-            animationSpec = if (resolvedInstantly || hasError) tween(durationMillis = 0) else tween(durationMillis = 220, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+            targetValue = 0.dp,
+            animationSpec = tween(durationMillis = 0, easing = androidx.compose.animation.core.FastOutSlowInEasing),
             label = "cloudPreviewBlurToClear"
         )
 
@@ -2704,12 +2732,12 @@ internal fun ZoomablePhotoView(
                         do {
                             val event = awaitPointerEvent()
                             val activePointers = event.changes.count { it.pressed }
-                            if (activePointers > 1 || scale > 1.02f) {
+                            if (activePointers > 1 || scale > 1.01f) {
                                 activeAnimJob?.cancel()
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val newScale = (scale * zoomChange).coerceIn(1f, 4f)
-                                if (newScale <= 1.02f) {
+                                if (newScale <= 1.01f) {
                                     scale = 1f
                                     offsetX = 0f
                                     offsetY = 0f
@@ -2730,6 +2758,12 @@ internal fun ZoomablePhotoView(
                                 }
                             }
                         } while (event.changes.any { it.pressed })
+                        if (scale <= 1.04f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                            onZoomChanged(false)
+                        }
                     }
                 }
         ) {

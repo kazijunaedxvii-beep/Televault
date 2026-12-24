@@ -763,7 +763,8 @@ class RealTdLibClient @Inject constructor(
             ChannelHistoryPage(
                 records = mapped,
                 rawCount = rawMessages.size,
-                oldestRawMessageId = rawMessages.minOfOrNull { it.id }
+                oldestRawMessageId = rawMessages.minOfOrNull { it.id },
+                totalCount = messages.totalCount.takeIf { it > 0 }
             )
         }
     }

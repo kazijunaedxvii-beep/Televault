@@ -60,10 +60,12 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
+import com.example.sync.SyncProgressState
 import com.example.ui.theme.NeuCard
 import com.example.ui.theme.NeuCircleButton
 import com.example.ui.theme.NeuIconWell
 import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.SyncProgressBanner
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.neuPressed
 import java.io.File
@@ -76,6 +78,8 @@ import java.io.File
 fun CloudCategoryFilesScreen(
     category: HomeStorageCategory,
     allFiles: List<CloudFileEntity>,
+    syncState: SyncProgressState = SyncProgressState(),
+    onRetrySync: () -> Unit = {},
     onBack: () -> Unit,
     onOpenViewer: (String) -> Unit,
     onDownloadFile: (String) -> Unit = {},
@@ -199,6 +203,13 @@ fun CloudCategoryFilesScreen(
                 )
             }
         }
+
+        SyncProgressBanner(
+            syncState = syncState,
+            onRetrySync = onRetrySync,
+            tagPrefix = "category_files_sync",
+            showUpToDateConfirmation = false
+        )
 
         // Summary stats card
         NeuCard(

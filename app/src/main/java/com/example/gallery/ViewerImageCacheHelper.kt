@@ -309,4 +309,75 @@ object ViewerImageCacheHelper {
         ) ?: return null
         return memCache[MemoryCache.Key(key)]?.bitmap?.takeIf { !it.isRecycled }
     }
+
+    /**
+     * Warms a cached thumbnail bitmap into Coil's memory cache under `${fullCacheKey}_thumb`
+     * so adjacent pages display instantly with zero frame delay on swipe even before the full
+     * image decode completes.
+     */
+    fun preloadThumbForViewer(
+        context: Context,
+        thumbFile: File?,
+        fullCacheKey: String
+    ): Disposable? {
+        val validFile = thumbFile?.takeIf { it.exists() && it.length() > 0L } ?: return null
+        val thumbKey = "${fullCacheKey}_thumb"
+        if (hasViewerBitmapInMemory(context, thumbKey)) return null
+        if (!inFlightPreloadKeys.add(thumbKey)) return null
+        val req = ImageRequest.Builder(context)
+            .data(validFile)
+            .size(384, 384)
+            .scale(Scale.FIT)
+            .precision(Precision.INEXACT)
+            .allowHardware(true)
+            .memoryCacheKey(thumbKey)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.DISABLED)
+            .crossfade(false)
+            .listener(
+                onSuccess = { _, _ -> inFlightPreloadKeys.remove(thumbKey) },
+                onError = { _, _ -> inFlightPreloadKeys.remove(thumbKey) },
+                onCancel = { inFlightPreloadKeys.remove(thumbKey) }
+            )
+            .build()
+        return runCatching { context.imageLoader.enqueue(req) }.getOrElse {
+            inFlightPreloadKeys.remove(thumbKey)
+            null
+        }
+    }
+}
+
+/**
+ * Pure pagination & deduplication helpers for full-screen swipe viewers.
+ */
+object ViewerPaginationHelper {
+
+    fun computePreloadIndices(
+        currentPage: Int,
+        totalCount: Int,
+        radius: Int = 2
+    ): List<Int> {
+        if (totalCount <= 1 || currentPage !in 0 until totalCount || radius <= 0) return emptyList()
+        val ordered = ArrayList<Int>(radius * 2)
+        for (offset in 1..radius) {
+            val next = currentPage + offset
+            if (next in 0 until totalCount) ordered.add(next)
+            val prev = currentPage - offset
+            if (prev in 0 until totalCount) ordered.add(prev)
+        }
+        return ordered
+    }
+
+    fun <T> deduplicateById(items: List<T>, idSelector: (T) -> String): List<T> {
+        if (items.size <= 1) return items
+        val seen = HashSet<String>(items.size)
+        val out = ArrayList<T>(items.size)
+        for (item in items) {
+            val id = idSelector(item)
+            if (id.isNotBlank() && seen.add(id)) {
+                out.add(item)
+            }
+        }
+        return out
+    }
 }
