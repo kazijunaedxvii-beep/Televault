@@ -246,7 +246,8 @@ fun DeviceMediaViewerScreen(
         if (!hasAligned || pagerItems.isEmpty()) return@LaunchedEffect
         delay(40L)
         val current = pagerState.currentPage
-        val desiredIndices = listOf(current + 1, current - 1).filter { it in pagerItems.indices }
+        val desiredIndices = listOf(current + 1, current - 1, current + 2, current - 2)
+            .filter { it in pagerItems.indices }
         val desiredKeys = desiredIndices.map { pagerItems[it].uniqueKey }.toSet()
 
         val iter = activePreloadHandles.entries.iterator()
@@ -372,12 +373,13 @@ fun DeviceMediaViewerScreen(
         } else {
             val singlePageFling = PagerDefaults.flingBehavior(
                 state = pagerState,
-                pagerSnapDistance = PagerSnapDistance.atMost(1)
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapPositionalThreshold = 0.2f
             )
             HorizontalPager(
                 state = pagerState,
                 key = { idx -> pagerItems[idx].uniqueKey },
-                beyondViewportPageCount = 1,
+                beyondViewportPageCount = 2,
                 flingBehavior = singlePageFling,
                 userScrollEnabled = !isActiveZoomed,
                 modifier = Modifier

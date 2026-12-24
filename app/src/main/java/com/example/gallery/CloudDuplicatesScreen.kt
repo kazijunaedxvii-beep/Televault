@@ -38,13 +38,18 @@ import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -56,6 +61,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,13 +77,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.backup.CloudDuplicateDeleteSummary
 import com.example.backup.CloudDuplicateEntry
 import com.example.backup.CloudDuplicateGroup
-import com.example.backup.CloudDuplicateMatchKind
 import com.example.backup.CloudDuplicateMediaFilter
 import com.example.backup.CloudDuplicateScanPhase
+import com.example.backup.CloudDuplicateScanStage
 import com.example.backup.CloudDuplicateScanState
+import com.example.backup.DuplicateConfidenceTier
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
 import com.example.ui.theme.LocalVaultColors
@@ -89,7 +98,6 @@ import com.example.ui.theme.NeuIconWell
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.NeuProgressBar
 import com.example.ui.theme.NeuSwitch
-import com.example.ui.theme.TeleVaultTheme
 import java.io.File
 import java.util.Date
 
@@ -109,20 +117,25 @@ fun CloudDuplicatesScreen(
     onConfirmDelete: () -> Unit,
     onDismissDeleteSummary: () -> Unit,
     onOpenCloudFile: (String) -> Unit,
-    onRequestCloudThumb: (CloudFileEntity) -> Unit = {}
+    onRequestCloudThumb: (CloudFileEntity) -> Unit = {},
+    onStartExactVerification: () -> Unit = onStartScan,
+    onKeepCopy: (groupId: String, internalId: String) -> Unit = { _, _ -> },
+    onSelectGroupExtras: (groupId: String) -> Unit = {},
+    onDeselectGroup: (groupId: String) -> Unit = {}
 ) {
     val palette = LocalVaultColors.current
     val cloudById = remember(cloudFiles) { cloudFiles.associateBy { it.internalId } }
 
-    var activeTab by remember { mutableStateOf(CloudDuplicateMatchKind.EXACT) }
+    var activeTier by remember { mutableStateOf(DuplicateConfidenceTier.CONFIRMED_EXACT) }
     var mediaFilter by remember { mutableStateOf(CloudDuplicateMediaFilter.ALL) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var compareGroup by remember { mutableStateOf<CloudDuplicateGroup?>(null) }
+    val expandedGroupIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    val baseGroups = if (activeTab == CloudDuplicateMatchKind.EXACT) {
-        scanState.exactGroups
-    } else {
-        scanState.similarGroups
+    val baseGroups = when (activeTier) {
+        DuplicateConfidenceTier.CONFIRMED_EXACT -> scanState.exactGroups
+        DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL -> scanState.highConfidenceVisualGroups
+        DuplicateConfidenceTier.POSSIBLE_SIMILAR -> scanState.possibleSimilarGroups
     }
 
     val filteredGroups = remember(baseGroups, mediaFilter) {
@@ -135,9 +148,16 @@ fun CloudDuplicatesScreen(
         else scanState.exactGroups.count { g -> g.items.any { it.mediaFilter == mediaFilter } }
     }
 
-    val similarCount = remember(scanState.similarGroups, mediaFilter) {
-        if (mediaFilter == CloudDuplicateMediaFilter.ALL) scanState.similarGroups.size
-        else scanState.similarGroups.count { g -> g.items.any { it.mediaFilter == mediaFilter } }
+    val highConfCount = remember(scanState.similarGroups, mediaFilter) {
+        val list = scanState.highConfidenceVisualGroups
+        if (mediaFilter == CloudDuplicateMediaFilter.ALL) list.size
+        else list.count { g -> g.items.any { it.mediaFilter == mediaFilter } }
+    }
+
+    val possibleCount = remember(scanState.similarGroups, mediaFilter) {
+        val list = scanState.possibleSimilarGroups
+        if (mediaFilter == CloudDuplicateMediaFilter.ALL) list.size
+        else list.count { g -> g.items.any { it.mediaFilter == mediaFilter } }
     }
 
     Column(
@@ -162,7 +182,7 @@ fun CloudDuplicatesScreen(
                     start = 16.dp,
                     end = 16.dp,
                     top = 8.dp,
-                    bottom = if (scanState.selectedCount > 0) 112.dp else 28.dp
+                    bottom = if (scanState.selectedCount > 0) 116.dp else 28.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
@@ -171,11 +191,12 @@ fun CloudDuplicatesScreen(
                     .align(Alignment.TopCenter)
                     .testTag("cloud_duplicates_list")
             ) {
-                // Scope + Scan Controls Card
+                // Scope + 4-stage Progress + Scan Controls Card
                 item(key = "controls_card") {
                     CloudDuplicateControlsCard(
                         scanState = scanState,
                         onStartScan = onStartScan,
+                        onStartExactVerification = onStartExactVerification,
                         onPauseScan = onPauseScan,
                         onResumeScan = onResumeScan,
                         onCancelScan = onCancelScan,
@@ -183,31 +204,75 @@ fun CloudDuplicatesScreen(
                     )
                 }
 
-                // Exact / Similar strictly separated tabs
+                // Scale & Storage Summary Dashboard
+                if (scanState.totalCloudFiles > 0 || scanState.exactGroups.isNotEmpty() || scanState.similarGroups.isNotEmpty()) {
+                    item(key = "summary_dashboard") {
+                        CloudDuplicateSummaryDashboard(scanState = scanState)
+                    }
+                }
+
+                // Shared Channel or Permission Warning
+                if (!scanState.canDeleteInChannel || !scanState.sharedChannelWarning.isNullOrBlank()) {
+                    item(key = "channel_safety_warning") {
+                        NeuCard(
+                            cornerRadius = 16.dp,
+                            fillColor = palette.docsColor.copy(alpha = 0.09f),
+                            contentPadding = PaddingValues(12.dp),
+                            modifier = Modifier.testTag("channel_safety_warning_banner")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "Channel safety warning",
+                                    tint = palette.docsColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = if (!scanState.canDeleteInChannel) {
+                                        "Your Telegram account lacks message-deletion permission in this channel. Scanning works, but cloud deletion is disabled."
+                                    } else {
+                                        scanState.sharedChannelWarning.orEmpty()
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3 Strictly Separated Confidence Tier Tabs
                 item(key = "match_tabs") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                             .testTag("duplicate_match_tabs"),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         NeuChip(
                             label = "Exact ($exactCount)",
-                            selected = activeTab == CloudDuplicateMatchKind.EXACT,
-                            onClick = { activeTab = CloudDuplicateMatchKind.EXACT },
-                            leadingIcon = Icons.Rounded.CloudDone,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("tab_exact_duplicates")
+                            selected = activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT,
+                            onClick = { activeTier = DuplicateConfidenceTier.CONFIRMED_EXACT },
+                            leadingIcon = Icons.Rounded.VerifiedUser,
+                            modifier = Modifier.testTag("tab_exact_duplicates")
                         )
                         NeuChip(
-                            label = "Similar ($similarCount)",
-                            selected = activeTab == CloudDuplicateMatchKind.SIMILAR,
-                            onClick = { activeTab = CloudDuplicateMatchKind.SIMILAR },
+                            label = "High-Conf. ($highConfCount)",
+                            selected = activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL,
+                            onClick = { activeTier = DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL },
+                            leadingIcon = Icons.Rounded.Shield,
+                            modifier = Modifier.testTag("tab_high_confidence_duplicates")
+                        )
+                        NeuChip(
+                            label = "Similar ($possibleCount)",
+                            selected = activeTier == DuplicateConfidenceTier.POSSIBLE_SIMILAR,
+                            onClick = { activeTier = DuplicateConfidenceTier.POSSIBLE_SIMILAR },
                             leadingIcon = Icons.Rounded.CompareArrows,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("tab_similar_duplicates")
+                            modifier = Modifier.testTag("tab_similar_duplicates")
                         )
                     }
                 }
@@ -233,8 +298,8 @@ fun CloudDuplicatesScreen(
                     }
                 }
 
-                // Summary & Explicit Exact-Only Select Action (NEVER pre-selects Similar)
-                if (activeTab == CloudDuplicateMatchKind.EXACT && filteredGroups.isNotEmpty()) {
+                // Tier-specific Safety Note & Explicit Action Bar (NEVER pre-selects visual matches!)
+                if (activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT && filteredGroups.isNotEmpty()) {
                     item(key = "exact_action_bar") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -270,7 +335,7 @@ fun CloudDuplicatesScreen(
                             }
                         }
                     }
-                } else if (activeTab == CloudDuplicateMatchKind.SIMILAR && filteredGroups.isNotEmpty()) {
+                } else if (activeTier != DuplicateConfidenceTier.CONFIRMED_EXACT) {
                     item(key = "similar_safety_note") {
                         NeuCard(
                             pressed = true,
@@ -278,7 +343,11 @@ fun CloudDuplicatesScreen(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Text(
-                                text = "Similar files are never auto-selected. Open and compare each copy before choosing what to remove.",
+                                text = if (activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL) {
+                                    "High-confidence visual matches are never auto-selected. Review thumbnails and dimensions before choosing."
+                                } else {
+                                    "Similar files are never auto-selected. Open and compare each copy before choosing what to remove."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textSecondary
                             )
@@ -347,17 +416,19 @@ fun CloudDuplicatesScreen(
                                             "Ready to scan backed-up cloud files"
                                         scanState.phase == CloudDuplicateScanPhase.WAITING_FOR_WIFI ->
                                             "Waiting for Wi-Fi connection"
-                                        activeTab == CloudDuplicateMatchKind.EXACT ->
-                                            "No exact cloud duplicates found"
+                                        activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT ->
+                                            "No confirmed exact duplicates found"
+                                        activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL ->
+                                            "No high-confidence visual duplicates found"
                                         else ->
-                                            "No similar cloud files found"
+                                            "No possible similar files found"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     color = palette.textPrimary,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Only files already backed up to your Telegram channel are scanned. Device-only files are never touched.",
+                                    text = "Normal scanning uses cloud metadata and lightweight thumbnails only — full-resolution cloud originals are never downloaded unless you explicitly verify SHA-256.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textSecondary
                                 )
@@ -366,16 +437,23 @@ fun CloudDuplicatesScreen(
                     }
                 }
 
-                // Duplicate Group Cards
+                // Expandable Duplicate Group Cards
                 items(
                     items = filteredGroups,
                     key = { it.groupId }
                 ) { group ->
+                    val expanded = expandedGroupIds[group.groupId] ?: true
                     CloudDuplicateGroupCard(
                         group = group,
+                        expanded = expanded,
+                        onToggleExpanded = { expandedGroupIds[group.groupId] = !expanded },
                         selectedIds = scanState.selectedIds,
+                        keptOverrideId = scanState.keptOverridesByGroupId[group.groupId],
                         cloudById = cloudById,
                         onToggleSelect = onToggleSelect,
+                        onKeepCopy = { id -> onKeepCopy(group.groupId, id) },
+                        onSelectGroupExtras = { onSelectGroupExtras(group.groupId) },
+                        onDeselectGroup = { onDeselectGroup(group.groupId) },
                         onCompare = { compareGroup = group },
                         onOpenFile = onOpenCloudFile,
                         onRequestCloudThumb = onRequestCloudThumb
@@ -433,14 +511,14 @@ fun CloudDuplicatesScreen(
                                     .testTag("clear_duplicate_selection_button")
                             ) {
                                 Text(
-                                    text = "Clear",
+                                    text = "Deselect all",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = palette.textSecondary
                                 )
                             }
                             NeuPillButton(
                                 onClick = { showDeleteConfirm = true },
-                                enabled = !scanState.isDeleting,
+                                enabled = !scanState.isDeleting && scanState.canDeleteInChannel,
                                 isAccent = true,
                                 cornerRadius = 16.dp,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -477,11 +555,12 @@ fun CloudDuplicatesScreen(
         }
     }
 
-    // Confirm Permanent Cloud Deletion Dialog
+    // Explicit Review & Permanent Telegram Cloud Deletion Confirmation Dialog
     if (showDeleteConfirm && scanState.selectedCount > 0) {
+        val selectedEntries = scanState.selectedEntries
         NeuDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = "Delete from Telegram cloud?",
+            title = "Review & delete from Telegram?",
             modifier = Modifier.testTag("confirm_delete_cloud_duplicates_dialog")
         ) {
             Text(
@@ -491,14 +570,63 @@ fun CloudDuplicatesScreen(
                 fontWeight = FontWeight.SemiBold
             )
             Spacer(Modifier.height(8.dp))
+            // Scrollable exact cloud locations preview
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 160.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceMuted.copy(alpha = 0.6f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(selectedEntries.take(50), key = { it.internalId }) { entry ->
+                    Column {
+                        Text(
+                            text = "${entry.displayName} (${HashUtils.formatBytes(entry.sizeBytes)})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${entry.cloudLocationLabel} • ${entry.confidenceTier.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (selectedEntries.size > 50) {
+                    item {
+                        Text(
+                            text = "…and ${selectedEntries.size - 50} more selected file(s).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = "• Only Telegram-confirmed deletions are removed from TeleVault.\n" +
-                    "• At least one copy is always kept in every group.\n" +
-                    "• Telegram messages shared by any kept file are never deleted.\n" +
+                    "• At least one kept copy is always protected in every group.\n" +
+                    "• Messages shared by any kept file are never deleted.\n" +
+                    "• Deleting removes Telegram channel messages; Telegram manages internal deduplicated media blobs on its servers.\n" +
                     "• Device-only files are untouched.",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )
+            if (!scanState.sharedChannelWarning.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "⚠ ${scanState.sharedChannelWarning}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.docsColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -534,14 +662,16 @@ fun CloudDuplicatesScreen(
         }
     }
 
-    // Compare Group Dialog (supports Photos, Videos, Audio, Documents)
+    // Compare Group Dialog
     compareGroup?.let { group ->
         CloudDuplicateCompareDialog(
             group = group,
             selectedIds = scanState.selectedIds,
+            keptId = scanState.keptOverridesByGroupId[group.groupId] ?: group.items.firstOrNull()?.internalId,
             cloudById = cloudById,
             onDismiss = { compareGroup = null },
             onToggleSelect = onToggleSelect,
+            onKeepCopy = { id -> onKeepCopy(group.groupId, id) },
             onOpenFile = { id ->
                 compareGroup = null
                 onOpenCloudFile(id)
@@ -559,18 +689,91 @@ fun CloudDuplicatesScreen(
 }
 
 @Composable
+private fun CloudDuplicateSummaryDashboard(scanState: CloudDuplicateScanState) {
+    val palette = LocalVaultColors.current
+    NeuCard(
+        cornerRadius = 20.dp,
+        contentPadding = PaddingValues(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_duplicate_summary_dashboard")
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                MetricCell("Cloud Photos", "${scanState.totalCloudPhotos}", Modifier.weight(1f))
+                MetricCell("Indexed", "${scanState.totalIndexedCount}", Modifier.weight(1f))
+                MetricCell("Scanned", "${scanState.scannedCount}", Modifier.weight(1f))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                MetricCell("Exact", "${scanState.exactGroupCount} (${scanState.exactExtraCount})", Modifier.weight(1f))
+                MetricCell("High-Conf.", "${scanState.highConfidenceGroupCount} (${scanState.highConfidenceExtraCount})", Modifier.weight(1f))
+                MetricCell("Similar", "${scanState.possibleSimilarGroupCount} (${scanState.possibleSimilarExtraCount})", Modifier.weight(1f))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                MetricCell("Verified Reclaim", HashUtils.formatBytes(scanState.verifiedReclaimableBytes), Modifier.weight(1f))
+                MetricCell("Potential", HashUtils.formatBytes(scanState.potentialReclaimableBytes), Modifier.weight(1f))
+                MetricCell(
+                    "Bandwidth",
+                    HashUtils.formatBytes(scanState.bytesDownloadedForScan),
+                    Modifier.weight(1f)
+                )
+            }
+            if (scanState.scanDurationMs > 0L) {
+                Text(
+                    text = "Last scan: ${formatScanDuration(scanState.scanDurationMs)} • Full-res skipped: ${scanState.fullResDownloadsSkippedCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricCell(label: String, value: String, modifier: Modifier = Modifier) {
+    val palette = LocalVaultColors.current
+    Column(modifier = modifier.padding(end = 4.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.textPrimary,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun CloudDuplicateControlsCard(
     scanState: CloudDuplicateScanState,
     onStartScan: () -> Unit,
+    onStartExactVerification: () -> Unit,
     onPauseScan: () -> Unit,
     onResumeScan: () -> Unit,
     onCancelScan: () -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit
 ) {
     val palette = LocalVaultColors.current
-    val progress = if (scanState.totalCount > 0) {
+    val overallProgress = if (scanState.totalCount > 0) {
         (scanState.scannedCount.toFloat() / scanState.totalCount.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    } else scanState.stageProgress.coerceIn(0f, 1f)
 
     NeuCard(
         cornerRadius = 22.dp,
@@ -593,7 +796,7 @@ private fun CloudDuplicateControlsCard(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Checks backed-up photos, videos, audio & documents. Rescans only new or changed files.",
+                        text = "Uses cloud metadata & lightweight thumbnails only. Zero full-resolution downloads during normal scan.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
@@ -609,7 +812,7 @@ private fun CloudDuplicateControlsCard(
                 }
             }
 
-            // Progress bar & telemetry while active/paused/completed
+            // 4-Stage Progress & Telemetry
             if (scanState.phase == CloudDuplicateScanPhase.SCANNING ||
                 scanState.phase == CloudDuplicateScanPhase.PAUSED ||
                 scanState.phase == CloudDuplicateScanPhase.WAITING_FOR_WIFI ||
@@ -621,7 +824,7 @@ private fun CloudDuplicateControlsCard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = scanState.stageLabel.ifBlank { scanState.phase.name.lowercase().replaceFirstChar { it.uppercase() } },
+                            text = scanState.stageLabel.ifBlank { scanState.scanStage.label },
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.textPrimary,
                             maxLines = 1,
@@ -638,7 +841,7 @@ private fun CloudDuplicateControlsCard(
                         }
                     }
                     NeuProgressBar(
-                        progress = if (scanState.phase == CloudDuplicateScanPhase.COMPLETED) 1f else progress,
+                        progress = if (scanState.phase == CloudDuplicateScanPhase.COMPLETED) 1f else overallProgress,
                         height = 8.dp,
                         indicatorColor = when (scanState.phase) {
                             CloudDuplicateScanPhase.PAUSED,
@@ -647,6 +850,13 @@ private fun CloudDuplicateControlsCard(
                             else -> palette.accent
                         }
                     )
+                    if (scanState.phase == CloudDuplicateScanPhase.SCANNING) {
+                        Text(
+                            text = "Phase: ${scanState.scanStage.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent
+                        )
+                    }
                     if (scanState.currentFileName.isNotBlank() && scanState.phase == CloudDuplicateScanPhase.SCANNING) {
                         Text(
                             text = scanState.currentFileName,
@@ -660,8 +870,8 @@ private fun CloudDuplicateControlsCard(
                         Text(
                             text = buildString {
                                 append("Cached: ${scanState.skippedCachedCount}")
-                                if (scanState.downloadedForHashCount > 0) append(" • Hashed: ${scanState.downloadedForHashCount}")
-                                if (scanState.failedFingerprintCount > 0) append(" • Skipped/failed: ${scanState.failedFingerprintCount}")
+                                if (scanState.downloadedForHashCount > 0) append(" • SHA-256 fetched: ${scanState.downloadedForHashCount}")
+                                if (scanState.failedFingerprintCount > 0) append(" • Failed: ${scanState.failedFingerprintCount}")
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.textSecondary
@@ -701,7 +911,7 @@ private fun CloudDuplicateControlsCard(
                 )
             }
 
-            // Action Buttons: Scan/Rescan, Pause, Resume, Cancel
+            // Primary Action Buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -780,7 +990,7 @@ private fun CloudDuplicateControlsCard(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when (scanState.phase) {
-                                    CloudDuplicateScanPhase.COMPLETED -> "Rescan changed files"
+                                    CloudDuplicateScanPhase.COMPLETED -> "Incremental rescan"
                                     CloudDuplicateScanPhase.WAITING_FOR_WIFI -> "Check Wi-Fi & retry"
                                     else -> "Scan cloud duplicates"
                                 },
@@ -791,6 +1001,32 @@ private fun CloudDuplicateControlsCard(
                     }
                 }
             }
+
+            // Explicit opt-in SHA-256 verification strictly for legacy same-size collisions
+            if (scanState.phase != CloudDuplicateScanPhase.SCANNING && scanState.exactVerificationPendingCount > 0) {
+                NeuPillButton(
+                    onClick = onStartExactVerification,
+                    cornerRadius = 14.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("verify_exact_sha256_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VerifiedUser,
+                        contentDescription = "Verify exact SHA-256 hashes",
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Verify SHA-256 (${scanState.exactVerificationPendingCount} same-size file(s))",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.accent
+                    )
+                }
+            }
         }
     }
 }
@@ -798,15 +1034,34 @@ private fun CloudDuplicateControlsCard(
 @Composable
 private fun CloudDuplicateGroupCard(
     group: CloudDuplicateGroup,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     selectedIds: Set<String>,
+    keptOverrideId: String?,
     cloudById: Map<String, CloudFileEntity>,
     onToggleSelect: (String) -> Unit,
+    onKeepCopy: (String) -> Unit,
+    onSelectGroupExtras: () -> Unit,
+    onDeselectGroup: () -> Unit,
     onCompare: () -> Unit,
     onOpenFile: (String) -> Unit,
     onRequestCloudThumb: (CloudFileEntity) -> Unit
 ) {
     val palette = LocalVaultColors.current
-    val bestId = group.items.firstOrNull()?.internalId
+    val keepId = keptOverrideId?.takeIf { id -> group.items.any { it.internalId == id } }
+        ?: group.items.firstOrNull()?.internalId
+    val selectedInGroup = group.items.count { it.internalId in selectedIds }
+
+    val badgeColor = when (group.confidenceTier) {
+        DuplicateConfidenceTier.CONFIRMED_EXACT -> palette.accent
+        DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL -> palette.docsColor
+        DuplicateConfidenceTier.POSSIBLE_SIMILAR -> palette.textSecondary
+    }
+    val badgeText = when (group.confidenceTier) {
+        DuplicateConfidenceTier.CONFIRMED_EXACT -> if (group.isVerifiedExact) "Exact 100%" else "Hash match"
+        DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL -> "High ${group.similarityPercent}%"
+        DuplicateConfidenceTier.POSSIBLE_SIMILAR -> "Similar ${group.similarityPercent}%"
+    }
 
     NeuCard(
         cornerRadius = 20.dp,
@@ -817,7 +1072,9 @@ private fun CloudDuplicateGroupCard(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpanded() },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -828,26 +1085,18 @@ private fun CloudDuplicateGroupCard(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = if (group.matchKind == CloudDuplicateMatchKind.EXACT) {
-                                palette.accent.copy(alpha = 0.14f)
-                            } else {
-                                palette.docsColor.copy(alpha = 0.18f)
-                            }
+                            color = badgeColor.copy(alpha = 0.14f)
                         ) {
                             Text(
-                                text = if (group.matchKind == CloudDuplicateMatchKind.EXACT) {
-                                    "Exact 100%"
-                                } else {
-                                    "${group.similarityPercent}% similar"
-                                },
+                                text = badgeText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (group.matchKind == CloudDuplicateMatchKind.EXACT) palette.accent else palette.docsColor,
+                                color = badgeColor,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                         Text(
-                            text = group.mediaFilter.label,
+                            text = "${group.items.size} copies • ${group.mediaFilter.label}",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.textSecondary
                         )
@@ -861,46 +1110,87 @@ private fun CloudDuplicateGroupCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-
-                NeuPillButton(
-                    onClick = onCompare,
-                    cornerRadius = 14.dp,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("compare_group_${group.groupId}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CompareArrows,
-                        contentDescription = "Compare files in group",
-                        modifier = Modifier.size(16.dp),
-                        tint = palette.accent
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "Compare",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onCompare,
+                        modifier = Modifier.testTag("compare_group_${group.groupId}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CompareArrows,
+                            contentDescription = "Compare files in group",
+                            modifier = Modifier.size(18.dp),
+                            tint = palette.accent
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleExpanded,
+                        modifier = Modifier.testTag("expand_group_${group.groupId}")
+                    ) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (expanded) "Collapse group" else "Expand group",
+                            tint = palette.textSecondary
+                        )
+                    }
                 }
             }
 
-            group.items.forEach { entry ->
-                val cloudEntity = cloudById[entry.internalId]
-                LaunchedEffect(cloudEntity?.internalId, cloudEntity?.thumbnailLocalPath) {
-                    if (cloudEntity != null && cloudEntity.thumbnailLocalPath.isNullOrBlank() &&
-                        (cloudEntity.isImage || cloudEntity.isVideo)
+            if (expanded) {
+                // Per-group explicit controls
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    NeuPillButton(
+                        onClick = onSelectGroupExtras,
+                        cornerRadius = 12.dp,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("select_group_extras_${group.groupId}")
                     ) {
-                        onRequestCloudThumb(cloudEntity)
+                        Text(
+                            text = "Select duplicates",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent
+                        )
+                    }
+                    if (selectedInGroup > 0) {
+                        NeuPillButton(
+                            onClick = onDeselectGroup,
+                            cornerRadius = 12.dp,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("deselect_group_${group.groupId}")
+                        ) {
+                            Text(
+                                text = "Deselect ($selectedInGroup)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary
+                            )
+                        }
                     }
                 }
-                CloudDuplicateItemRow(
-                    entry = entry,
-                    isBest = entry.internalId == bestId,
-                    isSelected = entry.internalId in selectedIds,
-                    onToggleSelect = { onToggleSelect(entry.internalId) },
-                    onOpen = { onOpenFile(entry.internalId) }
-                )
+
+                group.items.forEach { entry ->
+                    val cloudEntity = cloudById[entry.internalId]
+                    LaunchedEffect(cloudEntity?.internalId, cloudEntity?.thumbnailLocalPath) {
+                        if (cloudEntity != null && cloudEntity.thumbnailLocalPath.isNullOrBlank() &&
+                            (cloudEntity.isImage || cloudEntity.isVideo)
+                        ) {
+                            onRequestCloudThumb(cloudEntity)
+                        }
+                    }
+                    CloudDuplicateItemRow(
+                        entry = entry,
+                        isKept = entry.internalId == keepId,
+                        isSelected = entry.internalId in selectedIds,
+                        onToggleSelect = { onToggleSelect(entry.internalId) },
+                        onKeepCopy = { onKeepCopy(entry.internalId) },
+                        onOpen = { onOpenFile(entry.internalId) }
+                    )
+                }
             }
         }
     }
@@ -909,9 +1199,10 @@ private fun CloudDuplicateGroupCard(
 @Composable
 private fun CloudDuplicateItemRow(
     entry: CloudDuplicateEntry,
-    isBest: Boolean,
+    isKept: Boolean,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
+    onKeepCopy: () -> Unit,
     onOpen: () -> Unit
 ) {
     val palette = LocalVaultColors.current
@@ -922,17 +1213,35 @@ private fun CloudDuplicateItemRow(
     val thumbFile = remember(entry.thumbnailLocalPath) {
         entry.thumbnailLocalPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
     }
+    val thumbRequest = remember(thumbFile?.absolutePath, thumbFile?.lastModified()) {
+        thumbFile?.let { file ->
+            ImageRequest.Builder(context)
+                .data(file)
+                .size(128, 128)
+                .precision(Precision.INEXACT)
+                .crossfade(false)
+                .build()
+        }
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(
-                if (isSelected) palette.accent.copy(alpha = 0.08f) else Color.Transparent
+                when {
+                    isSelected -> palette.errorTint.copy(alpha = 0.08f)
+                    isKept -> palette.accent.copy(alpha = 0.06f)
+                    else -> Color.Transparent
+                }
             )
             .border(
-                width = if (isSelected) 1.dp else 0.5.dp,
-                color = if (isSelected) palette.accent.copy(alpha = 0.5f) else palette.textSecondary.copy(alpha = 0.14f),
+                width = if (isSelected || isKept) 1.dp else 0.5.dp,
+                color = when {
+                    isSelected -> palette.errorTint.copy(alpha = 0.45f)
+                    isKept -> palette.accent.copy(alpha = 0.35f)
+                    else -> palette.textSecondary.copy(alpha = 0.14f)
+                },
                 shape = RoundedCornerShape(14.dp)
             )
             .minimumInteractiveComponentSize()
@@ -940,9 +1249,9 @@ private fun CloudDuplicateItemRow(
             .padding(horizontal = 8.dp, vertical = 8.dp)
             .testTag("duplicate_item_${entry.internalId}"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Preview thumbnail or type icon
+        // Lightweight bounded thumbnail preview (never full-res)
         Box(
             modifier = Modifier
                 .size(48.dp)
@@ -950,9 +1259,9 @@ private fun CloudDuplicateItemRow(
                 .background(palette.surfaceMuted),
             contentAlignment = Alignment.Center
         ) {
-            if (thumbFile != null && (entry.mediaFilter == CloudDuplicateMediaFilter.PHOTOS || entry.mediaFilter == CloudDuplicateMediaFilter.VIDEOS)) {
+            if (thumbRequest != null && (entry.mediaFilter == CloudDuplicateMediaFilter.PHOTOS || entry.mediaFilter == CloudDuplicateMediaFilter.VIDEOS)) {
                 AsyncImage(
-                    model = thumbFile,
+                    model = thumbRequest,
                     contentDescription = "Preview of ${entry.displayName}",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -981,13 +1290,13 @@ private fun CloudDuplicateItemRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                if (isBest) {
+                if (isKept) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = palette.accent.copy(alpha = 0.14f)
                     ) {
                         Text(
-                            text = "Best",
+                            text = "Keep",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.accent,
                             fontWeight = FontWeight.Bold,
@@ -1027,6 +1336,27 @@ private fun CloudDuplicateItemRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            Text(
+                text = entry.cloudLocationLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textSecondary.copy(alpha = 0.8f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (!isKept) {
+            IconButton(
+                onClick = onKeepCopy,
+                modifier = Modifier.testTag("keep_duplicate_${entry.internalId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = "Keep this copy",
+                    tint = palette.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         IconButton(
@@ -1041,15 +1371,14 @@ private fun CloudDuplicateItemRow(
             )
         }
 
-        // Selection circle (48dp touch target inherited from clickable row)
         Box(
             modifier = Modifier
                 .size(24.dp)
                 .clip(CircleShape)
-                .background(if (isSelected) palette.accent else Color.Transparent)
+                .background(if (isSelected) palette.errorTint else Color.Transparent)
                 .border(
                     width = 1.5.dp,
-                    color = if (isSelected) palette.accent else palette.textSecondary.copy(alpha = 0.45f),
+                    color = if (isSelected) palette.errorTint else palette.textSecondary.copy(alpha = 0.45f),
                     shape = CircleShape
                 ),
             contentAlignment = Alignment.Center
@@ -1057,7 +1386,7 @@ private fun CloudDuplicateItemRow(
             if (isSelected) {
                 Icon(
                     imageVector = Icons.Rounded.Check,
-                    contentDescription = "Selected",
+                    contentDescription = "Selected for deletion",
                     tint = Color.White,
                     modifier = Modifier.size(14.dp)
                 )
@@ -1070,9 +1399,11 @@ private fun CloudDuplicateItemRow(
 private fun CloudDuplicateCompareDialog(
     group: CloudDuplicateGroup,
     selectedIds: Set<String>,
+    keptId: String?,
     cloudById: Map<String, CloudFileEntity>,
     onDismiss: () -> Unit,
     onToggleSelect: (String) -> Unit,
+    onKeepCopy: (String) -> Unit,
     onOpenFile: (String) -> Unit
 ) {
     val palette = LocalVaultColors.current
@@ -1084,7 +1415,7 @@ private fun CloudDuplicateCompareDialog(
         modifier = Modifier.testTag("compare_cloud_duplicates_dialog")
     ) {
         Text(
-            text = "${group.reason} (${group.similarityPercent}%)",
+            text = "${group.confidenceTier.label} • ${group.similarityPercent}%",
             style = MaterialTheme.typography.bodySmall,
             color = palette.textSecondary
         )
@@ -1097,6 +1428,7 @@ private fun CloudDuplicateCompareDialog(
         ) {
             items(group.items, key = { it.internalId }) { entry ->
                 val isSelected = entry.internalId in selectedIds
+                val isKept = entry.internalId == keptId
                 val thumb = entry.thumbnailLocalPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
                 val dateLabel = DateFormat.getMediumDateFormat(context).format(Date(entry.uploadTimestamp))
                 val entity = cloudById[entry.internalId]
@@ -1120,7 +1452,12 @@ private fun CloudDuplicateCompareDialog(
                         ) {
                             if (thumb != null && (entry.mediaFilter == CloudDuplicateMediaFilter.PHOTOS || entry.mediaFilter == CloudDuplicateMediaFilter.VIDEOS)) {
                                 AsyncImage(
-                                    model = thumb,
+                                    model = ImageRequest.Builder(context)
+                                        .data(thumb)
+                                        .size(160, 160)
+                                        .precision(Precision.INEXACT)
+                                        .crossfade(false)
+                                        .build(),
                                     contentDescription = entry.displayName,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -1148,23 +1485,18 @@ private fun CloudDuplicateCompareDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textSecondary
                             )
-                            if (entry.resolutionLabel.isNotBlank() || entry.durationSeconds > 0 || entity?.mimeType?.isNotBlank() == true) {
-                                Text(
-                                    text = buildString {
-                                        if (entry.resolutionLabel.isNotBlank()) append(entry.resolutionLabel)
-                                        if (entry.durationSeconds > 0) {
-                                            if (isNotEmpty()) append(" • ")
-                                            append("${entry.durationSeconds}s")
-                                        }
-                                        if (entry.isSplitArchive) {
-                                            if (isNotEmpty()) append(" • ")
-                                            append("${entry.splitPartCount} parts")
-                                        }
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.textSecondary
-                                )
-                            }
+                            Text(
+                                text = buildString {
+                                    append(entry.cloudLocationLabel)
+                                    if (entry.resolutionLabel.isNotBlank()) append(" • ${entry.resolutionLabel}")
+                                    if (entry.durationSeconds > 0) append(" • ${entry.durationSeconds}s")
+                                    if (entity?.mimeType?.isNotBlank() == true) append(" • ${entity.mimeType}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1173,29 +1505,39 @@ private fun CloudDuplicateCompareDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         NeuPillButton(
-                            onClick = { onOpenFile(entry.internalId) },
+                            onClick = { onKeepCopy(entry.internalId) },
+                            isSelected = isKept,
                             cornerRadius = 14.dp,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
                         ) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = "Open file", modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Open")
+                            Text(if (isKept) "Kept" else "Keep", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                        }
+                        NeuPillButton(
+                            onClick = { onOpenFile(entry.internalId) },
+                            cornerRadius = 14.dp,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                        ) {
+                            Text("Open", style = MaterialTheme.typography.labelSmall)
                         }
                         NeuPillButton(
                             onClick = { onToggleSelect(entry.internalId) },
                             isSelected = isSelected,
                             cornerRadius = 14.dp,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
                         ) {
                             Text(
                                 text = if (isSelected) "Selected" else "Select",
-                                color = if (isSelected) palette.errorTint else palette.accent,
+                                color = if (isSelected) palette.errorTint else palette.textPrimary,
+                                style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -1223,13 +1565,25 @@ private fun CloudDeleteSummaryDialog(
     val palette = LocalVaultColors.current
     NeuDialog(
         onDismissRequest = onDismiss,
-        title = if (summary.failedItems.isEmpty()) "Deletion complete" else "Deletion report",
+        title = if (summary.failedItems.isEmpty() && summary.permissionDeniedError == null) {
+            "Deletion complete"
+        } else {
+            "Deletion report"
+        },
         modifier = Modifier.testTag("delete_summary_dialog")
     ) {
         Text(
             text = buildString {
-                append("Deleted ${summary.deletedIds.size} file(s) (${HashUtils.formatBytes(summary.freedBytes)}) after Telegram confirmed removal.")
-                if (summary.failedItems.isNotEmpty()) {
+                if (!summary.permissionDeniedError.isNullOrBlank()) {
+                    append(summary.permissionDeniedError)
+                    append("\n\nNo files were deleted.")
+                } else {
+                    append("Deleted ${summary.deletedIds.size} file(s) (${HashUtils.formatBytes(summary.freedBytes)}) after Telegram confirmed removal.")
+                }
+                if (summary.alreadyDeletedOnCloudIds.isNotEmpty()) {
+                    append("\n\nAlready removed on Telegram: ${summary.alreadyDeletedOnCloudIds.size} stale entry(ies) cleaned from local index.")
+                }
+                if (summary.failedItems.isNotEmpty() && summary.permissionDeniedError.isNullOrBlank()) {
                     append("\n\nFailed: ${summary.failedItems.size} file(s) stayed in TeleVault because Telegram did not confirm deletion.")
                     summary.failedItems.values.distinct().take(3).forEach { reason ->
                         append("\n• $reason")
@@ -1265,4 +1619,10 @@ private fun mediaFilterIcon(filter: CloudDuplicateMediaFilter): ImageVector = wh
     CloudDuplicateMediaFilter.VIDEOS -> Icons.Rounded.Videocam
     CloudDuplicateMediaFilter.AUDIO -> Icons.Rounded.Audiotrack
     CloudDuplicateMediaFilter.DOCUMENTS -> Icons.Rounded.Description
+}
+
+private fun formatScanDuration(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+    return if (totalSec >= 60L) "${totalSec / 60L}m ${totalSec % 60L}s"
+    else "${totalSec}.${(durationMs % 1000L) / 100L}s"
 }

@@ -381,6 +381,31 @@ class MediaStoreReliabilityTest {
             .build()
         seedDb.openHelper.writableDatabase.let { wdb ->
             wdb.execSQL("DROP TABLE IF EXISTS `media_items`")
+            wdb.execSQL("DROP TABLE IF EXISTS `cloud_file_fingerprints`")
+            wdb.execSQL("DROP TABLE IF EXISTS `cloud_duplicate_scan_checkpoints`")
+            wdb.execSQL("DROP TABLE IF EXISTS `cloud_duplicate_delete_logs`")
+            wdb.execSQL("DROP TABLE IF EXISTS `transfer_records`")
+            wdb.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `transfer_records` (
+                    `transferId` TEXT NOT NULL,
+                    `fileInternalId` TEXT,
+                    `fileName` TEXT NOT NULL,
+                    `mimeType` TEXT NOT NULL,
+                    `direction` TEXT NOT NULL,
+                    `totalBytes` INTEGER NOT NULL,
+                    `transferredBytes` INTEGER NOT NULL,
+                    `speedBytesPerSec` INTEGER NOT NULL,
+                    `status` TEXT NOT NULL,
+                    `errorMessage` TEXT,
+                    `createdAt` INTEGER NOT NULL,
+                    `updatedAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`transferId`)
+                )
+                """.trimIndent()
+            )
+            wdb.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_updatedAt` ON `transfer_records` (`updatedAt`)")
+            wdb.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_direction` ON `transfer_records` (`direction`)")
             CloudDatabase.MIGRATION_3_4.migrate(wdb)
             wdb.execSQL(
                 """
@@ -413,7 +438,9 @@ class MediaStoreReliabilityTest {
                 CloudDatabase.MIGRATION_5_6,
                 CloudDatabase.MIGRATION_6_7,
                 CloudDatabase.MIGRATION_7_8,
-                CloudDatabase.MIGRATION_8_9
+                CloudDatabase.MIGRATION_8_9,
+                CloudDatabase.MIGRATION_9_10,
+                CloudDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()

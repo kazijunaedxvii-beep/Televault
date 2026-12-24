@@ -44,7 +44,7 @@ class SharedMediaMetadataExtractor @Inject constructor(
             SharedFileCategory.PHOTO -> extractImageMetadata(file, detected, originalFilename)
             SharedFileCategory.VIDEO -> extractVideoMetadata(file, thumbDir, internalId)
             SharedFileCategory.AUDIO -> extractAudioMetadata(file, thumbDir, internalId)
-            SharedFileCategory.DOCUMENT, SharedFileCategory.OTHER -> {
+            SharedFileCategory.DOCUMENT, SharedFileCategory.ARCHIVE, SharedFileCategory.OTHER -> {
                 val doc = contentIndexer.extractOnDeviceMetadata(file, detected.mimeType, originalFilename)
                 ExtractedSharedMetadata(
                     exifSummary = doc.exifSummary,

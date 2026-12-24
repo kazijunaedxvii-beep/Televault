@@ -261,13 +261,14 @@ class CloudOperationsRepository @Inject constructor(
             ?: return@withContext Result.failure(IllegalStateException("No active channel"))
         val targets = cloudFileDao.getAllFilesForChannel(channelId)
             .filter { !it.isDeleted && !it.isVaultLocked && it.folderId == folderId }
-        var downloaded = 0
-        for (file in targets) {
-            if (storageRepository.downloadFile(file.internalId, pinOffline = true).isSuccess) {
-                downloaded++
-            }
-        }
-        Result.success(downloaded)
+            .map { it.internalId }
+        if (targets.isEmpty()) return@withContext Result.success(0)
+        val enqueued = storageRepository.enqueueDownloads(
+            internalIds = targets,
+            exportToGallery = false,
+            pinOffline = true
+        )
+        Result.success(enqueued.queuedCount + enqueued.alreadyActiveCount)
     }
 
     /**

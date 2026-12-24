@@ -175,38 +175,54 @@ class VaultViewModel @Inject constructor(
 
     val sharedImportProgress: StateFlow<SharedImportProgress> = sharedMediaImportManager.progress
 
+    private val recentShareSignatures = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
     fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         val uris = sharedMediaImportManager.extractSharedUris(intent)
         if (uris.isEmpty()) return
+        val signature = "${action}:${uris.joinToString("|") { it.toString() }}"
+        if (!recentShareSignatures.add(signature)) {
+            SharedMediaImportManager.clearHandledShareIntent(intent)
+            return
+        }
         // Clone intent before clearing the activity's copy so rotation never re-imports.
         val intentSnapshot = Intent(intent)
         SharedMediaImportManager.clearHandledShareIntent(intent)
         viewModelScope.launch {
-            val result = sharedMediaImportManager.importFromIntent(intentSnapshot)
-            if (result.importedCount > 0) {
-                val categorySummary = SharedMediaImportManager.formatCategorySummary(result.categoryCounts)
-                val msg = buildString {
-                    append("Saved ${result.importedCount} file${if (result.importedCount == 1) "" else "s"}")
-                    if (categorySummary.isNotBlank()) append(" ($categorySummary)")
-                    if (result.duplicateCount > 0) append(" • ${result.duplicateCount} duplicate")
-                    if (result.failedCount > 0) append(" • ${result.failedCount} skipped")
-                }
-                _snackbarEvents.tryEmit(msg)
-                if (settings.value.selectedChannelId != null) {
-                    launch(Dispatchers.IO) {
-                        runCatching { storageRepository.processPendingUploads() }
+            try {
+                val result = sharedMediaImportManager.importFromIntent(intentSnapshot)
+                if (result.importedCount > 0) {
+                    val categorySummary = SharedMediaImportManager.formatCategorySummary(result.categoryCounts)
+                    val msg = buildString {
+                        append("Saved ${result.importedCount} file${if (result.importedCount == 1) "" else "s"}")
+                        if (categorySummary.isNotBlank()) append(" ($categorySummary)")
+                        if (result.duplicateCount > 0) append(" • ${result.duplicateCount} duplicate")
+                        if (result.failedCount > 0) append(" • ${result.failedCount} skipped")
                     }
+                    _snackbarEvents.tryEmit(msg)
+                    if (settings.value.selectedChannelId != null) {
+                        backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                        launch(Dispatchers.IO) {
+                            runCatching { storageRepository.processPendingUploads() }
+                        }
+                    }
+                } else if (result.duplicateCount > 0) {
+                    _snackbarEvents.tryEmit(
+                        if (result.duplicateCount == 1) "File already saved"
+                        else "${result.duplicateCount} files already saved"
+                    )
+                } else if (result.failedCount > 0) {
+                    _snackbarEvents.tryEmit("Unable to import shared file")
                 }
-            } else if (result.duplicateCount > 0) {
-                _snackbarEvents.tryEmit(
-                    if (result.duplicateCount == 1) "File already saved"
-                    else "${result.duplicateCount} files already saved"
-                )
-            } else if (result.failedCount > 0) {
-                _snackbarEvents.tryEmit("Unable to import shared file")
+            } finally {
+                // Allow the same URI to be explicitly shared again after a short window
+                launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(5_000L)
+                    recentShareSignatures.remove(signature)
+                }
             }
         }
     }
@@ -2608,7 +2624,14 @@ class VaultViewModel @Inject constructor(
     val cloudDuplicateScanState: StateFlow<CloudDuplicateScanState> = cloudDuplicateEngine.scanState
     private var cloudDuplicateScanJob: Job? = null
 
-    fun startCloudDuplicateScan() {
+    fun loadCloudDuplicateStatus() {
+        val channelId = settings.value.selectedChannelId ?: return
+        viewModelScope.launch {
+            cloudDuplicateEngine.loadLastStatus(channelId)
+        }
+    }
+
+    fun startCloudDuplicateScan(allowFullFileExactVerification: Boolean = false) {
         val channelId = settings.value.selectedChannelId
         if (channelId == null) {
             _snackbarEvents.tryEmit("Select a Telegram storage channel first.")
@@ -2624,8 +2647,15 @@ class VaultViewModel @Inject constructor(
         }
         cloudDuplicateScanJob?.cancel()
         cloudDuplicateScanJob = viewModelScope.launch {
-            cloudDuplicateEngine.scanCloudDuplicates(channelId = channelId)
+            cloudDuplicateEngine.scanCloudDuplicates(
+                channelId = channelId,
+                allowFullFileExactVerification = allowFullFileExactVerification
+            )
         }
+    }
+
+    fun startCloudDuplicateExactVerification() {
+        startCloudDuplicateScan(allowFullFileExactVerification = true)
     }
 
     fun pauseCloudDuplicateScan() {
@@ -2654,6 +2684,18 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    fun keepCloudDuplicateCopy(groupId: String, internalId: String) {
+        cloudDuplicateEngine.keepCopyInGroup(groupId, internalId)
+    }
+
+    fun selectAllDuplicatesInCloudGroup(groupId: String) {
+        cloudDuplicateEngine.selectAllDuplicatesInGroup(groupId)
+    }
+
+    fun deselectAllInCloudGroup(groupId: String) {
+        cloudDuplicateEngine.deselectAllInGroup(groupId)
+    }
+
     fun toggleCloudDuplicateSelection(internalId: String) {
         cloudDuplicateEngine.toggleSelection(internalId)
     }
@@ -2670,7 +2712,9 @@ class VaultViewModel @Inject constructor(
         val channelId = settings.value.selectedChannelId ?: return
         viewModelScope.launch {
             val summary = cloudDuplicateEngine.deleteSelectedCloudDuplicates(channelId)
-            if (summary.deletedIds.isNotEmpty()) {
+            if (!summary.permissionDeniedError.isNullOrBlank()) {
+                _snackbarEvents.tryEmit(summary.permissionDeniedError)
+            } else if (summary.deletedIds.isNotEmpty()) {
                 _snackbarEvents.tryEmit(
                     "Deleted ${summary.deletedIds.size} cloud file(s) (${HashUtils.formatBytes(summary.freedBytes)})."
                 )

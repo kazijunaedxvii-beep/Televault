@@ -295,7 +295,7 @@ fun TeleVaultPhotoViewer(
         isZoomed = false
     }
 
-    val networkTier = remember(pagerState.currentPage, context) {
+    val networkTier = remember(pagerState.settledPage, context) {
         NetworkAdaptiveImagePolicy.detectNetworkTier(context)
     }
 
@@ -319,7 +319,8 @@ fun TeleVaultPhotoViewer(
             isZoomedOrFullRequested = false
         )
         val currentIdx = pagerState.currentPage
-        val desiredIndices = listOf(currentIdx + 1, currentIdx - 1).filter { it in pagerPhotos.indices }
+        val desiredIndices = listOf(currentIdx + 1, currentIdx - 1, currentIdx + 2, currentIdx - 2)
+            .filter { it in pagerPhotos.indices }
         val desiredIds = desiredIndices.map { pagerPhotos[it].id }.toSet()
 
         val iter = activePreloadHandles.entries.iterator()
@@ -602,12 +603,13 @@ fun TeleVaultPhotoViewer(
         } else {
             val singlePageFling = PagerDefaults.flingBehavior(
                 state = pagerState,
-                pagerSnapDistance = PagerSnapDistance.atMost(1)
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapPositionalThreshold = 0.2f
             )
             HorizontalPager(
                 state = pagerState,
                 key = { idx -> pagerPhotos[idx].id },
-                beyondViewportPageCount = 1,
+                beyondViewportPageCount = 2,
                 flingBehavior = singlePageFling,
                 userScrollEnabled = !isZoomed && !isInlineRotating && !isCropMode,
                 modifier = Modifier

@@ -18,9 +18,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BackupHistoryEntity::class,
         MediaItemEntity::class,
         AudioMetadataEntity::class,
-        CloudFileFingerprintEntity::class
+        CloudFileFingerprintEntity::class,
+        CloudDuplicateScanCheckpointEntity::class,
+        CloudDuplicateDeleteLogEntity::class
     ],
-    version = 9,
+    version = 11,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -36,6 +38,8 @@ abstract class CloudDatabase : RoomDatabase() {
     abstract fun mediaItemDao(): MediaItemDao
     abstract fun audioMetadataDao(): AudioMetadataDao
     abstract fun cloudFileFingerprintDao(): CloudFileFingerprintDao
+    abstract fun cloudDuplicateCheckpointDao(): CloudDuplicateCheckpointDao
+    abstract fun cloudDuplicateDeleteLogDao(): CloudDuplicateDeleteLogDao
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {
@@ -190,6 +194,111 @@ abstract class CloudDatabase : RoomDatabase() {
                     "CREATE INDEX IF NOT EXISTS `index_media_items_trashedAt_isVaultLocked_dateTaken_id` " +
                         "ON `media_items` (`trashedAt`, `isVaultLocked`, `dateTaken`, `id`)"
                 )
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `telegramMessageId` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `mimeType` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `uploadTimestamp` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `indexStatus` TEXT NOT NULL DEFAULT 'PENDING'")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `sha256Verified` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `lastVerifiedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `pHashBand0` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `pHashBand1` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `pHashBand2` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `pHashBand3` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `dHashBand0` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `dHashBand1` INTEGER")
+                db.execSQL("ALTER TABLE `cloud_file_fingerprints` ADD COLUMN `aspectBucket` INTEGER NOT NULL DEFAULT 0")
+
+                // Backfill LSH bands for existing fingerprinted photos
+                db.execSQL(
+                    "UPDATE `cloud_file_fingerprints` SET " +
+                        "`pHashBand0` = (`photoPHash` & 65535), " +
+                        "`pHashBand1` = ((`photoPHash` >> 16) & 65535), " +
+                        "`pHashBand2` = ((`photoPHash` >> 32) & 65535), " +
+                        "`pHashBand3` = ((`photoPHash` >> 48) & 65535) " +
+                        "WHERE `photoPHash` IS NOT NULL"
+                )
+                db.execSQL(
+                    "UPDATE `cloud_file_fingerprints` SET " +
+                        "`dHashBand0` = (`photoDHash` & 65535), " +
+                        "`dHashBand1` = ((`photoDHash` >> 16) & 65535) " +
+                        "WHERE `photoDHash` IS NOT NULL"
+                )
+                db.execSQL(
+                    "UPDATE `cloud_file_fingerprints` SET `indexStatus` = CASE " +
+                        "WHEN `sha256Hash` != '' AND LENGTH(`sha256Hash`) = 64 THEN 'VERIFIED_EXACT' " +
+                        "WHEN `photoPHash` IS NOT NULL THEN 'INDEXED_THUMBNAIL' " +
+                        "WHEN `status` = 'FAILED' THEN 'FAILED' " +
+                        "ELSE 'PENDING' END, " +
+                        "`sha256Verified` = CASE WHEN `sha256Hash` != '' AND LENGTH(`sha256Hash`) = 64 THEN 1 ELSE 0 END"
+                )
+
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_telegramMessageId` ON `cloud_file_fingerprints` (`telegramChannelId`, `telegramMessageId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_indexStatus` ON `cloud_file_fingerprints` (`telegramChannelId`, `indexStatus`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_pHashBand0` ON `cloud_file_fingerprints` (`telegramChannelId`, `pHashBand0`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_pHashBand1` ON `cloud_file_fingerprints` (`telegramChannelId`, `pHashBand1`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_pHashBand2` ON `cloud_file_fingerprints` (`telegramChannelId`, `pHashBand2`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_file_fingerprints_telegramChannelId_pHashBand3` ON `cloud_file_fingerprints` (`telegramChannelId`, `pHashBand3`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cloud_duplicate_scan_checkpoints` (
+                        `channelId` INTEGER NOT NULL,
+                        `phase` TEXT NOT NULL,
+                        `lastCursorTimestamp` INTEGER NOT NULL,
+                        `lastCursorMessageId` INTEGER NOT NULL,
+                        `lastCursorInternalId` TEXT NOT NULL,
+                        `totalCloudFiles` INTEGER NOT NULL,
+                        `totalCloudPhotos` INTEGER NOT NULL,
+                        `totalIndexed` INTEGER NOT NULL,
+                        `scannedCount` INTEGER NOT NULL,
+                        `downloadedBytes` INTEGER NOT NULL,
+                        `lastScanDurationMs` INTEGER NOT NULL,
+                        `lastScanStartedAt` INTEGER NOT NULL,
+                        `lastScanCompletedAt` INTEGER NOT NULL,
+                        `errorSummary` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`channelId`)
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cloud_duplicate_delete_logs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `channelId` INTEGER NOT NULL,
+                        `internalId` TEXT NOT NULL,
+                        `telegramMessageId` INTEGER NOT NULL,
+                        `filename` TEXT NOT NULL,
+                        `fileSize` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `reason` TEXT,
+                        `timestamp` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_duplicate_delete_logs_channelId_timestamp` ON `cloud_duplicate_delete_logs` (`channelId`, `timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cloud_duplicate_delete_logs_internalId` ON `cloud_duplicate_delete_logs` (`internalId`)")
+            }
+        }
+
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `source` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `destination` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `category` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `isKeepOffline` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `retryCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `localOutputPath` TEXT")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `sourceUri` TEXT")
+                db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `idempotencyKey` TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_status` ON `transfer_records` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_idempotencyKey` ON `transfer_records` (`idempotencyKey`)")
             }
         }
     }

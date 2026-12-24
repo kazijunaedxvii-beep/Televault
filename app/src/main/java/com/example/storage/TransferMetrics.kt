@@ -1,5 +1,7 @@
 package com.example.storage
 
+import com.example.core.util.CloudFileCategory
+import com.example.core.util.CloudFileClassifier
 import com.example.database.PendingUploadEntity
 import com.example.database.SyncStatus
 import com.example.database.TransferDirection
@@ -209,13 +211,16 @@ object TransferMetricsFormatter {
                 continue
             }
             when (rec.status) {
-                TransferStatus.ACTIVE.name -> {
+                TransferStatus.ACTIVE.name,
+                TransferStatus.RETRYING.name -> {
                     activeCount++
                     totalBytes += rec.totalBytes.coerceAtLeast(0L)
                     transferredBytes += rec.transferredBytes.coerceIn(0L, rec.totalBytes.coerceAtLeast(rec.transferredBytes))
                     combinedSpeed += rec.speedBytesPerSec.coerceAtLeast(0L)
                 }
-                TransferStatus.PENDING.name, TransferStatus.PAUSED.name -> {
+                TransferStatus.PENDING.name,
+                TransferStatus.PAUSED.name,
+                TransferStatus.WAITING_FOR_NETWORK.name -> {
                     queuedCount++
                     totalBytes += rec.totalBytes.coerceAtLeast(0L)
                     transferredBytes += rec.transferredBytes.coerceIn(0L, rec.totalBytes.coerceAtLeast(rec.transferredBytes))
@@ -236,5 +241,72 @@ object TransferMetricsFormatter {
             transferredActiveBytes = transferredBytes.coerceAtMost(totalBytes),
             combinedSpeedBytesPerSec = combinedSpeed
         )
+    }
+}
+
+/**
+ * Single source of truth for transfer category, source, destination labels, and deterministic
+ * idempotency keys across uploads, downloads, Keep Offline pins, and Share Sheet imports.
+ */
+object TransferMetadataHelper {
+    const val SOURCE_CLOUD = "TeleVault Cloud"
+    const val SOURCE_DEVICE = "Device"
+    const val SOURCE_SHARE_SHEET = "Share Sheet"
+
+    fun resolveCategory(mimeType: String?, fileName: String?): CloudFileCategory =
+        CloudFileClassifier.classifyMeta(mimeType, fileName)
+
+    fun resolveUploadDestination(mimeType: String?, fileName: String?): String =
+        resolveCategory(mimeType, fileName).displayLabel
+
+    fun resolveDownloadDestination(
+        mimeType: String?,
+        fileName: String?,
+        pinOffline: Boolean,
+        exportToGallery: Boolean
+    ): String {
+        val cat = resolveCategory(mimeType, fileName)
+        return when {
+            exportToGallery && cat == CloudFileCategory.VIDEO -> "Movies/TeleVault"
+            exportToGallery -> "Pictures/TeleVault"
+            pinOffline && cat == CloudFileCategory.MUSIC -> "Offline & Music/TeleVault"
+            pinOffline && (cat == CloudFileCategory.DOCUMENT || cat == CloudFileCategory.ARCHIVE || cat == CloudFileCategory.OTHER) ->
+                "Offline & Downloads/TeleVault"
+            pinOffline -> "Offline Vault"
+            else -> "Device Cache"
+        }
+    }
+
+    fun downloadIdempotencyKey(internalId: String): String = "dl:$internalId"
+
+    fun uploadIdempotencyKey(uploadId: String, sha256: String? = null): String =
+        if (!sha256.isNullOrBlank()) "up:sha:${sha256.lowercase()}" else "up:id:$uploadId"
+
+    fun shareIntentIdempotencyKey(uriStrings: List<String>, sha256: String? = null): String =
+        if (!sha256.isNullOrBlank()) {
+            "share:sha:${sha256.lowercase()}"
+        } else {
+            val joined = uriStrings.sorted().joinToString("|")
+            "share:uri:${joined.hashCode().toUInt().toString(16)}"
+        }
+
+    fun isNetworkFailure(error: Throwable?): Boolean {
+        if (error == null) return false
+        if (error is java.net.UnknownHostException ||
+            error is java.net.SocketTimeoutException ||
+            error is java.net.ConnectException ||
+            error is java.io.IOException
+        ) {
+            return true
+        }
+        val msg = error.message?.lowercase().orEmpty()
+        return msg.contains("no network") ||
+            msg.contains("offline") ||
+            msg.contains("connection") ||
+            msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            msg.contains("network") ||
+            msg.contains("unreachable") ||
+            msg.contains("reset by peer")
     }
 }

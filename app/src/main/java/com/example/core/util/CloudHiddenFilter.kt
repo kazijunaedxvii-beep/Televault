@@ -34,6 +34,10 @@ object CloudHiddenFilter {
         "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma", "amr", "mid", "midi", "ape", "alac", "aiff", "m4b"
     )
 
+    private val ARCHIVE_EXTENSIONS = setOf(
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst"
+    )
+
     private val MUSIC_DIR_SEGMENTS = setOf(
         "music", "audio", "songs", "podcasts", "audiobooks", "ringtones", "notifications", "alarms",
         "recordings", "voice recorder", "voicenotes", "call recordings", "musicplayer"
@@ -71,7 +75,7 @@ object CloudHiddenFilter {
         val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
         // Never classify an audio, video, or document file as a photo even if it carries
         // an erroneous image/* MIME type (e.g. from embedded album artwork or doc preview).
-        if (ext in AUDIO_EXTENSIONS || ext in VIDEO_EXTENSIONS || ext in DOCUMENT_EXTENSIONS) {
+        if (ext in AUDIO_EXTENSIONS || ext in VIDEO_EXTENSIONS || ext in DOCUMENT_EXTENSIONS || ext in ARCHIVE_EXTENSIONS) {
             return false
         }
         if (!mimeType.isNullOrBlank()) {
@@ -89,7 +93,7 @@ object CloudHiddenFilter {
 
     fun isVideoMimeOrExtension(mimeType: String?, fileName: String?): Boolean {
         val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
-        if (ext in AUDIO_EXTENSIONS || ext in DOCUMENT_EXTENSIONS || ext in IMAGE_EXTENSIONS) {
+        if (ext in AUDIO_EXTENSIONS || ext in DOCUMENT_EXTENSIONS || ext in IMAGE_EXTENSIONS || ext in ARCHIVE_EXTENSIONS) {
             return false
         }
         if (!mimeType.isNullOrBlank()) {
@@ -260,6 +264,30 @@ object CloudHiddenFilter {
         }
     }
 
+    fun isArchiveMimeOrExtension(mimeType: String?, fileName: String?): Boolean {
+        if (isImageMimeOrExtension(mimeType, fileName) ||
+            isVideoMimeOrExtension(mimeType, fileName) ||
+            isAudioMimeOrExtension(mimeType, fileName)
+        ) {
+            return false
+        }
+        val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        // OOXML / EPUB are ZIP containers but must stay categorized as Documents
+        if (ext in DOCUMENT_EXTENSIONS) return false
+        if (ext in ARCHIVE_EXTENSIONS) return true
+        val mime = mimeType?.trim()?.lowercase().orEmpty()
+        return mime == "application/zip" ||
+            mime == "application/x-zip-compressed" ||
+            mime == "application/x-rar-compressed" ||
+            mime == "application/vnd.rar" ||
+            mime == "application/x-7z-compressed" ||
+            mime == "application/x-tar" ||
+            mime == "application/gzip" ||
+            mime == "application/x-gzip" ||
+            mime == "application/x-bzip2" ||
+            mime == "application/x-xz"
+    }
+
     fun isDocumentMimeOrExtension(mimeType: String?, fileName: String?): Boolean {
         if (isImageMimeOrExtension(mimeType, fileName) ||
             isVideoMimeOrExtension(mimeType, fileName) ||
@@ -268,6 +296,7 @@ object CloudHiddenFilter {
             return false
         }
         val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        if (ext in ARCHIVE_EXTENSIONS) return false
         if (ext in DOCUMENT_EXTENSIONS) return true
         val mime = mimeType?.trim()?.lowercase().orEmpty()
         return mime == "application/pdf" ||
@@ -331,6 +360,12 @@ object CloudHiddenFilter {
             "rtf" -> "application/rtf"
             "epub" -> "application/epub+zip"
             "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz", "tgz" -> "application/gzip"
+            "bz2" -> "application/x-bzip2"
+            "xz" -> "application/x-xz"
             else -> cleaned.ifBlank { "application/octet-stream" }
         }
     }

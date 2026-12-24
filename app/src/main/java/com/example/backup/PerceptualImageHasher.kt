@@ -39,12 +39,19 @@ data class PerceptualFingerprint(
     val heightPx: Int
 )
 
+enum class VisualMatchTier {
+    NONE,
+    POSSIBLE_SIMILAR,
+    HIGH_CONFIDENCE_VISUAL
+}
+
 data class SimilarityMatch(
     val isSimilar: Boolean,
     val pHashDistance: Int,
     val dHashDistance: Int,
     val normDistance: Int,
-    val similarityPercent: Int
+    val similarityPercent: Int,
+    val tier: VisualMatchTier = if (isSimilar) VisualMatchTier.POSSIBLE_SIMILAR else VisualMatchTier.NONE
 )
 
 object PerceptualImageHasher {
@@ -274,20 +281,91 @@ object PerceptualImageHasher {
 
         // Conservative thresholds enforcing >= 80% visual similarity to catch bursts, resized/compressed
         // copies, screenshots, and brightness/contrast variations without flagging unrelated photos.
+        val isHighConfidence = aspectCompatible && (
+            (percent >= 92 && pDist <= 4 && dDist <= 6) ||
+                (percent >= 90 && pDist <= 3 && dDist <= 8 && nDist <= 6)
+            )
         val isSimilar = aspectCompatible && percent >= 80 && (
             (pDist <= 10 && dDist <= 14) ||
                 (pDist <= 8) ||
                 (dDist <= 8 && pDist <= 14) ||
                 (nDist <= 8 && pDist <= 12)
             )
+        val tier = when {
+            isHighConfidence -> VisualMatchTier.HIGH_CONFIDENCE_VISUAL
+            isSimilar -> VisualMatchTier.POSSIBLE_SIMILAR
+            else -> VisualMatchTier.NONE
+        }
 
         return SimilarityMatch(
             isSimilar = isSimilar,
             pHashDistance = pDist,
             dHashDistance = dDist,
             normDistance = nDist,
-            similarityPercent = percent
+            similarityPercent = percent,
+            tier = tier
         )
+    }
+
+    /**
+     * Computes a [PerceptualFingerprint] strictly from in-memory thumbnail bytes.
+     * NEVER writes to disk cache or retains entries in static memory maps, ensuring
+     * 100k+ cloud scans maintain bounded RAM and leave zero persistent scan media cache.
+     */
+    fun computeFingerprintFromBytes(
+        bytes: ByteArray,
+        knownWidth: Int = 0,
+        knownHeight: Int = 0
+    ): PerceptualFingerprint? {
+        if (bytes.isEmpty()) return null
+        var outW = knownWidth
+        var outH = knownHeight
+        val decoded: Bitmap? = runCatching {
+            val orient = runCatching {
+                bytes.inputStream().use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0 && (outW <= 0 || outH <= 0)) {
+                val swapped = orient == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orient == ExifInterface.ORIENTATION_ROTATE_270 ||
+                    orient == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orient == ExifInterface.ORIENTATION_TRANSVERSE
+                outW = if (swapped) bounds.outHeight else bounds.outWidth
+                outH = if (swapped) bounds.outWidth else bounds.outHeight
+            }
+            val maxDim = max(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 256) sample *= 2
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            applyExifOrientation(rawBmp, orient)
+        }.getOrNull()
+
+        if (decoded == null || decoded.isRecycled) return null
+        return try {
+            computeFingerprintFromBitmap(decoded, outW, outH)
+        } finally {
+            if (!decoded.isRecycled) decoded.recycle()
+        }
+    }
+
+    /** 16-bit band extraction for O(N) multi-index LSH candidate lookup. */
+    fun hashBand(hash: Long, bandIndex: Int): Int =
+        ((hash ushr (bandIndex * 16)) and 0xFFFFL).toInt()
+
+    /** Coarse log-aspect bucket (~10% bins) compatible with [compare]'s 0.38 log-diff guard. */
+    fun aspectBucket(aspectRatio: Float): Int {
+        if (aspectRatio <= 0f || !aspectRatio.isFinite()) return 0
+        return (ln(aspectRatio.coerceIn(0.05f, 20f).toDouble()) * 10.0).roundToInt()
     }
 
     /**

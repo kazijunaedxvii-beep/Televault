@@ -93,7 +93,7 @@ class FeatureEnhancementsTest {
         assertEquals(CloudFileCategory.DOCUMENT, CloudFileClassifier.classify(files[3]))
         assertEquals(CloudFileCategory.MUSIC, CloudFileClassifier.classify(files[4]))
         assertEquals(CloudFileCategory.MUSIC, CloudFileClassifier.classify(files[5]))
-        assertEquals(CloudFileCategory.OTHER, CloudFileClassifier.classify(files[6]))
+        assertEquals(CloudFileCategory.ARCHIVE, CloudFileClassifier.classify(files[6]))
 
         val partitioned = CloudFileClassifier.partitionOthersSection(files)
         assertEquals(listOf("d1", "d2"), partitioned.documentFiles.map { it.internalId })

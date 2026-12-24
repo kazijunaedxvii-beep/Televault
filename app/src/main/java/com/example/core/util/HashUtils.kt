@@ -84,26 +84,34 @@ object HashUtils {
     }
 
     fun resolveFileMetadata(contentResolver: ContentResolver, uri: Uri): UriMetadata {
-        var name = "file_${System.currentTimeMillis()}"
+        var name: String? = null
         var size = 0L
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIdx >= 0) {
-                    name = cursor.getString(nameIdx) ?: name
-                }
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                    size = cursor.getLong(sizeIdx)
+        runCatching {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    }
                 }
             }
         }
+        val resolvedName = name
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.substringBefore('?')?.takeIf { it.isNotBlank() }
+            ?: "file_${System.currentTimeMillis()}"
+        if (size <= 0L && uri.scheme.equals("file", ignoreCase = true)) {
+            size = uri.path?.let { File(it).takeIf(File::exists)?.length() } ?: 0L
+        }
         val detectedMime = contentResolver.getType(uri)
             ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                name.substringAfterLast('.', "").lowercase()
+                resolvedName.substringAfterLast('.', "").lowercase()
             )
             ?: "application/octet-stream"
-        return UriMetadata(name = name, size = size, mimeType = detectedMime)
+        return UriMetadata(name = resolvedName, size = size, mimeType = detectedMime)
     }
 
     fun sanitizeFilename(name: String): String {

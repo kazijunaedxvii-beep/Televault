@@ -1295,7 +1295,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onPauseAll = viewModel::pauseAllTransfers,
                                     onResumeAll = viewModel::resumeAllTransfers,
                                     onDeleteSelected = viewModel::deleteSelectedTransfers,
-                                    onRedownloadSelected = viewModel::redownloadSelectedTransfers
+                                    onRedownloadSelected = viewModel::redownloadSelectedTransfers,
+                                    onClearCompleted = viewModel::clearCompletedTransfers
                                 )
                             }
 
@@ -1330,16 +1331,23 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             composable<DuplicatesRoute> {
                                 val cloudDuplicateState by viewModel.cloudDuplicateScanState.collectAsStateWithLifecycle()
                                 val allCloudFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                LaunchedEffect(Unit) {
+                                    viewModel.loadCloudDuplicateStatus()
+                                }
                                 CloudDuplicatesScreen(
                                     scanState = cloudDuplicateState,
                                     cloudFiles = allCloudFiles,
                                     onBack = { navController.popBackStack() },
-                                    onStartScan = viewModel::startCloudDuplicateScan,
+                                    onStartScan = { viewModel.startCloudDuplicateScan(false) },
+                                    onStartExactVerification = viewModel::startCloudDuplicateExactVerification,
                                     onPauseScan = viewModel::pauseCloudDuplicateScan,
                                     onResumeScan = viewModel::resumeCloudDuplicateScan,
                                     onCancelScan = viewModel::cancelCloudDuplicateScan,
                                     onToggleWifiOnly = viewModel::setCloudDuplicateWifiOnly,
                                     onToggleSelect = viewModel::toggleCloudDuplicateSelection,
+                                    onKeepCopy = viewModel::keepCloudDuplicateCopy,
+                                    onSelectGroupExtras = viewModel::selectAllDuplicatesInCloudGroup,
+                                    onDeselectGroup = viewModel::deselectAllInCloudGroup,
                                     onSelectExactExtras = viewModel::selectAllExactCloudDuplicateExtras,
                                     onClearSelection = viewModel::clearCloudDuplicateSelection,
                                     onConfirmDelete = viewModel::deleteSelectedCloudDuplicates,

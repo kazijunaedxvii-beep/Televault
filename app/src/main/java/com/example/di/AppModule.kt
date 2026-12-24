@@ -7,6 +7,8 @@ import com.example.database.BackupFolderDao
 import com.example.database.BackupHistoryDao
 import com.example.database.BackupTrackedFileDao
 import com.example.database.CloudDatabase
+import com.example.database.CloudDuplicateCheckpointDao
+import com.example.database.CloudDuplicateDeleteLogDao
 import com.example.database.CloudFileDao
 import com.example.database.CloudFileFingerprintDao
 import com.example.database.FileVersionDao
@@ -43,7 +45,9 @@ object DatabaseModule {
                 CloudDatabase.MIGRATION_5_6,
                 CloudDatabase.MIGRATION_6_7,
                 CloudDatabase.MIGRATION_7_8,
-                CloudDatabase.MIGRATION_8_9
+                CloudDatabase.MIGRATION_8_9,
+                CloudDatabase.MIGRATION_9_10,
+                CloudDatabase.MIGRATION_10_11
             )
             .fallbackToDestructiveMigration()
             .build()
@@ -84,6 +88,12 @@ object DatabaseModule {
 
     @Provides
     fun provideCloudFileFingerprintDao(db: CloudDatabase): CloudFileFingerprintDao = db.cloudFileFingerprintDao()
+
+    @Provides
+    fun provideCloudDuplicateCheckpointDao(db: CloudDatabase): CloudDuplicateCheckpointDao = db.cloudDuplicateCheckpointDao()
+
+    @Provides
+    fun provideCloudDuplicateDeleteLogDao(db: CloudDatabase): CloudDuplicateDeleteLogDao = db.cloudDuplicateDeleteLogDao()
 }
 
 @Module

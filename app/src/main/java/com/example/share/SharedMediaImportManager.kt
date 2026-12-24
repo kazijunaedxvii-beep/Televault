@@ -12,7 +12,12 @@ import com.example.database.CloudFileEntity
 import com.example.database.PendingUploadDao
 import com.example.database.PendingUploadEntity
 import com.example.database.SyncStatus
+import com.example.database.TransferDirection
+import com.example.database.TransferRecordDao
+import com.example.database.TransferRecordEntity
+import com.example.database.TransferStatus
 import com.example.core.prefs.AppSettingsRepository
+import com.example.storage.TransferMetadataHelper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +58,7 @@ class SharedMediaImportManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val cloudFileDao: CloudFileDao,
     private val pendingUploadDao: PendingUploadDao,
+    private val transferRecordDao: TransferRecordDao,
     private val settingsRepository: AppSettingsRepository,
     private val metadataExtractor: SharedMediaMetadataExtractor
 ) {
@@ -116,16 +122,62 @@ class SharedMediaImportManager @Inject constructor(
             total = uris.size
         )
 
+        val persistable = intent?.flags?.and(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0
         try {
             uris.forEachIndexed { index, uri ->
                 var tempPartFile: File? = null
+                val uploadId = UUID.randomUUID().toString()
+                val transferId = "up_$uploadId"
+                val now = System.currentTimeMillis()
+                var registeredTransferName = "shared_${now}_${index + 1}"
+                var registeredMime = declaredIntentMime ?: "application/octet-stream"
+                var registeredSize = 0L
                 try {
+                    if (persistable && uri.scheme == "content") {
+                        runCatching {
+                            context.contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        }
+                    }
+
                     val uriMeta = runCatching {
                         HashUtils.resolveFileMetadata(context.contentResolver, uri)
                     }.getOrNull()
                     val rawName = uriMeta?.name?.takeIf { it.isNotBlank() }
-                        ?: "shared_${System.currentTimeMillis()}_${index + 1}"
+                        ?: uri.lastPathSegment?.substringAfterLast('/')?.substringBefore('?')?.takeIf { it.isNotBlank() }
+                        ?: "shared_${now}_${index + 1}"
                     val sanitizedName = HashUtils.sanitizeFilename(rawName)
+                    registeredTransferName = sanitizedName
+                    registeredSize = (uriMeta?.size ?: 0L).coerceAtLeast(0L)
+                    registeredMime = uriMeta?.mimeType?.takeIf {
+                        it.isNotBlank() && !it.equals("application/octet-stream", ignoreCase = true)
+                    } ?: declaredIntentMime ?: "application/octet-stream"
+
+                    // Register persistent transfer record BEFORE copying or uploading begins.
+                    val preCategory = TransferMetadataHelper.resolveCategory(registeredMime, sanitizedName)
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = transferId,
+                            fileInternalId = uploadId,
+                            fileName = sanitizedName,
+                            mimeType = registeredMime,
+                            direction = TransferDirection.UPLOAD.name,
+                            totalBytes = registeredSize,
+                            transferredBytes = 0L,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.INITIALIZING.name,
+                            errorMessage = null,
+                            createdAt = now + index,
+                            updatedAt = now + index,
+                            source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                            destination = preCategory.displayLabel,
+                            category = preCategory.name,
+                            sourceUri = uri.toString(),
+                            idempotencyKey = TransferMetadataHelper.shareIntentIdempotencyKey(listOf(uri.toString()))
+                        )
+                    )
 
                     _progress.value = SharedImportProgress(
                         isImporting = true,
@@ -142,26 +194,68 @@ class SharedMediaImportManager @Inject constructor(
                             HashUtils.sha256AndCopy(input, out)
                         }
                     } ?: run {
+                        transferRecordDao.upsert(
+                            TransferRecordEntity(
+                                transferId = transferId,
+                                fileInternalId = uploadId,
+                                fileName = sanitizedName,
+                                mimeType = registeredMime,
+                                direction = TransferDirection.UPLOAD.name,
+                                totalBytes = registeredSize,
+                                transferredBytes = 0L,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.FAILED.name,
+                                errorMessage = "Unable to open shared file",
+                                createdAt = now + index,
+                                updatedAt = System.currentTimeMillis(),
+                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                                destination = preCategory.displayLabel,
+                                category = preCategory.name,
+                                sourceUri = uri.toString()
+                            )
+                        )
                         failed++
                         return@forEachIndexed
                     }
 
                     if (copyResult.bytesCopied <= 0L || !partFile.exists()) {
                         runCatching { partFile.delete() }
+                        transferRecordDao.upsert(
+                            TransferRecordEntity(
+                                transferId = transferId,
+                                fileInternalId = uploadId,
+                                fileName = sanitizedName,
+                                mimeType = registeredMime,
+                                direction = TransferDirection.UPLOAD.name,
+                                totalBytes = 0L,
+                                transferredBytes = 0L,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.FAILED.name,
+                                errorMessage = "Shared file is empty",
+                                createdAt = now + index,
+                                updatedAt = System.currentTimeMillis(),
+                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                                destination = preCategory.displayLabel,
+                                category = preCategory.name,
+                                sourceUri = uri.toString()
+                            )
+                        )
                         failed++
                         return@forEachIndexed
                     }
 
-                    // Deduplicate by SHA-256 across both local imports and cloud-indexed files.
-                    val existing = cloudFileDao.findBySha256AnyChannel(copyResult.sha256)
-                    if (existing != null) {
+                    // Deduplicate by SHA-256 across cloud-indexed, local-imported, and already-queued uploads.
+                    val existingCloud = cloudFileDao.findBySha256AnyChannel(copyResult.sha256)
+                    val existingPending = pendingUploadDao.findBySha256(copyResult.sha256)
+                    if (existingCloud != null || existingPending != null) {
                         runCatching { partFile.delete() }
+                        transferRecordDao.deleteById(transferId)
                         duplicates++
                         return@forEachIndexed
                     }
 
-                    // Inspect magic bytes from the unmodified copied file.
-                    val header = ByteArray(128)
+                    // Inspect 512-byte magic header (supports POSIX TAR at offset 257 and all media/docs/archives).
+                    val header = ByteArray(512)
                     val headerLen = runCatching {
                         partFile.inputStream().use { it.read(header) }.coerceAtLeast(0)
                     }.getOrDefault(0)
@@ -196,6 +290,7 @@ class SharedMediaImportManager @Inject constructor(
                     )
 
                     val categoryFolder = categoryFolderName(detected.category)
+                    val categoryLabel = TransferMetadataHelper.resolveCategory(detected.mimeType, finalName)
                     val timestamp = extracted.captureTimestampMs ?: System.currentTimeMillis()
                     val entity = CloudFileEntity(
                         internalId = internalId,
@@ -222,9 +317,14 @@ class SharedMediaImportManager @Inject constructor(
                     // Persist each file independently so a later failure never rolls back earlier imports.
                     cloudFileDao.upsert(entity)
 
+                    val shareIdempKey = TransferMetadataHelper.shareIntentIdempotencyKey(
+                        uriStrings = listOf(uri.toString()),
+                        sha256 = copyResult.sha256
+                    )
+
                     if (selectedChannelId != null) {
                         val pending = PendingUploadEntity(
-                            uploadId = UUID.randomUUID().toString(),
+                            uploadId = uploadId,
                             sourceUri = Uri.fromFile(destFile).toString(),
                             stagedFilePath = destFile.absolutePath,
                             thumbnailPath = extracted.thumbnailPath,
@@ -241,13 +341,81 @@ class SharedMediaImportManager @Inject constructor(
                             exifSummary = extracted.exifSummary
                         )
                         pendingUploadDao.upsert(pending)
+                        transferRecordDao.upsert(
+                            TransferRecordEntity(
+                                transferId = transferId,
+                                fileInternalId = internalId,
+                                fileName = finalName,
+                                mimeType = detected.mimeType,
+                                direction = TransferDirection.UPLOAD.name,
+                                totalBytes = copyResult.bytesCopied,
+                                transferredBytes = 0L,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.PENDING.name,
+                                errorMessage = null,
+                                createdAt = now + index,
+                                updatedAt = System.currentTimeMillis(),
+                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                                destination = categoryLabel.displayLabel,
+                                category = categoryLabel.name,
+                                sourceUri = uri.toString(),
+                                localOutputPath = destFile.absolutePath,
+                                idempotencyKey = shareIdempKey
+                            )
+                        )
+                    } else {
+                        transferRecordDao.upsert(
+                            TransferRecordEntity(
+                                transferId = transferId,
+                                fileInternalId = internalId,
+                                fileName = finalName,
+                                mimeType = detected.mimeType,
+                                direction = TransferDirection.UPLOAD.name,
+                                totalBytes = copyResult.bytesCopied,
+                                transferredBytes = copyResult.bytesCopied,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.COMPLETED.name,
+                                errorMessage = null,
+                                createdAt = now + index,
+                                updatedAt = System.currentTimeMillis(),
+                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                                destination = categoryLabel.displayLabel,
+                                category = categoryLabel.name,
+                                sourceUri = uri.toString(),
+                                localOutputPath = destFile.absolutePath,
+                                idempotencyKey = shareIdempKey
+                            )
+                        )
                     }
 
                     createdEntities.add(entity)
                     categoryCounts[detected.category] = (categoryCounts[detected.category] ?: 0) + 1
                     imported++
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
                     runCatching { tempPartFile?.delete() }
+                    runCatching {
+                        val fallbackCat = TransferMetadataHelper.resolveCategory(registeredMime, registeredTransferName)
+                        transferRecordDao.upsert(
+                            TransferRecordEntity(
+                                transferId = transferId,
+                                fileInternalId = uploadId,
+                                fileName = registeredTransferName,
+                                mimeType = registeredMime,
+                                direction = TransferDirection.UPLOAD.name,
+                                totalBytes = registeredSize,
+                                transferredBytes = 0L,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.FAILED.name,
+                                errorMessage = t.message ?: "Share import failed",
+                                createdAt = now + index,
+                                updatedAt = System.currentTimeMillis(),
+                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                                destination = fallbackCat.displayLabel,
+                                category = fallbackCat.name,
+                                sourceUri = uri.toString()
+                            )
+                        )
+                    }
                     failed++
                 }
             }
@@ -272,6 +440,7 @@ class SharedMediaImportManager @Inject constructor(
             SharedFileCategory.VIDEO -> "Videos"
             SharedFileCategory.AUDIO -> "Music"
             SharedFileCategory.DOCUMENT -> "Documents"
+            SharedFileCategory.ARCHIVE -> "Archives"
             SharedFileCategory.OTHER -> "Others"
         }
 

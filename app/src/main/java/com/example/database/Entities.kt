@@ -46,6 +46,8 @@ enum class TransferStatus {
     INITIALIZING,
     ACTIVE,
     PAUSED,
+    WAITING_FOR_NETWORK,
+    RETRYING,
     COMPLETED,
     FAILED,
     CANCELLED
@@ -204,7 +206,9 @@ data class FileVersionEntity(
     tableName = "transfer_records",
     indices = [
         Index(value = ["updatedAt"]),
-        Index(value = ["direction"])
+        Index(value = ["direction"]),
+        Index(value = ["status"]),
+        Index(value = ["idempotencyKey"])
     ]
 )
 data class TransferRecordEntity(
@@ -219,7 +223,15 @@ data class TransferRecordEntity(
     val status: String = TransferStatus.PENDING.name,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val source: String = "",
+    val destination: String = "",
+    val category: String = "",
+    val isKeepOffline: Boolean = false,
+    val retryCount: Int = 0,
+    val localOutputPath: String? = null,
+    val sourceUri: String? = null,
+    val idempotencyKey: String? = null
 )
 
 @Immutable
@@ -405,6 +417,16 @@ enum class FingerprintStatus {
     SKIPPED
 }
 
+enum class DuplicateIndexStatus {
+    PENDING,
+    INDEXED_METADATA,
+    INDEXED_THUMBNAIL,
+    VERIFIED_EXACT,
+    FAILED,
+    STALE,
+    DELETED
+}
+
 @Immutable
 @Entity(
     tableName = "cloud_file_fingerprints",
@@ -412,7 +434,13 @@ enum class FingerprintStatus {
         Index(value = ["telegramChannelId"]),
         Index(value = ["sha256Hash"]),
         Index(value = ["fileSize"]),
-        Index(value = ["status"])
+        Index(value = ["status"]),
+        Index(value = ["telegramChannelId", "telegramMessageId"]),
+        Index(value = ["telegramChannelId", "indexStatus"]),
+        Index(value = ["telegramChannelId", "pHashBand0"]),
+        Index(value = ["telegramChannelId", "pHashBand1"]),
+        Index(value = ["telegramChannelId", "pHashBand2"]),
+        Index(value = ["telegramChannelId", "pHashBand3"])
     ]
 )
 data class CloudFileFingerprintEntity(
@@ -437,5 +465,60 @@ data class CloudFileFingerprintEntity(
     val fingerprintVersion: Int = 1,
     val status: String = FingerprintStatus.PENDING.name,
     val errorMessage: String? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+    // v10 enterprise cloud duplicate index fields (defaults preserve v8/v9 rows)
+    val telegramMessageId: Long = 0L,
+    val mimeType: String = "",
+    val uploadTimestamp: Long = 0L,
+    val indexStatus: String = DuplicateIndexStatus.PENDING.name,
+    val sha256Verified: Boolean = false,
+    val lastVerifiedAt: Long = 0L,
+    val pHashBand0: Int? = null,
+    val pHashBand1: Int? = null,
+    val pHashBand2: Int? = null,
+    val pHashBand3: Int? = null,
+    val dHashBand0: Int? = null,
+    val dHashBand1: Int? = null,
+    val aspectBucket: Int = 0
+)
+
+@Immutable
+@Entity(tableName = "cloud_duplicate_scan_checkpoints")
+data class CloudDuplicateScanCheckpointEntity(
+    @PrimaryKey val channelId: Long,
+    val phase: String = "IDLE",
+    val lastCursorTimestamp: Long = Long.MAX_VALUE,
+    val lastCursorMessageId: Long = Long.MAX_VALUE,
+    val lastCursorInternalId: String = "",
+    val totalCloudFiles: Int = 0,
+    val totalCloudPhotos: Int = 0,
+    val totalIndexed: Int = 0,
+    val scannedCount: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val lastScanDurationMs: Long = 0L,
+    val lastScanStartedAt: Long = 0L,
+    val lastScanCompletedAt: Long = 0L,
+    val errorSummary: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Immutable
+@Entity(
+    tableName = "cloud_duplicate_delete_logs",
+    indices = [
+        Index(value = ["channelId", "timestamp"]),
+        Index(value = ["internalId"])
+    ]
+)
+data class CloudDuplicateDeleteLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val channelId: Long,
+    val internalId: String,
+    val telegramMessageId: Long,
+    val filename: String,
+    val fileSize: Long,
+    val status: String,
+    val reason: String? = null,
+    val timestamp: Long = System.currentTimeMillis()
+)
+

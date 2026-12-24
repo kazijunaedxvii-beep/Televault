@@ -157,9 +157,9 @@ class GalleryPerfAndShareTest {
     @Test
     fun fileTypeDetector_fallsBackToMimeAndExtensionForUnknownHeader() {
         val unknown = byteArrayOf(0x01, 0x02, 0x03, 0x04)
-        val zipOther = FileTypeDetector.detect(unknown, "application/zip", "archive.zip")
-        assertEquals(SharedFileCategory.OTHER, zipOther.category)
-        assertEquals("application/zip", zipOther.mimeType)
+        val zipArchive = FileTypeDetector.detect(unknown, "application/zip", "archive.zip")
+        assertEquals(SharedFileCategory.ARCHIVE, zipArchive.category)
+        assertEquals("application/zip", zipArchive.mimeType)
 
         val docx = FileTypeDetector.detect(unknown, null, "report.docx")
         assertEquals(SharedFileCategory.DOCUMENT, docx.category)

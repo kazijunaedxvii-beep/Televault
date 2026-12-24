@@ -2,14 +2,15 @@ package com.example.backup
 
 import android.content.Context
 import android.os.StatFs
-import androidx.compose.runtime.Immutable
 import com.example.core.prefs.AppSettingsRepository
-import com.example.core.util.CloudHiddenFilter
-import com.example.core.util.HashUtils
+import com.example.database.CloudDuplicateCheckpointDao
+import com.example.database.CloudDuplicateDeleteLogDao
+import com.example.database.CloudDuplicateScanCheckpointEntity
 import com.example.database.CloudFileDao
 import com.example.database.CloudFileEntity
 import com.example.database.CloudFileFingerprintDao
 import com.example.database.CloudFileFingerprintEntity
+import com.example.database.DuplicateIndexStatus
 import com.example.database.FingerprintStatus
 import com.example.storage.StorageRepository
 import com.example.telegram.TdLibRateLimitParser
@@ -17,6 +18,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -25,561 +29,38 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.min
 
-enum class CloudDuplicateMediaFilter(val label: String) {
-    ALL("All"),
-    PHOTOS("Photos"),
-    VIDEOS("Videos"),
-    AUDIO("Audio"),
-    DOCUMENTS("Documents")
-}
-
-enum class CloudDuplicateMatchKind {
-    EXACT,
-    SIMILAR
-}
-
-enum class CloudDuplicateScanPhase {
-    IDLE,
-    SCANNING,
-    PAUSED,
-    WAITING_FOR_WIFI,
-    COMPLETED,
-    CANCELLED,
-    ERROR
-}
-
-@Immutable
-data class CloudDuplicateEntry(
-    val internalId: String,
-    val logicalKey: String,
-    val displayName: String,
-    val mimeType: String,
-    val sizeBytes: Long,
-    val uploadTimestamp: Long,
-    val telegramChannelId: Long,
-    val telegramMessageId: Long,
-    val width: Int = 0,
-    val height: Int = 0,
-    val durationSeconds: Int = 0,
-    val thumbnailLocalPath: String? = null,
-    val localCachedPath: String? = null,
-    val sha256Hash: String = "",
-    val mediaFilter: CloudDuplicateMediaFilter,
-    val isSplitArchive: Boolean = false,
-    val splitPartCount: Int = 1,
-    val splitPartIds: List<String> = emptyList(),
-    val folderLabel: String = "Cloud Vault"
-) {
-    val pixelCount: Long
-        get() = if (width > 0 && height > 0) width.toLong() * height.toLong() else 0L
-
-    val resolutionLabel: String
-        get() = if (width > 0 && height > 0) "${width}×${height}" else ""
-
-    val allIdsToDelete: List<String>
-        get() = if (splitPartIds.isNotEmpty()) splitPartIds else listOf(internalId)
-}
-
-@Immutable
-data class CloudDuplicateGroup(
-    val groupId: String,
-    val matchKind: CloudDuplicateMatchKind,
-    val mediaFilter: CloudDuplicateMediaFilter,
-    val reason: String,
-    val similarityPercent: Int,
-    val sha256Hash: String = "",
-    val items: List<CloudDuplicateEntry>
-) {
-    val extraCount: Int
-        get() = (items.size - 1).coerceAtLeast(0)
-
-    val reclaimableBytes: Long
-        get() = if (items.size <= 1) 0L else items.drop(1).sumOf { it.sizeBytes }
-}
-
-@Immutable
-data class CloudDuplicateDeleteSummary(
-    val deletedIds: List<String> = emptyList(),
-    val freedBytes: Long = 0L,
-    val failedItems: Map<String, String> = emptyMap(),
-    val skippedSharedMessageIds: List<String> = emptyList(),
-    val protectedLastCopyIds: List<String> = emptyList()
-)
-
-@Immutable
-data class CloudDuplicateScanState(
-    val phase: CloudDuplicateScanPhase = CloudDuplicateScanPhase.IDLE,
-    val scannedCount: Int = 0,
-    val totalCount: Int = 0,
-    val skippedCachedCount: Int = 0,
-    val downloadedForHashCount: Int = 0,
-    val failedFingerprintCount: Int = 0,
-    val currentFileName: String = "",
-    val stageLabel: String = "",
-    val wifiOnly: Boolean = true,
-    val exactGroups: List<CloudDuplicateGroup> = emptyList(),
-    val similarGroups: List<CloudDuplicateGroup> = emptyList(),
-    val selectedIds: Set<String> = emptySet(),
-    val isDeleting: Boolean = false,
-    val lastDeleteSummary: CloudDuplicateDeleteSummary? = null,
-    val errorMessage: String? = null,
-    val lastCompletedAt: Long = 0L
-) {
-    val exactExtraCount: Int get() = exactGroups.sumOf { it.extraCount }
-    val similarExtraCount: Int get() = similarGroups.sumOf { it.extraCount }
-    val exactReclaimableBytes: Long get() = exactGroups.sumOf { it.reclaimableBytes }
-    val similarReclaimableBytes: Long get() = similarGroups.sumOf { it.reclaimableBytes }
-    val totalReclaimableBytes: Long get() = exactReclaimableBytes + similarReclaimableBytes
-
-    val selectedEntries: List<CloudDuplicateEntry>
-        get() {
-            val out = LinkedHashMap<String, CloudDuplicateEntry>()
-            for (group in exactGroups + similarGroups) {
-                for (item in group.items) {
-                    if (item.internalId in selectedIds) out.putIfAbsent(item.internalId, item)
-                }
-            }
-            return out.values.toList()
-        }
-
-    val selectedCount: Int get() = selectedEntries.size
-    val selectedBytes: Long get() = selectedEntries.sumOf { it.sizeBytes }
-}
-
-data class SafeCloudDeletionPlan(
-    val deletableEntities: List<CloudFileEntity>,
-    val unsharedMessageIdsToDelete: List<Long>,
-    val skippedSharedMessageIds: List<String>,
-    val protectedLastCopyIds: List<String>
-)
-
 /**
- * Pure-Kotlin cloud duplicate grouping & safety planner.
- * Strictly operates on cloud-backed entries and never touches device-only files.
+ * Enterprise-grade, zero-full-res-download Cloud Duplicate Detection & Safe Cleanup Engine.
+ *
+ * Architecture guarantees:
+ * 1. Never loads full-resolution cloud images during normal scanning (lightweight thumbnails fetched
+ *    into bounded memory bytes, hashed, and immediately discarded — zero persistent scan media cache).
+ * 2. Cursor-paginates Room metadata in bounded batches (500 rows) + flushes index batches cleanly.
+ * 3. Bounded concurrency (Semaphore(4)) + rate-limit exponential backoff for Telegram flood waits.
+ * 4. Persists scan checkpoints in Room for crash/restart/pause-resume recovery.
+ * 5. Single-scan Mutex prevents overlapping scans.
+ * 6. Streaming SHA-256 verification runs ONLY when explicitly opted in via
+ *    `allowFullFileExactVerification = true` AND strictly for size-collision candidates lacking a
+ *    verified 64-char SHA-256 hash.
+ * 7. Never auto-selects or auto-deletes any cloud files.
  */
-object CloudDuplicateLogic {
-
-    fun classifyMediaFilter(mimeType: String, filename: String): CloudDuplicateMediaFilter = when {
-        CloudHiddenFilter.isImageMimeOrExtension(mimeType, filename) -> CloudDuplicateMediaFilter.PHOTOS
-        CloudHiddenFilter.isVideoMimeOrExtension(mimeType, filename) -> CloudDuplicateMediaFilter.VIDEOS
-        CloudHiddenFilter.isAudioMimeOrExtension(mimeType, filename) -> CloudDuplicateMediaFilter.AUDIO
-        else -> CloudDuplicateMediaFilter.DOCUMENTS
-    }
-
-    fun isBackedUpCloudFile(entity: CloudFileEntity, channelId: Long? = null): Boolean {
-        if (entity.isDeleted) return false
-        if (entity.telegramChannelId == 0L || entity.telegramMessageId <= 0L) return false
-        if (channelId != null && entity.telegramChannelId != channelId) return false
-        return true
-    }
-
-    fun buildBestOrderComparator(): Comparator<CloudDuplicateEntry> = compareByDescending<CloudDuplicateEntry> {
-        it.pixelCount
-    }.thenByDescending {
-        it.sizeBytes
-    }.thenBy {
-        it.uploadTimestamp
-    }.thenBy {
-        it.internalId
-    }
-
-    /**
-     * Checks whether a cached fingerprint is still valid for the given cloud file metadata.
-     */
-    fun isFingerprintFresh(
-        file: CloudFileEntity,
-        cached: CloudFileFingerprintEntity?,
-        isSplitPart: Boolean = false
-    ): Boolean {
-        if (cached == null) return false
-        if (cached.status != FingerprintStatus.OK.name) return false
-        if (cached.fingerprintVersion != MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION) return false
-        if (!isSplitPart && cached.fileSize != file.fileSize) return false
-        if (cached.versionNumber != file.versionNumber) return false
-        if (!isSplitPart && file.sha256Hash.isNotBlank() && cached.sha256Hash.isNotBlank() &&
-            !file.sha256Hash.equals(cached.sha256Hash, ignoreCase = true)
-        ) {
-            return false
-        }
-        return true
-    }
-
-    fun toLogicalEntries(
-        files: List<CloudFileEntity>,
-        channelId: Long? = null
-    ): List<LogicalCloudFileGroup<CloudFileEntity>> {
-        val cloudOnly = files.filter { isBackedUpCloudFile(it, channelId) }
-        return SplitFileHashHelper.groupLogicalFiles(
-            items = cloudOnly,
-            idProvider = { it.internalId },
-            filenameProvider = { it.originalFilename },
-            pathKeyProvider = { it.relativePath ?: it.folderId ?: "" },
-            sizeProvider = { it.fileSize }
-        )
-    }
-
-    private fun LogicalCloudFileGroup<CloudFileEntity>.toEntry(resolvedSha: String): CloudDuplicateEntry {
-        val primary = primaryItem
-        val firstName = if (isSplit) baseFilename else primary.originalFilename
-        val media = classifyMediaFilter(primary.mimeType, firstName)
-        return CloudDuplicateEntry(
-            internalId = primary.internalId,
-            logicalKey = logicalKey,
-            displayName = firstName,
-            mimeType = primary.mimeType,
-            sizeBytes = totalSizeBytes,
-            uploadTimestamp = parts.minOfOrNull { it.second.uploadTimestamp } ?: primary.uploadTimestamp,
-            telegramChannelId = primary.telegramChannelId,
-            telegramMessageId = primary.telegramMessageId,
-            width = primary.mediaWidth,
-            height = primary.mediaHeight,
-            durationSeconds = primary.durationSeconds,
-            thumbnailLocalPath = primary.thumbnailLocalPath,
-            localCachedPath = primary.localCachedPath,
-            sha256Hash = resolvedSha,
-            mediaFilter = media,
-            isSplitArchive = isSplit,
-            splitPartCount = partCount,
-            splitPartIds = parts.map { it.second.internalId },
-            folderLabel = primary.relativePath?.substringBeforeLast('/')?.takeIf { it.isNotBlank() } ?: "Cloud Vault"
-        )
-    }
-
-    /**
-     * Builds EXACT duplicate groups strictly by matching total byte size first,
-     * then matching verified full-file SHA-256 hash (including rejoined split archives).
-     */
-    fun buildExactGroups(
-        files: List<CloudFileEntity>,
-        fingerprintsById: Map<String, CloudFileFingerprintEntity>,
-        channelId: Long? = null
-    ): List<CloudDuplicateGroup> {
-        val logicalGroups = toLogicalEntries(files, channelId)
-        val bySize = logicalGroups.groupBy { it.totalSizeBytes }.filterKeys { it > 0L }
-        val result = ArrayList<CloudDuplicateGroup>()
-        val bestOrder = buildBestOrderComparator()
-
-        for ((size, sameSizeCandidates) in bySize) {
-            if (sameSizeCandidates.size < 2) continue
-            val byHash = LinkedHashMap<String, MutableList<CloudDuplicateEntry>>()
-            for (logical in sameSizeCandidates) {
-                val fp = fingerprintsById[logical.primaryItem.internalId]
-                val sha = when {
-                    logical.isSplit -> fp?.sha256Hash.orEmpty()
-                    !fp?.sha256Hash.isNullOrBlank() -> fp!!.sha256Hash
-                    else -> logical.primaryItem.sha256Hash
-                }.trim().lowercase()
-                if (sha.isBlank()) continue
-                byHash.getOrPut(sha) { ArrayList() }.add(logical.toEntry(sha))
-            }
-
-            for ((sha, entries) in byHash) {
-                if (entries.size < 2) continue
-                val sorted = entries.sortedWith(bestOrder)
-                val primaryMedia = sorted.first().mediaFilter
-                val hasSplit = sorted.any { it.isSplitArchive }
-                result.add(
-                    CloudDuplicateGroup(
-                        groupId = "exact_${sha}_$size",
-                        matchKind = CloudDuplicateMatchKind.EXACT,
-                        mediaFilter = primaryMedia,
-                        reason = if (hasSplit) "Exact SHA-256 (rejoined split)" else "Exact SHA-256 match",
-                        similarityPercent = 100,
-                        sha256Hash = sha,
-                        items = sorted
-                    )
-                )
-            }
-        }
-
-        return result.sortedByDescending { it.reclaimableBytes }
-    }
-
-    /**
-     * Builds SIMILAR groups strictly separated from Exact matches:
-     * - Photos: PerceptualImageHasher (pHash + dHash + normalized gradient + aspect guard)
-     * - Videos: duration tolerance + sampled perceptual frame hashes
-     * - Audio: Chromaprint-style acoustic chroma delta sub-fingerprints
-     * - Documents: normalized extracted text SimHash + 3-gram shingle Jaccard similarity
-     */
-    fun buildSimilarGroups(
-        files: List<CloudFileEntity>,
-        fingerprintsById: Map<String, CloudFileFingerprintEntity>,
-        exactGroups: List<CloudDuplicateGroup> = emptyList(),
-        channelId: Long? = null
-    ): List<CloudDuplicateGroup> {
-        val logicalGroups = toLogicalEntries(files, channelId)
-        val exactGroupByItemId = HashMap<String, String>()
-        for (eg in exactGroups) {
-            for (item in eg.items) exactGroupByItemId[item.internalId] = eg.groupId
-        }
-
-        // Exclude non-best exact duplicates from similar clustering so users don't get noisy cross-cards
-        val representativeLogical = logicalGroups.filter { lg ->
-            val egId = exactGroupByItemId[lg.primaryItem.internalId] ?: return@filter true
-            exactGroups.find { it.groupId == egId }?.items?.firstOrNull()?.internalId == lg.primaryItem.internalId
-        }
-
-        val candidatesByType = representativeLogical
-            .filter { !it.isSplit }
-            .groupBy { classifyMediaFilter(it.primaryItem.mimeType, it.primaryItem.originalFilename) }
-
-        val out = ArrayList<CloudDuplicateGroup>()
-        val bestOrder = buildBestOrderComparator()
-
-        for ((mediaType, groupList) in candidatesByType) {
-            val fingerprinted = groupList.mapNotNull { lg ->
-                val fp = fingerprintsById[lg.primaryItem.internalId] ?: return@mapNotNull null
-                if (fp.status != FingerprintStatus.OK.name) return@mapNotNull null
-                val hasFeature = when (mediaType) {
-                    CloudDuplicateMediaFilter.PHOTOS -> fp.photoPHash != null && fp.photoDHash != null && fp.photoNormHash != null
-                    CloudDuplicateMediaFilter.VIDEOS -> !fp.videoFrameHashes.isNullOrBlank()
-                    CloudDuplicateMediaFilter.AUDIO -> !fp.audioChromaprint.isNullOrBlank()
-                    CloudDuplicateMediaFilter.DOCUMENTS -> fp.docSimHash != null
-                    CloudDuplicateMediaFilter.ALL -> false
-                }
-                if (!hasFeature) null else (lg to fp)
-            }
-            if (fingerprinted.size < 2) continue
-
-            val n = fingerprinted.size
-            val parent = IntArray(n) { it }
-            val edgeScores = HashMap<Long, Int>()
-
-            fun find(x: Int): Int {
-                var r = x
-                while (parent[r] != r) r = parent[r]
-                var cur = x
-                while (parent[cur] != r) {
-                    val next = parent[cur]
-                    parent[cur] = r
-                    cur = next
-                }
-                return r
-            }
-
-            fun union(a: Int, b: Int) {
-                val ra = find(a)
-                val rb = find(b)
-                if (ra != rb) parent[ra] = rb
-            }
-
-            for (i in 0 until n) {
-                val (lgA, fpA) = fingerprinted[i]
-                for (j in i + 1 until n) {
-                    val (lgB, fpB) = fingerprinted[j]
-                    val simPct: Int? = when (mediaType) {
-                        CloudDuplicateMediaFilter.PHOTOS -> {
-                            val pA = PerceptualFingerprint(
-                                pHash = fpA.photoPHash!!,
-                                dHash = fpA.photoDHash!!,
-                                normHash = fpA.photoNormHash!!,
-                                aspectRatio = fpA.photoAspectRatio,
-                                widthPx = fpA.photoWidth,
-                                heightPx = fpA.photoHeight
-                            )
-                            val pB = PerceptualFingerprint(
-                                pHash = fpB.photoPHash!!,
-                                dHash = fpB.photoDHash!!,
-                                normHash = fpB.photoNormHash!!,
-                                aspectRatio = fpB.photoAspectRatio,
-                                widthPx = fpB.photoWidth,
-                                heightPx = fpB.photoHeight
-                            )
-                            PerceptualImageHasher.compare(pA, pB).takeIf { it.isSimilar }?.similarityPercent
-                        }
-
-                        CloudDuplicateMediaFilter.VIDEOS -> {
-                            MediaContentFingerprinter.compareVideoFingerprints(
-                                durationASec = fpA.videoDurationSec,
-                                frameHashesA = MediaContentFingerprinter.decodeFrameHashes(fpA.videoFrameHashes),
-                                durationBSec = fpB.videoDurationSec,
-                                frameHashesB = MediaContentFingerprinter.decodeFrameHashes(fpB.videoFrameHashes)
-                            )
-                        }
-
-                        CloudDuplicateMediaFilter.AUDIO -> {
-                            MediaContentFingerprinter.compareAudioFingerprints(
-                                fpA = fpA.audioChromaprint,
-                                durationASec = fpA.audioDurationSec,
-                                fpB = fpB.audioChromaprint,
-                                durationBSec = fpB.audioDurationSec
-                            )
-                        }
-
-                        CloudDuplicateMediaFilter.DOCUMENTS -> {
-                            MediaContentFingerprinter.compareDocumentFingerprints(
-                                simHashA = fpA.docSimHash,
-                                tokenSigA = fpA.docTokenSignature,
-                                charCountA = fpA.docCharCount,
-                                simHashB = fpB.docSimHash,
-                                tokenSigB = fpB.docTokenSignature,
-                                charCountB = fpB.docCharCount
-                            )
-                        }
-
-                        CloudDuplicateMediaFilter.ALL -> null
-                    }
-                    if (simPct != null) {
-                        union(i, j)
-                        val key = (minOf(i, j).toLong() shl 32) or (maxOf(i, j).toLong() and 0xFFFF_FFFFL)
-                        edgeScores[key] = simPct
-                    }
-                }
-            }
-
-            val clusters = HashMap<Int, MutableList<Int>>()
-            for (i in 0 until n) clusters.getOrPut(find(i)) { ArrayList() }.add(i)
-
-            val reasonLabel = when (mediaType) {
-                CloudDuplicateMediaFilter.PHOTOS -> "Similar photo (perceptual hash)"
-                CloudDuplicateMediaFilter.VIDEOS -> "Similar video (duration + frames)"
-                CloudDuplicateMediaFilter.AUDIO -> "Similar audio (chroma fingerprint)"
-                CloudDuplicateMediaFilter.DOCUMENTS -> "Similar document (normalized text)"
-                CloudDuplicateMediaFilter.ALL -> "Similar"
-            }
-
-            for (members in clusters.values) {
-                if (members.size < 2) continue
-                var scoreSum = 0
-                var scoreCount = 0
-                for (aIdx in members.indices) {
-                    for (bIdx in aIdx + 1 until members.size) {
-                        val a = members[aIdx]
-                        val b = members[bIdx]
-                        val key = (minOf(a, b).toLong() shl 32) or (maxOf(a, b).toLong() and 0xFFFF_FFFFL)
-                        edgeScores[key]?.let {
-                            scoreSum += it
-                            scoreCount++
-                        }
-                    }
-                }
-                val avgSim = if (scoreCount > 0) (scoreSum / scoreCount).coerceIn(70, 99) else 85
-                val entries = members.map { idx ->
-                    val (lg, fp) = fingerprinted[idx]
-                    val sha = fp.sha256Hash.ifBlank { lg.primaryItem.sha256Hash }
-                    lg.toEntry(sha).let { e ->
-                        if (e.width <= 0 && fp.photoWidth > 0) e.copy(width = fp.photoWidth, height = fp.photoHeight) else e
-                    }
-                }.sortedWith(bestOrder)
-
-                val stableId = "sim_${mediaType.name.lowercase()}_${entries.map { it.internalId }.sorted().joinToString("_").hashCode().toUInt().toString(16)}"
-                out.add(
-                    CloudDuplicateGroup(
-                        groupId = stableId,
-                        matchKind = CloudDuplicateMatchKind.SIMILAR,
-                        mediaFilter = mediaType,
-                        reason = reasonLabel,
-                        similarityPercent = avgSim,
-                        items = entries
-                    )
-                )
-            }
-        }
-
-        return out.sortedWith(compareByDescending<CloudDuplicateGroup> { it.similarityPercent }.thenByDescending { it.reclaimableBytes })
-    }
-
-    /**
-     * Enforces all permanent-deletion safety rules:
-     * 1. Always keeps at least one copy in every duplicate group.
-     * 2. Never schedules deletion of a Telegram message that is also referenced by any kept row.
-     */
-    fun planSafeDeletion(
-        selectedEntryIds: Set<String>,
-        allGroups: List<CloudDuplicateGroup>,
-        allActiveChannelFiles: List<CloudFileEntity>
-    ): SafeCloudDeletionPlan {
-        if (selectedEntryIds.isEmpty()) {
-            return SafeCloudDeletionPlan(emptyList(), emptyList(), emptyList(), emptyList())
-        }
-
-        val protectedLastCopy = LinkedHashSet<String>()
-        val allowedEntryIds = LinkedHashSet<String>(selectedEntryIds)
-        val expandedSelectedFileIds = LinkedHashSet<String>()
-
-        for (group in allGroups) {
-            val selectedInGroup = group.items.filter { it.internalId in allowedEntryIds }
-            if (selectedInGroup.isEmpty()) continue
-            if (selectedInGroup.size >= group.items.size) {
-                // Keep the best-ranked item (index 0) and forbid deleting the last copy
-                val keepItem = group.items.first()
-                allowedEntryIds.remove(keepItem.internalId)
-                protectedLastCopy.add(keepItem.internalId)
-            }
-        }
-
-        for (group in allGroups) {
-            for (item in group.items) {
-                if (item.internalId in allowedEntryIds) {
-                    expandedSelectedFileIds.addAll(item.allIdsToDelete)
-                }
-            }
-        }
-        // Fallback if a selected ID was outside current group list
-        if (expandedSelectedFileIds.isEmpty()) {
-            expandedSelectedFileIds.addAll(allowedEntryIds)
-        }
-
-        val activeById = allActiveChannelFiles.filter { !it.isDeleted }.associateBy { it.internalId }
-        val deletableEntities = expandedSelectedFileIds.mapNotNull { activeById[it] }
-        val deletableIdSet = deletableEntities.map { it.internalId }.toSet()
-
-        // Any telegramMessageId still referenced by a non-deleted file that is NOT being deleted MUST be preserved!
-        val keptMessageIds = allActiveChannelFiles
-            .filter { !it.isDeleted && it.internalId !in deletableIdSet && it.telegramMessageId > 0L }
-            .map { it.telegramMessageId }
-            .toSet()
-
-        val unsharedMessageIds = LinkedHashSet<Long>()
-        val skippedSharedIds = LinkedHashSet<String>()
-        for (entity in deletableEntities) {
-            if (entity.telegramMessageId > 0L) {
-                if (entity.telegramMessageId in keptMessageIds) {
-                    skippedSharedIds.add(entity.internalId)
-                } else {
-                    unsharedMessageIds.add(entity.telegramMessageId)
-                }
-            }
-        }
-
-        return SafeCloudDeletionPlan(
-            deletableEntities = deletableEntities,
-            unsharedMessageIdsToDelete = unsharedMessageIds.toList(),
-            skippedSharedMessageIds = skippedSharedIds.toList(),
-            protectedLastCopyIds = protectedLastCopy.toList()
-        )
-    }
-
-    /**
-     * Selects extra copies in EXACT groups only (keeps index 0 = best copy).
-     * Never selects SIMILAR items.
-     */
-    fun selectExactExtrasKeepBest(exactGroups: List<CloudDuplicateGroup>): Set<String> {
-        val selected = LinkedHashSet<String>()
-        for (group in exactGroups) {
-            if (group.matchKind != CloudDuplicateMatchKind.EXACT) continue
-            if (group.items.size <= 1) continue
-            for (item in group.items.drop(1)) {
-                selected.add(item.internalId)
-            }
-        }
-        return selected
-    }
-}
-
 @Singleton
 class CloudDuplicateEngine @Inject constructor(
     @ApplicationContext private val context: Context,
     private val cloudFileDao: CloudFileDao,
     private val fingerprintDao: CloudFileFingerprintDao,
+    private val checkpointDao: CloudDuplicateCheckpointDao,
+    private val deleteLogDao: CloudDuplicateDeleteLogDao,
     private val storageRepository: StorageRepository,
     private val settingsRepository: AppSettingsRepository
 ) {
@@ -598,8 +79,9 @@ class CloudDuplicateEngine @Inject constructor(
     private var activeJob: Job? = null
 
     init {
-        // Attach fingerprint DAO so StorageRepository saves upload-time photo fingerprints and clears on logout
         storageRepository.attachedFingerprintDao = fingerprintDao
+        storageRepository.attachedCheckpointDao = checkpointDao
+        storageRepository.attachedDeleteLogDao = deleteLogDao
     }
 
     fun refreshWifiPreference(wifiOnly: Boolean) {
@@ -610,7 +92,11 @@ class CloudDuplicateEngine @Inject constructor(
         pausedRequested = true
         _scanState.update {
             if (it.phase == CloudDuplicateScanPhase.SCANNING) {
-                it.copy(phase = CloudDuplicateScanPhase.PAUSED, stageLabel = "Paused — progress saved")
+                it.copy(
+                    phase = CloudDuplicateScanPhase.PAUSED,
+                    scanStage = CloudDuplicateScanStage.PAUSED,
+                    stageLabel = "Paused — checkpoint saved"
+                )
             } else it
         }
     }
@@ -628,9 +114,48 @@ class CloudDuplicateEngine @Inject constructor(
         _scanState.update {
             it.copy(
                 phase = CloudDuplicateScanPhase.CANCELLED,
+                scanStage = CloudDuplicateScanStage.IDLE,
                 currentFileName = "",
                 stageLabel = "Scan cancelled"
             )
+        }
+    }
+
+    fun keepCopyInGroup(groupId: String, internalId: String) {
+        _scanState.update { current ->
+            val nextOverrides = current.keptOverridesByGroupId.toMutableMap()
+            nextOverrides[groupId] = internalId
+            // Never allow the user-chosen keep copy to remain selected for deletion
+            val nextSelected = current.selectedIds - internalId
+            current.copy(
+                keptOverridesByGroupId = nextOverrides,
+                selectedIds = nextSelected
+            )
+        }
+    }
+
+    fun selectAllDuplicatesInGroup(groupId: String) {
+        _scanState.update { current ->
+            val group = (current.exactGroups + current.similarGroups).firstOrNull { it.groupId == groupId }
+                ?: return@update current
+            val keepId = current.keptOverridesByGroupId[groupId]
+            val groupExtras = CloudDuplicateLogic.selectGroupDuplicatesKeepingCopy(group, keepId)
+            val nextSelected = current.selectedIds.toMutableSet()
+            nextSelected.addAll(groupExtras)
+            // Guarantee kept copy is never selected
+            val resolvedKeep = keepId?.takeIf { id -> group.items.any { it.internalId == id } }
+                ?: group.items.firstOrNull()?.internalId
+            if (resolvedKeep != null) nextSelected.remove(resolvedKeep)
+            current.copy(selectedIds = nextSelected)
+        }
+    }
+
+    fun deselectAllInGroup(groupId: String) {
+        _scanState.update { current ->
+            val group = (current.exactGroups + current.similarGroups).firstOrNull { it.groupId == groupId }
+                ?: return@update current
+            val groupIds = group.items.map { it.internalId }.toSet()
+            current.copy(selectedIds = current.selectedIds - groupIds)
         }
     }
 
@@ -653,8 +178,13 @@ class CloudDuplicateEngine @Inject constructor(
 
     fun selectAllExactExtrasKeepBest() {
         _scanState.update { current ->
-            // STRICT RULE: Never pre-select SIMILAR files; only Exact extras
-            current.copy(selectedIds = CloudDuplicateLogic.selectExactExtrasKeepBest(current.exactGroups))
+            // STRICT RULE: Never pre-select HIGH_CONFIDENCE_VISUAL or POSSIBLE_SIMILAR files
+            current.copy(
+                selectedIds = CloudDuplicateLogic.selectExactExtrasKeepBest(
+                    exactGroups = current.exactGroups,
+                    keptOverridesByGroupId = current.keptOverridesByGroupId
+                )
+            )
         }
     }
 
@@ -666,15 +196,43 @@ class CloudDuplicateEngine @Inject constructor(
         _scanState.update { it.copy(lastDeleteSummary = null) }
     }
 
+    suspend fun loadLastStatus(channelId: Long) = withContext(Dispatchers.IO) {
+        val cp = checkpointDao.getForChannel(channelId) ?: return@withContext
+        val channelSafety = storageRepository.inspectDuplicateChannelSafety(channelId).getOrNull()
+        _scanState.update { current ->
+            if (current.phase == CloudDuplicateScanPhase.SCANNING) return@update current
+            current.copy(
+                totalCloudFiles = cp.totalCloudFiles,
+                totalCloudPhotos = cp.totalCloudPhotos,
+                totalIndexedCount = cp.totalIndexed,
+                scannedCount = cp.scannedCount,
+                bytesDownloadedForScan = cp.downloadedBytes,
+                scanDurationMs = cp.lastScanDurationMs,
+                lastCompletedAt = cp.lastScanCompletedAt,
+                isSharedChannel = channelSafety?.let { it.memberCount > 1 || !it.isPrivate } ?: current.isSharedChannel,
+                canDeleteInChannel = channelSafety?.permissions?.canDeleteMessages ?: current.canDeleteInChannel,
+                sharedChannelWarning = channelSafety?.takeIf { it.memberCount > 1 || !it.isPrivate }?.let {
+                    "Shared channel (${it.memberCount} members): deleting messages removes them for all members."
+                }
+            )
+        }
+    }
+
     suspend fun clearFingerprintsForChannel(channelId: Long) = withContext(Dispatchers.IO) {
         fingerprintDao.deleteForChannel(channelId)
+        checkpointDao.deleteForChannel(channelId)
         cleanupTempDir()
-        _scanState.value = CloudDuplicateScanState(wifiOnly = settingsRepository.getSnapshot().duplicateScanWifiOnly)
+        _scanState.value = CloudDuplicateScanState(
+            wifiOnly = settingsRepository.getSnapshot().duplicateScanWifiOnly
+        )
     }
 
     suspend fun scanCloudDuplicates(
         channelId: Long,
-        batchSize: Int = 10
+        batchSize: Int = 100,
+        pageSize: Int = 500,
+        concurrency: Int = 4,
+        allowFullFileExactVerification: Boolean = false
     ): Result<CloudDuplicateScanState> = withContext(Dispatchers.IO) {
         if (!scanMutex.tryLock()) {
             return@withContext Result.success(_scanState.value)
@@ -682,213 +240,428 @@ class CloudDuplicateEngine @Inject constructor(
         activeJob = currentCoroutineContext()[Job]
         pausedRequested = false
         cancelledRequested = false
+        val startedAtMs = System.currentTimeMillis()
         val settings = settingsRepository.getSnapshot()
         settingsRepository.setDuplicateScanPaused(false)
 
-        try {
-            val allBackedUp = cloudFileDao.getBackedUpFilesForChannel(channelId)
-            val logicalGroups = CloudDuplicateLogic.toLogicalEntries(allBackedUp, channelId)
-            val cachedMap = fingerprintDao.getAllForChannel(channelId)
-                .associateBy { it.internalId }
-                .toMutableMap()
+        // Inspect channel safety permissions up front for honest UI warnings
+        val channelInfo = storageRepository.inspectDuplicateChannelSafety(channelId).getOrNull()
+        val isSharedChannel = channelInfo != null && (channelInfo.memberCount > 1 || !channelInfo.isPrivate)
+        val canDelete = channelInfo?.permissions?.canDeleteMessages ?: true
+        val sharedWarning = if (isSharedChannel) {
+            "Shared channel (${channelInfo!!.memberCount} members): deleting messages removes them for all members."
+        } else null
 
-            // Prune orphan fingerprint rows for deleted/removed cloud files
-            val liveIds = allBackedUp.map { it.internalId }.toSet()
-            val orphanIds = cachedMap.keys.filter { it !in liveIds }
-            if (orphanIds.isNotEmpty()) {
-                orphanIds.chunked(200).forEach { fingerprintDao.deleteByIds(it) }
-                orphanIds.forEach { cachedMap.remove(it) }
+        try {
+            // ---- STAGE 1: Paged Cloud Metadata Retrieval ----
+            _scanState.update {
+                CloudDuplicateScanState(
+                    phase = CloudDuplicateScanPhase.SCANNING,
+                    scanStage = CloudDuplicateScanStage.METADATA_RETRIEVAL,
+                    stageProgress = 0.05f,
+                    stageLabel = "Loading cloud metadata index…",
+                    wifiOnly = settings.duplicateScanWifiOnly,
+                    isSharedChannel = isSharedChannel,
+                    canDeleteInChannel = canDelete,
+                    sharedChannelWarning = sharedWarning,
+                    lastCompletedAt = settings.duplicateScanLastCompletedAt
+                )
             }
 
-            // Pre-compute size frequencies for exact SHA-256 download gating (never download unique-size files just for exact hash)
-            val sizeFreq = logicalGroups.groupingBy { it.totalSizeBytes }.eachCount()
+            // SQL-level orphan cleanup (no full-library ID set allocated in RAM)
+            fingerprintDao.deleteOrphansForChannel(channelId)
+
+            val allBackedUp = ArrayList<CloudFileEntity>()
+            var lastTs = Long.MAX_VALUE
+            var lastMsgId = Long.MAX_VALUE
+            var lastId = ""
+            var pageIdx = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val page = if (pageIdx == 0) {
+                    cloudFileDao.loadBackedUpFilesFirstPage(channelId, pageSize)
+                } else {
+                    cloudFileDao.loadBackedUpFilesAfterCursor(channelId, lastTs, lastMsgId, lastId, pageSize)
+                }
+                if (page.isEmpty()) break
+                allBackedUp.addAll(page)
+                val tail = page.last()
+                lastTs = tail.uploadTimestamp
+                lastMsgId = tail.telegramMessageId
+                lastId = tail.internalId
+                pageIdx++
+                if (pageIdx % 4 == 0) {
+                    _scanState.update {
+                        it.copy(
+                            totalCloudFiles = allBackedUp.size,
+                            stageLabel = "Indexed ${allBackedUp.size} cloud records…"
+                        )
+                    }
+                }
+                if (page.size < pageSize) break
+            }
+
+            val totalCloudPhotos = allBackedUp.count { it.isImage }
+            val duplicateCandidateSizes = cloudFileDao.getDuplicateCandidateFileSizes(channelId).toHashSet()
+            val logicalGroups = CloudDuplicateLogic.toLogicalEntries(allBackedUp, channelId)
+
+            // ---- STAGE 2: Local Index Comparison (Paged) ----
+            _scanState.update {
+                it.copy(
+                    scanStage = CloudDuplicateScanStage.INDEX_COMPARISON,
+                    stageProgress = 0.25f,
+                    totalCount = logicalGroups.size,
+                    totalCloudFiles = allBackedUp.size,
+                    totalCloudPhotos = totalCloudPhotos,
+                    stageLabel = "Comparing local fingerprint index…"
+                )
+            }
+
+            val cachedMap = HashMap<String, CloudFileFingerprintEntity>(min(allBackedUp.size, 16_384))
+            var fpCursor = ""
+            var fpPageIdx = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val fpPage = if (fpPageIdx == 0) {
+                    fingerprintDao.loadPageFirst(channelId, pageSize)
+                } else {
+                    fingerprintDao.loadPageAfter(channelId, fpCursor, pageSize)
+                }
+                if (fpPage.isEmpty()) break
+                for (fp in fpPage) cachedMap[fp.internalId] = fp
+                fpCursor = fpPage.last().internalId
+                fpPageIdx++
+                if (fpPage.size < pageSize) break
+            }
 
             var skippedCount = 0
+            var exactPendingVerificationCount = 0
             val pendingWork = ArrayList<LogicalCloudFileGroup<CloudFileEntity>>()
+
             for (lg in logicalGroups) {
                 val primary = lg.primaryItem
                 val cached = cachedMap[primary.internalId]
-                val needsExactDownload = !lg.isSplit &&
-                    primary.sha256Hash.isBlank() &&
-                    (sizeFreq[lg.totalSizeBytes] ?: 0) >= 2 &&
-                    cached?.sha256Hash.isNullOrBlank()
-                val needsSplitHash = lg.isSplit &&
-                    (sizeFreq[lg.totalSizeBytes] ?: 0) >= 2 &&
-                    cached?.sha256Hash.isNullOrBlank()
+                val sizeCollides = lg.totalSizeBytes > 0L && lg.totalSizeBytes in duplicateCandidateSizes
+                val hasVerifiedSha = CloudDuplicateLogic.isVerifiedSha256Hex(cached?.sha256Hash.orEmpty()) ||
+                    CloudDuplicateLogic.isVerifiedSha256Hex(primary.sha256Hash)
+                val needsExactHash = sizeCollides && !hasVerifiedSha
+
+                if (needsExactHash) {
+                    exactPendingVerificationCount++
+                }
+
+                val mediaType = CloudDuplicateLogic.classifyMediaFilter(primary.mimeType, lg.baseFilename)
+                val needsPhotoThumbHash = mediaType == CloudDuplicateMediaFilter.PHOTOS &&
+                    !lg.isSplit &&
+                    (cached?.photoPHash == null || cached.photoDHash == null || cached.photoNormHash == null)
+
                 val fresh = CloudDuplicateLogic.isFingerprintFresh(primary, cached, lg.isSplit)
-                if (fresh && !needsExactDownload && !needsSplitHash) {
+                val shouldQueue = !fresh || needsPhotoThumbHash || (allowFullFileExactVerification && needsExactHash)
+                if (!shouldQueue) {
                     skippedCount++
                 } else {
                     pendingWork.add(lg)
                 }
             }
 
-            // Show cached results immediately before starting downloads
+            // Show cached results immediately so the screen is responsive before network work
             val initialExact = CloudDuplicateLogic.buildExactGroups(allBackedUp, cachedMap, channelId)
             val initialSimilar = CloudDuplicateLogic.buildSimilarGroups(allBackedUp, cachedMap, initialExact, channelId)
+            val initialIndexedCount = cachedMap.values.count {
+                it.indexStatus == DuplicateIndexStatus.INDEXED_THUMBNAIL.name ||
+                    it.indexStatus == DuplicateIndexStatus.VERIFIED_EXACT.name
+            }
+
             _scanState.update {
-                CloudDuplicateScanState(
-                    phase = if (pendingWork.isEmpty()) CloudDuplicateScanPhase.COMPLETED else CloudDuplicateScanPhase.SCANNING,
+                it.copy(
+                    scanStage = if (pendingWork.isEmpty()) {
+                        CloudDuplicateScanStage.DUPLICATE_GROUPING
+                    } else if (allowFullFileExactVerification) {
+                        CloudDuplicateScanStage.EXACT_HASH_VERIFICATION
+                    } else {
+                        CloudDuplicateScanStage.FINGERPRINT_VERIFICATION
+                    },
+                    stageProgress = if (pendingWork.isEmpty()) 0.9f else 0.0f,
                     scannedCount = skippedCount,
                     totalCount = logicalGroups.size,
+                    totalIndexedCount = initialIndexedCount,
                     skippedCachedCount = skippedCount,
-                    downloadedForHashCount = 0,
-                    failedFingerprintCount = 0,
-                    currentFileName = "",
-                    stageLabel = if (pendingWork.isEmpty()) "Up to date" else "Checking ${pendingWork.size} new or changed cloud files…",
-                    wifiOnly = settings.duplicateScanWifiOnly,
+                    exactVerificationPendingCount = exactPendingVerificationCount,
                     exactGroups = initialExact,
                     similarGroups = initialSimilar,
-                    selectedIds = emptySet(),
-                    lastCompletedAt = settings.duplicateScanLastCompletedAt
+                    selectedIds = emptySet(), // STRICT RULE: NEVER auto-select
+                    stageLabel = if (pendingWork.isEmpty()) {
+                        "Index up to date — grouping duplicates…"
+                    } else {
+                        "Checking ${pendingWork.size} unindexed cloud file(s)…"
+                    }
                 )
             }
 
-            var downloadedCount = 0
-            var failedCount = 0
-            var scannedSoFar = skippedCount
-            val batchToSave = ArrayList<CloudFileFingerprintEntity>(batchSize)
+            val downloadedCount = AtomicInteger(0)
+            val bytesDownloaded = AtomicLong(0L)
+            val fullResSkipped = AtomicInteger(0)
+            val failedCount = AtomicInteger(0)
+            val scannedSoFar = AtomicInteger(skippedCount)
+            val safeConcurrency = concurrency.coerceIn(1, 6)
+            val semaphore = Semaphore(safeConcurrency)
 
-            for (logical in pendingWork) {
+            // ---- STAGE 3: Thumbnail Fingerprint Verification (ZERO full-res downloads by default!) ----
+            val chunkSize = batchSize.coerceIn(25, 250)
+            val workChunks = pendingWork.chunked(chunkSize)
+
+            for ((chunkIndex, chunk) in workChunks.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 if (cancelledRequested) {
-                    flushBatch(batchToSave)
+                    persistCheckpoint(
+                        channelId = channelId,
+                        phase = CloudDuplicateScanPhase.CANCELLED.name,
+                        totalCloudFiles = allBackedUp.size,
+                        totalCloudPhotos = totalCloudPhotos,
+                        totalIndexed = cachedMap.size,
+                        scannedCount = scannedSoFar.get(),
+                        downloadedBytes = bytesDownloaded.get(),
+                        startedAtMs = startedAtMs,
+                        completedAtMs = 0L
+                    )
                     return@withContext Result.success(_scanState.value)
                 }
                 if (pausedRequested) {
-                    flushBatch(batchToSave)
                     settingsRepository.setDuplicateScanPaused(true)
+                    persistCheckpoint(
+                        channelId = channelId,
+                        phase = CloudDuplicateScanPhase.PAUSED.name,
+                        totalCloudFiles = allBackedUp.size,
+                        totalCloudPhotos = totalCloudPhotos,
+                        totalIndexed = cachedMap.size,
+                        scannedCount = scannedSoFar.get(),
+                        downloadedBytes = bytesDownloaded.get(),
+                        startedAtMs = startedAtMs,
+                        completedAtMs = 0L
+                    )
                     _scanState.update {
                         it.copy(
                             phase = CloudDuplicateScanPhase.PAUSED,
-                            stageLabel = "Paused at $scannedSoFar of ${logicalGroups.size}"
+                            scanStage = CloudDuplicateScanStage.PAUSED,
+                            scannedCount = scannedSoFar.get(),
+                            bytesDownloadedForScan = bytesDownloaded.get(),
+                            fullResDownloadsSkippedCount = fullResSkipped.get(),
+                            stageLabel = "Paused at ${scannedSoFar.get()} of ${logicalGroups.size}"
                         )
                     }
                     return@withContext Result.success(_scanState.value)
                 }
 
-                val primary = logical.primaryItem
-                val mediaType = CloudDuplicateLogic.classifyMediaFilter(primary.mimeType, logical.baseFilename)
+                val results = coroutineScope {
+                    chunk.map { logical ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val primary = logical.primaryItem
+                                val cached = cachedMap[primary.internalId]
+                                val mediaType = CloudDuplicateLogic.classifyMediaFilter(primary.mimeType, logical.baseFilename)
+                                val sizeCollides = logical.totalSizeBytes > 0L && logical.totalSizeBytes in duplicateCandidateSizes
+                                val needsExactHash = sizeCollides && (
+                                    (logical.isSplit && !CloudDuplicateLogic.isVerifiedSha256Hex(cached?.sha256Hash.orEmpty())) ||
+                                        (!logical.isSplit && !CloudDuplicateLogic.isVerifiedSha256Hex(primary.sha256Hash) &&
+                                            !CloudDuplicateLogic.isVerifiedSha256Hex(cached?.sha256Hash.orEmpty()))
+                                    )
+                                try {
+                                    val rawFp = if (logical.isSplit) {
+                                        if (allowFullFileExactVerification && needsExactHash) {
+                                            computeSplitFingerprint(logical, channelId) { b ->
+                                                downloadedCount.incrementAndGet()
+                                                bytesDownloaded.addAndGet(b)
+                                            }
+                                        } else {
+                                            if (needsExactHash) fullResSkipped.incrementAndGet()
+                                            buildMetadataOnlyFingerprint(primary, cached)
+                                        }
+                                    } else {
+                                        computeSingleFileFingerprintSafe(
+                                            entity = primary,
+                                            mediaType = mediaType,
+                                            existing = cached,
+                                            allowFullFileExactVerification = allowFullFileExactVerification,
+                                            needsExactHash = needsExactHash,
+                                            onBytesDownloaded = { b, counted ->
+                                                if (counted) downloadedCount.incrementAndGet()
+                                                bytesDownloaded.addAndGet(b)
+                                            },
+                                            onFullResSkipped = { fullResSkipped.incrementAndGet() }
+                                        )
+                                    }
+                                    CloudDuplicateLogic.populateIndexFields(rawFp, primary)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    failedCount.incrementAndGet()
+                                    CloudDuplicateLogic.populateIndexFields(
+                                        CloudFileFingerprintEntity(
+                                            internalId = primary.internalId,
+                                            telegramChannelId = channelId,
+                                            fileSize = logical.totalSizeBytes,
+                                            versionNumber = primary.versionNumber,
+                                            sha256Hash = primary.sha256Hash,
+                                            fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
+                                            status = FingerprintStatus.FAILED.name,
+                                            errorMessage = t.message?.take(200) ?: "Failed to fingerprint file",
+                                            updatedAt = System.currentTimeMillis()
+                                        ),
+                                        primary
+                                    )
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+
+                // Batch persist into Room (single transaction per chunk!)
+                fingerprintDao.upsertAll(results)
+                for (fp in results) cachedMap[fp.internalId] = fp
+                val processedNow = scannedSoFar.addAndGet(results.size)
+                val progress = if (pendingWork.isEmpty()) 1f else ((chunkIndex + 1).toFloat() / workChunks.size.toFloat()).coerceIn(0f, 1f)
+
+                persistCheckpoint(
+                    channelId = channelId,
+                    phase = CloudDuplicateScanPhase.SCANNING.name,
+                    totalCloudFiles = allBackedUp.size,
+                    totalCloudPhotos = totalCloudPhotos,
+                    totalIndexed = cachedMap.values.count {
+                        it.indexStatus == DuplicateIndexStatus.INDEXED_THUMBNAIL.name ||
+                            it.indexStatus == DuplicateIndexStatus.VERIFIED_EXACT.name
+                    },
+                    scannedCount = processedNow,
+                    downloadedBytes = bytesDownloaded.get(),
+                    startedAtMs = startedAtMs,
+                    completedAtMs = 0L
+                )
+
                 _scanState.update {
                     it.copy(
-                        scannedCount = scannedSoFar,
-                        currentFileName = logical.baseFilename,
-                        stageLabel = "Analyzing ${mediaType.label.lowercase()} ($scannedSoFar/${logicalGroups.size})"
-                    )
-                }
-
-                val cached = cachedMap[primary.internalId]
-                val needsExactHash = ((sizeFreq[logical.totalSizeBytes] ?: 0) >= 2) &&
-                    ((logical.isSplit && cached?.sha256Hash.isNullOrBlank()) ||
-                        (!logical.isSplit && primary.sha256Hash.isBlank() && cached?.sha256Hash.isNullOrBlank()))
-                val shouldComputeSimilarity = !logical.isSplit && when (mediaType) {
-                    CloudDuplicateMediaFilter.PHOTOS -> cached?.photoPHash == null
-                    CloudDuplicateMediaFilter.VIDEOS -> cached?.videoFrameHashes.isNullOrBlank()
-                    CloudDuplicateMediaFilter.AUDIO -> cached?.audioChromaprint.isNullOrBlank()
-                    CloudDuplicateMediaFilter.DOCUMENTS -> cached?.docSimHash == null
-                    CloudDuplicateMediaFilter.ALL -> false
-                }
-
-                val fpEntity = try {
-                    if (logical.isSplit) {
-                        if (needsExactHash) {
-                            computeSplitFingerprint(logical, channelId) { downloadedCount++ }
+                        scannedCount = processedNow,
+                        stageProgress = progress,
+                        downloadedForHashCount = downloadedCount.get(),
+                        bytesDownloadedForScan = bytesDownloaded.get(),
+                        fullResDownloadsSkippedCount = fullResSkipped.get(),
+                        failedFingerprintCount = failedCount.get(),
+                        totalIndexedCount = cachedMap.values.count { fp ->
+                            fp.indexStatus == DuplicateIndexStatus.INDEXED_THUMBNAIL.name ||
+                                fp.indexStatus == DuplicateIndexStatus.VERIFIED_EXACT.name
+                        },
+                        currentFileName = chunk.lastOrNull()?.baseFilename.orEmpty(),
+                        stageLabel = if (allowFullFileExactVerification) {
+                            "Verifying SHA-256 ($processedNow/${logicalGroups.size})"
                         } else {
-                            buildLightweightOkFingerprint(primary, primary.sha256Hash)
+                            "Fingerprinting thumbnails ($processedNow/${logicalGroups.size})"
                         }
-                    } else {
-                        computeSingleFileFingerprint(
-                            entity = primary,
-                            mediaType = mediaType,
-                            existing = cached,
-                            needsExactHash = needsExactHash,
-                            needsSimilarity = shouldComputeSimilarity,
-                            onDownloaded = { downloadedCount++ }
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    flushBatch(batchToSave)
-                    throw e
-                } catch (t: Throwable) {
-                    failedCount++
-                    CloudFileFingerprintEntity(
-                        internalId = primary.internalId,
-                        telegramChannelId = channelId,
-                        fileSize = logical.totalSizeBytes,
-                        versionNumber = primary.versionNumber,
-                        sha256Hash = primary.sha256Hash,
-                        fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
-                        status = FingerprintStatus.FAILED.name,
-                        errorMessage = t.message?.take(200) ?: "Failed to fingerprint file",
-                        updatedAt = System.currentTimeMillis()
                     )
-                }
-
-                cachedMap[fpEntity.internalId] = fpEntity
-                batchToSave.add(fpEntity)
-                scannedSoFar++
-
-                if (batchToSave.size >= batchSize) {
-                    flushBatch(batchToSave)
-                    val exactNow = CloudDuplicateLogic.buildExactGroups(allBackedUp, cachedMap, channelId)
-                    val similarNow = CloudDuplicateLogic.buildSimilarGroups(allBackedUp, cachedMap, exactNow, channelId)
-                    _scanState.update {
-                        it.copy(
-                            scannedCount = scannedSoFar,
-                            downloadedForHashCount = downloadedCount,
-                            failedFingerprintCount = failedCount,
-                            exactGroups = exactNow,
-                            similarGroups = similarNow
-                        )
-                    }
                 }
             }
 
-            flushBatch(batchToSave)
             cleanupTempDir()
+
+            // ---- STAGE 4: O(N) Duplicate Grouping ----
+            _scanState.update {
+                it.copy(
+                    scanStage = CloudDuplicateScanStage.DUPLICATE_GROUPING,
+                    stageProgress = 0.9f,
+                    stageLabel = "Grouping exact & visual duplicates…"
+                )
+            }
 
             val finalExact = CloudDuplicateLogic.buildExactGroups(allBackedUp, cachedMap, channelId)
             val finalSimilar = CloudDuplicateLogic.buildSimilarGroups(allBackedUp, cachedMap, finalExact, channelId)
             val completedAt = System.currentTimeMillis()
-            settingsRepository.setDuplicateScanLastCompletedAt(completedAt)
-
-            _scanState.update {
-                CloudDuplicateScanState(
-                    phase = CloudDuplicateScanPhase.COMPLETED,
-                    scannedCount = scannedSoFar,
-                    totalCount = logicalGroups.size,
-                    skippedCachedCount = skippedCount,
-                    downloadedForHashCount = downloadedCount,
-                    failedFingerprintCount = failedCount,
-                    currentFileName = "",
-                    stageLabel = if (finalExact.isEmpty() && finalSimilar.isEmpty()) {
-                        "No cloud duplicates found"
-                    } else {
-                        "Scan complete"
-                    },
-                    wifiOnly = settingsRepository.getSnapshot().duplicateScanWifiOnly,
-                    exactGroups = finalExact,
-                    similarGroups = finalSimilar,
-                    // STRICT RULE: Never pre-select any files automatically
-                    selectedIds = emptySet(),
-                    lastCompletedAt = completedAt
-                )
+            val durationMs = (completedAt - startedAtMs).coerceAtLeast(0L)
+            val finalIndexedCount = cachedMap.values.count {
+                it.indexStatus == DuplicateIndexStatus.INDEXED_THUMBNAIL.name ||
+                    it.indexStatus == DuplicateIndexStatus.VERIFIED_EXACT.name
             }
-            Result.success(_scanState.value)
+
+            // Recompute remaining legacy unverified same-size collisions
+            val stillUnverifiedExactCount = logicalGroups.count { lg ->
+                val sizeCollides = lg.totalSizeBytes > 0L && lg.totalSizeBytes in duplicateCandidateSizes
+                if (!sizeCollides) return@count false
+                val fp = cachedMap[lg.primaryItem.internalId]
+                !(fp?.sha256Verified == true || CloudDuplicateLogic.isVerifiedSha256Hex(lg.primaryItem.sha256Hash))
+            }
+
+            settingsRepository.setDuplicateScanLastCompletedAt(completedAt)
+            persistCheckpoint(
+                channelId = channelId,
+                phase = CloudDuplicateScanPhase.COMPLETED.name,
+                totalCloudFiles = allBackedUp.size,
+                totalCloudPhotos = totalCloudPhotos,
+                totalIndexed = finalIndexedCount,
+                scannedCount = scannedSoFar.get(),
+                downloadedBytes = bytesDownloaded.get(),
+                startedAtMs = startedAtMs,
+                completedAtMs = completedAt
+            )
+
+            val finalState = CloudDuplicateScanState(
+                phase = CloudDuplicateScanPhase.COMPLETED,
+                scanStage = CloudDuplicateScanStage.COMPLETED,
+                stageProgress = 1f,
+                scannedCount = scannedSoFar.get(),
+                totalCount = logicalGroups.size,
+                totalCloudFiles = allBackedUp.size,
+                totalCloudPhotos = totalCloudPhotos,
+                totalIndexedCount = finalIndexedCount,
+                skippedCachedCount = skippedCount,
+                downloadedForHashCount = downloadedCount.get(),
+                bytesDownloadedForScan = bytesDownloaded.get(),
+                fullResDownloadsSkippedCount = fullResSkipped.get(),
+                exactVerificationPendingCount = stillUnverifiedExactCount,
+                failedFingerprintCount = failedCount.get(),
+                scanDurationMs = durationMs,
+                currentFileName = "",
+                stageLabel = if (finalExact.isEmpty() && finalSimilar.isEmpty()) {
+                    "No cloud duplicates found"
+                } else {
+                    "Scan complete in ${formatDuration(durationMs)}"
+                },
+                wifiOnly = settingsRepository.getSnapshot().duplicateScanWifiOnly,
+                exactGroups = finalExact,
+                similarGroups = finalSimilar,
+                // STRICT RULE: Never pre-select any files automatically
+                selectedIds = emptySet(),
+                isSharedChannel = isSharedChannel,
+                canDeleteInChannel = canDelete,
+                sharedChannelWarning = sharedWarning,
+                lastCompletedAt = completedAt
+            )
+            _scanState.value = finalState
+            Result.success(finalState)
         } catch (e: CancellationException) {
             cleanupTempDir()
             _scanState.update {
                 it.copy(
                     phase = if (pausedRequested) CloudDuplicateScanPhase.PAUSED else CloudDuplicateScanPhase.CANCELLED,
+                    scanStage = if (pausedRequested) CloudDuplicateScanStage.PAUSED else CloudDuplicateScanStage.IDLE,
                     stageLabel = if (pausedRequested) "Paused — progress saved" else "Scan cancelled"
                 )
             }
             throw e
         } catch (t: Throwable) {
             cleanupTempDir()
+            persistCheckpoint(
+                channelId = channelId,
+                phase = CloudDuplicateScanPhase.ERROR.name,
+                totalCloudFiles = _scanState.value.totalCloudFiles,
+                totalCloudPhotos = _scanState.value.totalCloudPhotos,
+                totalIndexed = _scanState.value.totalIndexedCount,
+                scannedCount = _scanState.value.scannedCount,
+                downloadedBytes = _scanState.value.bytesDownloadedForScan,
+                startedAtMs = startedAtMs,
+                completedAtMs = 0L,
+                errorSummary = t.message?.take(250)
+            )
             _scanState.update {
                 it.copy(
                     phase = CloudDuplicateScanPhase.ERROR,
+                    scanStage = CloudDuplicateScanStage.ERROR,
                     errorMessage = t.message ?: "Cloud duplicate scan failed",
                     stageLabel = "Scan paused due to error"
                 )
@@ -900,21 +673,61 @@ class CloudDuplicateEngine @Inject constructor(
         }
     }
 
-    private suspend fun flushBatch(batch: MutableList<CloudFileFingerprintEntity>) {
-        if (batch.isEmpty()) return
-        fingerprintDao.upsertAll(batch.toList())
-        batch.clear()
+    private suspend fun persistCheckpoint(
+        channelId: Long,
+        phase: String,
+        totalCloudFiles: Int,
+        totalCloudPhotos: Int,
+        totalIndexed: Int,
+        scannedCount: Int,
+        downloadedBytes: Long,
+        startedAtMs: Long,
+        completedAtMs: Long,
+        errorSummary: String? = null
+    ) {
+        val now = System.currentTimeMillis()
+        runCatching {
+            checkpointDao.upsert(
+                CloudDuplicateScanCheckpointEntity(
+                    channelId = channelId,
+                    phase = phase,
+                    totalCloudFiles = totalCloudFiles,
+                    totalCloudPhotos = totalCloudPhotos,
+                    totalIndexed = totalIndexed,
+                    scannedCount = scannedCount,
+                    downloadedBytes = downloadedBytes,
+                    lastScanDurationMs = if (completedAtMs > startedAtMs) completedAtMs - startedAtMs else (now - startedAtMs).coerceAtLeast(0L),
+                    lastScanStartedAt = startedAtMs,
+                    lastScanCompletedAt = completedAtMs,
+                    errorSummary = errorSummary,
+                    updatedAt = now
+                )
+            )
+        }
     }
 
-    private fun buildLightweightOkFingerprint(
+    private fun buildMetadataOnlyFingerprint(
         entity: CloudFileEntity,
-        sha: String
+        existing: CloudFileFingerprintEntity?
     ): CloudFileFingerprintEntity = CloudFileFingerprintEntity(
         internalId = entity.internalId,
         telegramChannelId = entity.telegramChannelId,
         fileSize = entity.fileSize,
         versionNumber = entity.versionNumber,
-        sha256Hash = sha,
+        sha256Hash = existing?.sha256Hash?.ifBlank { entity.sha256Hash } ?: entity.sha256Hash,
+        photoPHash = existing?.photoPHash,
+        photoDHash = existing?.photoDHash,
+        photoNormHash = existing?.photoNormHash,
+        photoAspectRatio = existing?.photoAspectRatio ?: 0f,
+        photoWidth = existing?.photoWidth ?: entity.mediaWidth,
+        photoHeight = existing?.photoHeight ?: entity.mediaHeight,
+        videoDurationSec = existing?.videoDurationSec ?: entity.durationSeconds,
+        videoFrameHashes = existing?.videoFrameHashes,
+        audioChromaprint = existing?.audioChromaprint,
+        audioDurationSec = existing?.audioDurationSec ?: entity.durationSeconds,
+        docSimHash = existing?.docSimHash,
+        docTokenSignature = existing?.docTokenSignature,
+        docCharCount = existing?.docCharCount ?: 0,
         fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
         status = FingerprintStatus.OK.name,
         updatedAt = System.currentTimeMillis()
@@ -923,7 +736,7 @@ class CloudDuplicateEngine @Inject constructor(
     private suspend fun computeSplitFingerprint(
         logical: LogicalCloudFileGroup<CloudFileEntity>,
         channelId: Long,
-        onDownloaded: () -> Unit
+        onBytesDownloaded: (Long) -> Unit
     ): CloudFileFingerprintEntity {
         val primary = logical.primaryItem
         val neededBytes = logical.totalSizeBytes
@@ -944,7 +757,7 @@ class CloudDuplicateEngine @Inject constructor(
             for ((_, part) in logical.parts) {
                 currentCoroutineContext().ensureActive()
                 val file = downloadWithRateLimitRetry(part)
-                onDownloaded()
+                onBytesDownloaded(file.length())
                 partFiles.add(file)
             }
             val combinedSha = SplitFileHashHelper.computeCombinedSha256(partFiles)
@@ -956,6 +769,7 @@ class CloudDuplicateEngine @Inject constructor(
                 sha256Hash = combinedSha,
                 fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
                 status = FingerprintStatus.OK.name,
+                sha256Verified = CloudDuplicateLogic.isVerifiedSha256Hex(combinedSha),
                 updatedAt = System.currentTimeMillis()
             )
         } finally {
@@ -967,13 +781,21 @@ class CloudDuplicateEngine @Inject constructor(
         }
     }
 
-    private suspend fun computeSingleFileFingerprint(
+    /**
+     * Zero-full-resolution-download fingerprint path:
+     * - Photos: ONLY uses local thumbnail OR lightweight Telegram thumbnail bytes (<= 512 KB,
+     *   in-memory decode, immediately discarded, ZERO disk cache writes). Never downloads full originals!
+     * - Full-file streaming SHA-256 runs ONLY if [allowFullFileExactVerification] is explicitly true
+     *   AND the file is a size-collision candidate lacking a verified 64-char SHA-256 hash.
+     */
+    private suspend fun computeSingleFileFingerprintSafe(
         entity: CloudFileEntity,
         mediaType: CloudDuplicateMediaFilter,
         existing: CloudFileFingerprintEntity?,
+        allowFullFileExactVerification: Boolean,
         needsExactHash: Boolean,
-        needsSimilarity: Boolean,
-        onDownloaded: () -> Unit
+        onBytesDownloaded: (bytes: Long, countedFile: Boolean) -> Unit,
+        onFullResSkipped: () -> Unit
     ): CloudFileFingerprintEntity {
         var sha = existing?.sha256Hash?.ifBlank { entity.sha256Hash } ?: entity.sha256Hash
         var photoFp: PerceptualFingerprint? = existing?.takeIf {
@@ -996,35 +818,37 @@ class CloudDuplicateEngine @Inject constructor(
         var docSig = existing?.docTokenSignature
         var docChars = existing?.docCharCount ?: 0
 
-        // Fast path for photos: try existing local thumbnail before downloading full original!
-        if (mediaType == CloudDuplicateMediaFilter.PHOTOS && photoFp == null && !needsExactHash) {
-            val thumbFile = entity.thumbnailLocalPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-            if (thumbFile != null) {
+        // 1. Photos fast-path: local thumbnail -> lightweight Telegram thumbnail bytes in memory (NO full-res download!)
+        if (mediaType == CloudDuplicateMediaFilter.PHOTOS && photoFp == null) {
+            val localThumb = entity.thumbnailLocalPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            if (localThumb != null) {
                 photoFp = PerceptualImageHasher.computeFingerprintFromFile(
-                    file = thumbFile,
+                    file = localThumb,
                     knownWidth = entity.mediaWidth,
                     knownHeight = entity.mediaHeight
                 )
             }
+            if (photoFp == null && !entity.isClientEncrypted) {
+                val thumbBytes = storageRepository.downloadThumbnailBytesForScan(entity)
+                if (thumbBytes != null && thumbBytes.isNotEmpty()) {
+                    onBytesDownloaded(thumbBytes.size.toLong(), false)
+                    photoFp = PerceptualImageHasher.computeFingerprintFromBytes(
+                        bytes = thumbBytes,
+                        knownWidth = entity.mediaWidth,
+                        knownHeight = entity.mediaHeight
+                    )
+                }
+            }
         }
 
-        // Fast path if file is already cached locally & verified
+        // 2. Local cached original (already on device — zero network bandwidth!)
         val localCached = entity.localCachedPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-        val stillNeedsFile = (needsExactHash && sha.isBlank()) ||
-            (needsSimilarity && when (mediaType) {
-                CloudDuplicateMediaFilter.PHOTOS -> photoFp == null
-                CloudDuplicateMediaFilter.VIDEOS -> videoFrames.isNullOrBlank()
-                CloudDuplicateMediaFilter.AUDIO -> audioFp.isNullOrBlank()
-                CloudDuplicateMediaFilter.DOCUMENTS -> docSim == null
-                CloudDuplicateMediaFilter.ALL -> false
-            })
-
+        val needsFullShaNow = needsExactHash && !CloudDuplicateLogic.isVerifiedSha256Hex(sha)
         var tempDownloaded: File? = null
         try {
-            val targetFile = when {
-                !stillNeedsFile -> null
+            val targetFile: File? = when {
                 localCached != null -> localCached
-                else -> {
+                allowFullFileExactVerification && needsFullShaNow -> {
                     val estBytes = entity.fileSize.coerceAtLeast(0L)
                     if (estBytes > 0L && !hasEnoughFreeSpace(estBytes + 32L * 1024L * 1024L)) {
                         return CloudFileFingerprintEntity(
@@ -1041,20 +865,27 @@ class CloudDuplicateEngine @Inject constructor(
                             photoHeight = photoFp?.heightPx ?: entity.mediaHeight,
                             fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
                             status = FingerprintStatus.FAILED.name,
-                            errorMessage = "Insufficient free space to download temp copy",
+                            errorMessage = "Insufficient free space to verify SHA-256",
                             updatedAt = System.currentTimeMillis()
                         )
                     }
                     downloadWithRateLimitRetry(entity).also {
                         tempDownloaded = it
-                        onDownloaded()
+                        onBytesDownloaded(it.length(), true)
                     }
+                }
+                else -> {
+                    // Normal scan strictly refuses full-resolution cloud downloads!
+                    if (needsFullShaNow || (mediaType == CloudDuplicateMediaFilter.PHOTOS && photoFp == null)) {
+                        onFullResSkipped()
+                    }
+                    null
                 }
             }
 
             if (targetFile != null && targetFile.exists() && targetFile.length() > 0L) {
-                if (needsExactHash && sha.isBlank()) {
-                    sha = HashUtils.sha256(targetFile)
+                if (needsFullShaNow) {
+                    sha = com.example.core.util.HashUtils.sha256(targetFile)
                 }
                 when (mediaType) {
                     CloudDuplicateMediaFilter.PHOTOS -> if (photoFp == null) {
@@ -1116,10 +947,10 @@ class CloudDuplicateEngine @Inject constructor(
                 docCharCount = docChars,
                 fingerprintVersion = MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
                 status = FingerprintStatus.OK.name,
+                sha256Verified = CloudDuplicateLogic.isVerifiedSha256Hex(sha),
                 updatedAt = System.currentTimeMillis()
             )
         } finally {
-            // ALWAYS delete temporary downloaded copy immediately after hashing/fingerprinting
             tempDownloaded?.let { file ->
                 if (file.parentFile?.canonicalPath == tempScanDir.canonicalPath) {
                     runCatching { file.delete() }
@@ -1149,7 +980,7 @@ class CloudDuplicateEngine @Inject constructor(
                         stageLabel = if (waitSec != null) {
                             "Telegram rate limit — waiting ${waitSec}s…"
                         } else {
-                            "Retrying download ($attempt/$maxAttempts)…"
+                            "Retrying transfer ($attempt/$maxAttempts)…"
                         }
                     )
                 }
@@ -1185,7 +1016,8 @@ class CloudDuplicateEngine @Inject constructor(
             val plan = CloudDuplicateLogic.planSafeDeletion(
                 selectedEntryIds = current.selectedIds,
                 allGroups = allGroups,
-                allActiveChannelFiles = allActive
+                allActiveChannelFiles = allActive,
+                keptOverridesByGroupId = current.keptOverridesByGroupId
             )
 
             val result = storageRepository.deleteCloudDuplicatesConfirmed(
@@ -1200,6 +1032,7 @@ class CloudDuplicateEngine @Inject constructor(
             val nextSimilar = CloudDuplicateLogic.buildSimilarGroups(refreshedFiles, cachedMap, nextExact, channelId)
 
             val errSummary = when {
+                !result.permissionDeniedError.isNullOrBlank() -> result.permissionDeniedError
                 result.failedItems.isNotEmpty() -> {
                     val sample = result.failedItems.values.firstOrNull().orEmpty()
                     "${result.failedItems.size} file(s) failed to delete on Telegram${if (sample.isNotBlank()) ": $sample" else ""}"
@@ -1221,6 +1054,16 @@ class CloudDuplicateEngine @Inject constructor(
             result
         } finally {
             _scanState.update { it.copy(isDeleting = false) }
+        }
+    }
+
+    private fun formatDuration(durationMs: Long): String {
+        val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+        return if (totalSec >= 60L) {
+            "${totalSec / 60L}m ${totalSec % 60L}s"
+        } else {
+            val tenths = ((durationMs % 1000L) / 100L)
+            "${totalSec}.${tenths}s"
         }
     }
 }

@@ -46,6 +46,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1451,10 +1453,16 @@ fun MediaViewerScreen(
                 )
             }
         } else {
+            val singlePageFling = PagerDefaults.flingBehavior(
+                state = pagerState,
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapPositionalThreshold = 0.2f
+            )
             HorizontalPager(
                 state = pagerState,
                 key = { idx -> pagerItems[idx].internalId },
-                beyondViewportPageCount = 1,
+                beyondViewportPageCount = 2,
+                flingBehavior = singlePageFling,
                 userScrollEnabled = !isActivePageZoomed,
                 modifier = Modifier
                     .fillMaxSize()
@@ -1471,18 +1479,30 @@ fun MediaViewerScreen(
                 ) {
                     "${pageFile.internalId}|${pageFile.telegramChannelId}|${pageFile.telegramMessageId}|v${pageFile.versionNumber}|${pageFile.fileSize}|${pageFile.sha256Hash.take(8)}"
                 }
-                val memCached = localFileCache[pageIdentityKey]?.takeIf {
-                    MediaIdentityUtils.validateCachedMediaFile(it, pageFile.fileSize, pageFile.sha256Hash, verifySha256 = false) ||
-                        pageFile.isClientEncrypted && it.exists() && it.length() > 0L
+                val cachedEntry = localFileCache[pageIdentityKey]
+                val memCached = remember(pageIdentityKey, cachedEntry, pageFile.fileSize, pageFile.sha256Hash, pageFile.isClientEncrypted) {
+                    cachedEntry?.takeIf {
+                        MediaIdentityUtils.validateCachedMediaFile(it, pageFile.fileSize, pageFile.sha256Hash, verifySha256 = false) ||
+                            (pageFile.isClientEncrypted && it.exists() && it.length() > 0L)
+                    }
                 }
                 val memImageBytes = cloudImageMemoryCache[pageIdentityKey]?.takeIf { it.isNotEmpty() }
-                val diskCached = if (pageFile.isOfflinePinned && !pageFile.isClientEncrypted && !pageFile.localCachedPath.isNullOrBlank()) {
-                    File(pageFile.localCachedPath).takeIf {
-                        MediaIdentityUtils.doesCachePathMatchEntityVersion(pageFile.localCachedPath, pageFile) &&
-                            MediaIdentityUtils.validateCachedMediaFile(it, pageFile.fileSize, pageFile.sha256Hash, verifySha256 = false)
+                val diskCached = remember(
+                    pageIdentityKey,
+                    pageFile.isOfflinePinned,
+                    pageFile.isClientEncrypted,
+                    pageFile.localCachedPath,
+                    pageFile.fileSize,
+                    pageFile.sha256Hash
+                ) {
+                    if (pageFile.isOfflinePinned && !pageFile.isClientEncrypted && !pageFile.localCachedPath.isNullOrBlank()) {
+                        File(pageFile.localCachedPath).takeIf {
+                            MediaIdentityUtils.doesCachePathMatchEntityVersion(pageFile.localCachedPath, pageFile) &&
+                                MediaIdentityUtils.validateCachedMediaFile(it, pageFile.fileSize, pageFile.sha256Hash, verifySha256 = false)
+                        }
+                    } else {
+                        null
                     }
-                } else {
-                    null
                 }
                 val cachedLocal = memCached ?: diskCached
                 val isFetching = fetchingState[pageIdentityKey] == true

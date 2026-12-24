@@ -172,9 +172,14 @@ class StorageRepository @Inject constructor(
     private val uploadProcessingMutex = Mutex()
     private val downloadProcessingMutex = Mutex()
     private val promotionMutex = Mutex()
+    private val duplicateDeletionMutex = Mutex()
 
     @Volatile
     var attachedFingerprintDao: com.example.database.CloudFileFingerprintDao? = null
+    @Volatile
+    var attachedCheckpointDao: com.example.database.CloudDuplicateCheckpointDao? = null
+    @Volatile
+    var attachedDeleteLogDao: com.example.database.CloudDuplicateDeleteLogDao? = null
     private val galleryExportPrefs by lazy {
         context.getSharedPreferences("transfer_gallery_exports_v1", Context.MODE_PRIVATE)
     }
@@ -1814,6 +1819,16 @@ class StorageRepository @Inject constructor(
                     }
                 } else null
                 if (cloudFile.sha256Hash.isNotBlank() || photoFp != null) {
+                    val isVerifiedSha = cloudFile.sha256Hash.length == 64 &&
+                        cloudFile.sha256Hash.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }
+                    val idxStatus = when {
+                        isVerifiedSha && (!cloudFile.isImage || photoFp != null) ->
+                            com.example.database.DuplicateIndexStatus.VERIFIED_EXACT.name
+                        photoFp != null ->
+                            com.example.database.DuplicateIndexStatus.INDEXED_THUMBNAIL.name
+                        else ->
+                            com.example.database.DuplicateIndexStatus.INDEXED_METADATA.name
+                    }
                     fpDao.upsert(
                         com.example.database.CloudFileFingerprintEntity(
                             internalId = cloudFile.internalId,
@@ -1835,7 +1850,20 @@ class StorageRepository @Inject constructor(
                             } else {
                                 com.example.database.FingerprintStatus.OK.name
                             },
-                            updatedAt = System.currentTimeMillis()
+                            updatedAt = System.currentTimeMillis(),
+                            telegramMessageId = cloudFile.telegramMessageId,
+                            mimeType = cloudFile.mimeType,
+                            uploadTimestamp = cloudFile.uploadTimestamp,
+                            indexStatus = idxStatus,
+                            sha256Verified = isVerifiedSha,
+                            lastVerifiedAt = if (isVerifiedSha) System.currentTimeMillis() else 0L,
+                            pHashBand0 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.pHash, 0) },
+                            pHashBand1 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.pHash, 1) },
+                            pHashBand2 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.pHash, 2) },
+                            pHashBand3 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.pHash, 3) },
+                            dHashBand0 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.dHash, 0) },
+                            dHashBand1 = photoFp?.let { com.example.backup.PerceptualImageHasher.hashBand(it.dHash, 1) },
+                            aspectBucket = photoFp?.let { com.example.backup.PerceptualImageHasher.aspectBucket(it.aspectRatio) } ?: 0
                         )
                     )
                 }
@@ -2144,11 +2172,15 @@ class StorageRepository @Inject constructor(
             }
 
             val dlTransferId = "dl_$internalId"
+            val idempKey = TransferMetadataHelper.downloadIdempotencyKey(internalId)
             val existingRec = transferRecordDao.findById(dlTransferId)
+                ?: transferRecordDao.findByIdempotencyKey(idempKey)
             val alreadyRunning = inFlightDownloads.containsKey(internalId) ||
                 existingRec?.status == TransferStatus.PENDING.name ||
                 existingRec?.status == TransferStatus.INITIALIZING.name ||
-                existingRec?.status == TransferStatus.ACTIVE.name
+                existingRec?.status == TransferStatus.ACTIVE.name ||
+                existingRec?.status == TransferStatus.RETRYING.name ||
+                existingRec?.status == TransferStatus.WAITING_FOR_NETWORK.name
 
             if (alreadyRunning) {
                 alreadyActiveCount++
@@ -2158,6 +2190,13 @@ class StorageRepository @Inject constructor(
                 continue
             }
 
+            val category = TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename)
+            val destination = TransferMetadataHelper.resolveDownloadDestination(
+                mimeType = entity.mimeType,
+                fileName = entity.originalFilename,
+                pinOffline = pinOffline,
+                exportToGallery = exportToGallery
+            )
             saveDownloadIntent(internalId, intentMode)
             trackedDownloadIds.add(internalId)
             transferRecordDao.upsert(
@@ -2173,7 +2212,14 @@ class StorageRepository @Inject constructor(
                     status = TransferStatus.PENDING.name,
                     errorMessage = null,
                     createdAt = existingRec?.createdAt ?: (now + index),
-                    updatedAt = now + index
+                    updatedAt = now + index,
+                    source = TransferMetadataHelper.SOURCE_CLOUD,
+                    destination = destination,
+                    category = category.name,
+                    isKeepOffline = pinOffline,
+                    retryCount = existingRec?.retryCount ?: 0,
+                    localOutputPath = null,
+                    idempotencyKey = idempKey
                 )
             )
             queuedCount++
@@ -2197,7 +2243,9 @@ class StorageRepository @Inject constructor(
             rec.direction == TransferDirection.DOWNLOAD.name &&
                 (rec.status == TransferStatus.PENDING.name ||
                     rec.status == TransferStatus.INITIALIZING.name ||
-                    rec.status == TransferStatus.ACTIVE.name)
+                    rec.status == TransferStatus.ACTIVE.name ||
+                    rec.status == TransferStatus.WAITING_FOR_NETWORK.name ||
+                    rec.status == TransferStatus.RETRYING.name)
         }
     }
 
@@ -2281,7 +2329,13 @@ class StorageRepository @Inject constructor(
 
             if (rec.direction != TransferDirection.DOWNLOAD.name) continue
             val internalId = rec.fileInternalId ?: rec.transferId.removePrefix("dl_")
-            if (rec.status == TransferStatus.ACTIVE.name || rec.status == TransferStatus.INITIALIZING.name) {
+            if (rec.status == TransferStatus.COMPLETED.name || rec.status == TransferStatus.CANCELLED.name) {
+                continue
+            }
+            if (rec.status == TransferStatus.ACTIVE.name ||
+                rec.status == TransferStatus.INITIALIZING.name ||
+                rec.status == TransferStatus.RETRYING.name
+            ) {
                 if (!inFlightDownloads.containsKey(internalId)) {
                     val entity = cloudFileDao.getFileById(internalId)
                     val cachedFile = entity?.localCachedPath?.takeIf { it.isNotBlank() }?.let { File(it) }
@@ -2302,6 +2356,7 @@ class StorageRepository @Inject constructor(
                                 speedBytesPerSec = 0L,
                                 status = TransferStatus.COMPLETED.name,
                                 errorMessage = null,
+                                localOutputPath = cachedFile.absolutePath,
                                 updatedAt = now
                             )
                         )
@@ -2316,7 +2371,9 @@ class StorageRepository @Inject constructor(
                         needsWorker = true
                     }
                 }
-            } else if (rec.status == TransferStatus.PENDING.name) {
+            } else if (rec.status == TransferStatus.PENDING.name ||
+                rec.status == TransferStatus.WAITING_FOR_NETWORK.name
+            ) {
                 needsWorker = true
             }
         }
@@ -2332,7 +2389,9 @@ class StorageRepository @Inject constructor(
                 val pending = transferRecordDao.getAllTransfers()
                     .filter { rec ->
                         rec.direction == TransferDirection.DOWNLOAD.name &&
-                            rec.status == TransferStatus.PENDING.name
+                            (rec.status == TransferStatus.PENDING.name ||
+                                rec.status == TransferStatus.WAITING_FOR_NETWORK.name ||
+                                rec.status == TransferStatus.RETRYING.name)
                     }
                     .sortedBy { it.createdAt }
                 if (pending.isEmpty()) break
@@ -2383,26 +2442,48 @@ class StorageRepository @Inject constructor(
             error is CancellationException ||
                 existingRec?.status == TransferStatus.CANCELLED.name
             )
+        val isNetworkErr = !pausedByUser && !cancelledByUser && TransferMetadataHelper.isNetworkFailure(error)
         val preservedBytes = existingRec?.transferredBytes ?: 0L
         val nextStatus = when {
             pausedByUser -> TransferStatus.PAUSED.name
             cancelledByUser -> TransferStatus.CANCELLED.name
+            isNetworkErr -> TransferStatus.WAITING_FOR_NETWORK.name
             else -> TransferStatus.FAILED.name
+        }
+        val fileName = entity?.originalFilename ?: existingRec?.fileName ?: "Download"
+        val mimeType = entity?.mimeType ?: existingRec?.mimeType ?: "application/octet-stream"
+        val nextRetryCount = if (pausedByUser || cancelledByUser) {
+            existingRec?.retryCount ?: 0
+        } else {
+            (existingRec?.retryCount ?: 0) + 1
         }
         transferRecordDao.upsert(
             TransferRecordEntity(
                 transferId = dlTransferId,
                 fileInternalId = entity?.internalId ?: existingRec?.fileInternalId ?: fallbackInternalId,
-                fileName = entity?.originalFilename ?: existingRec?.fileName ?: "Download",
-                mimeType = entity?.mimeType ?: existingRec?.mimeType ?: "application/octet-stream",
+                fileName = fileName,
+                mimeType = mimeType,
                 direction = TransferDirection.DOWNLOAD.name,
                 totalBytes = entity?.fileSize ?: existingRec?.totalBytes ?: 0L,
-                transferredBytes = if (pausedByUser || cancelledByUser) preservedBytes else 0L,
+                transferredBytes = if (pausedByUser || cancelledByUser || isNetworkErr) preservedBytes else 0L,
                 speedBytesPerSec = 0L,
                 status = nextStatus,
-                errorMessage = if (pausedByUser || cancelledByUser) null else (error.message ?: "Download failed"),
+                errorMessage = when {
+                    pausedByUser || cancelledByUser -> null
+                    isNetworkErr -> error.message ?: "Waiting for network connection"
+                    else -> error.message ?: "Download failed"
+                },
                 createdAt = existingRec?.createdAt ?: createdAtHint,
-                updatedAt = System.currentTimeMillis()
+                updatedAt = System.currentTimeMillis(),
+                source = existingRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_CLOUD } ?: TransferMetadataHelper.SOURCE_CLOUD,
+                destination = existingRec?.destination.orEmpty(),
+                category = existingRec?.category?.ifBlank { TransferMetadataHelper.resolveCategory(mimeType, fileName).name }
+                    ?: TransferMetadataHelper.resolveCategory(mimeType, fileName).name,
+                isKeepOffline = existingRec?.isKeepOffline ?: false,
+                retryCount = nextRetryCount,
+                localOutputPath = existingRec?.localOutputPath,
+                idempotencyKey = existingRec?.idempotencyKey
+                    ?: TransferMetadataHelper.downloadIdempotencyKey(entity?.internalId ?: fallbackInternalId)
             )
         )
     }
@@ -2431,6 +2512,14 @@ class StorageRepository @Inject constructor(
 
         val dlTransferId = "dl_$internalId"
         val now = System.currentTimeMillis()
+        val category = TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename)
+        val destination = TransferMetadataHelper.resolveDownloadDestination(
+            mimeType = entity.mimeType,
+            fileName = entity.originalFilename,
+            pinOffline = pinOffline,
+            exportToGallery = exportToGallery
+        )
+        val idempKey = TransferMetadataHelper.downloadIdempotencyKey(entity.internalId)
         if (shouldTrack) {
             trackedDownloadIds.add(internalId)
             val existingRec = transferRecordDao.findById(dlTransferId)
@@ -2439,7 +2528,9 @@ class StorageRepository @Inject constructor(
                 existingRec.status == TransferStatus.FAILED.name ||
                 existingRec.status == TransferStatus.CANCELLED.name ||
                 existingRec.status == TransferStatus.COMPLETED.name ||
-                existingRec.status == TransferStatus.PAUSED.name
+                existingRec.status == TransferStatus.PAUSED.name ||
+                existingRec.status == TransferStatus.WAITING_FOR_NETWORK.name ||
+                existingRec.status == TransferStatus.RETRYING.name
             ) {
                 transferRecordDao.upsert(
                     TransferRecordEntity(
@@ -2450,13 +2541,19 @@ class StorageRepository @Inject constructor(
                         direction = TransferDirection.DOWNLOAD.name,
                         totalBytes = entity.fileSize.coerceAtLeast(0L),
                         transferredBytes = existingRec?.takeIf {
-                            it.status == TransferStatus.PAUSED.name
+                            it.status == TransferStatus.PAUSED.name || it.status == TransferStatus.WAITING_FOR_NETWORK.name
                         }?.transferredBytes ?: 0L,
                         speedBytesPerSec = 0L,
                         status = TransferStatus.INITIALIZING.name,
                         errorMessage = null,
                         createdAt = existingRec?.createdAt ?: now,
-                        updatedAt = now
+                        updatedAt = now,
+                        source = TransferMetadataHelper.SOURCE_CLOUD,
+                        destination = destination,
+                        category = category.name,
+                        isKeepOffline = pinOffline,
+                        retryCount = existingRec?.retryCount ?: 0,
+                        idempotencyKey = idempKey
                     )
                 )
             }
@@ -2524,7 +2621,14 @@ class StorageRepository @Inject constructor(
                             status = TransferStatus.COMPLETED.name,
                             errorMessage = null,
                             createdAt = rec?.createdAt ?: now,
-                            updatedAt = System.currentTimeMillis()
+                            updatedAt = System.currentTimeMillis(),
+                            source = TransferMetadataHelper.SOURCE_CLOUD,
+                            destination = destination,
+                            category = category.name,
+                            isKeepOffline = pinOffline,
+                            retryCount = rec?.retryCount ?: 0,
+                            localOutputPath = finalFile.absolutePath,
+                            idempotencyKey = idempKey
                         )
                     )
                     trackedDownloadIds.remove(internalId)
@@ -2723,6 +2827,14 @@ class StorageRepository @Inject constructor(
             }
         }
 
+        val dlCategory = TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename)
+        val dlDestination = TransferMetadataHelper.resolveDownloadDestination(
+            mimeType = entity.mimeType,
+            fileName = entity.originalFilename,
+            pinOffline = pinOffline,
+            exportToGallery = exportToGallery
+        )
+        val dlIdempKey = TransferMetadataHelper.downloadIdempotencyKey(entity.internalId)
         val initialRec = if (trackInTransfers) transferRecordDao.findById(dlTransferId) else null
         if (trackInTransfers) {
             trackedDownloadIds.add(entity.internalId)
@@ -2739,7 +2851,13 @@ class StorageRepository @Inject constructor(
                     status = TransferStatus.INITIALIZING.name,
                     errorMessage = null,
                     createdAt = initialRec?.createdAt ?: now,
-                    updatedAt = now
+                    updatedAt = now,
+                    source = initialRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_CLOUD } ?: TransferMetadataHelper.SOURCE_CLOUD,
+                    destination = initialRec?.destination?.ifBlank { dlDestination } ?: dlDestination,
+                    category = initialRec?.category?.ifBlank { dlCategory.name } ?: dlCategory.name,
+                    isKeepOffline = pinOffline || (initialRec?.isKeepOffline == true),
+                    retryCount = initialRec?.retryCount ?: 0,
+                    idempotencyKey = initialRec?.idempotencyKey ?: dlIdempKey
                 )
             )
         }
@@ -2793,7 +2911,13 @@ class StorageRepository @Inject constructor(
                     status = TransferStatus.ACTIVE.name,
                     errorMessage = null,
                     createdAt = latestRec?.createdAt ?: now,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    source = latestRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_CLOUD } ?: TransferMetadataHelper.SOURCE_CLOUD,
+                    destination = latestRec?.destination?.ifBlank { dlDestination } ?: dlDestination,
+                    category = latestRec?.category?.ifBlank { dlCategory.name } ?: dlCategory.name,
+                    isKeepOffline = pinOffline || (latestRec?.isKeepOffline == true),
+                    retryCount = latestRec?.retryCount ?: 0,
+                    idempotencyKey = latestRec?.idempotencyKey ?: dlIdempKey
                 )
             )
         }
@@ -2987,6 +3111,12 @@ class StorageRepository @Inject constructor(
         if (trackInTransfers) {
             val existingRec = transferRecordDao.findById(dlTransferId)
             val reportedTotal = finalSize.coerceAtLeast(entity.fileSize)
+            val resolvedDest = TransferMetadataHelper.resolveDownloadDestination(
+                mimeType = entity.mimeType,
+                fileName = entity.originalFilename,
+                pinOffline = pinOffline,
+                exportToGallery = exportToGallery
+            )
             transferRecordDao.upsert(
                 TransferRecordEntity(
                     transferId = dlTransferId,
@@ -3000,7 +3130,15 @@ class StorageRepository @Inject constructor(
                     status = TransferStatus.COMPLETED.name,
                     errorMessage = null,
                     createdAt = existingRec?.createdAt ?: now,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    source = TransferMetadataHelper.SOURCE_CLOUD,
+                    destination = existingRec?.destination?.ifBlank { resolvedDest } ?: resolvedDest,
+                    category = TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename).name,
+                    isKeepOffline = pinOffline || (existingRec?.isKeepOffline == true),
+                    retryCount = existingRec?.retryCount ?: 0,
+                    localOutputPath = target.absolutePath,
+                    idempotencyKey = existingRec?.idempotencyKey
+                        ?: TransferMetadataHelper.downloadIdempotencyKey(entity.internalId)
                 )
             )
             downloadDbThrottleMs.remove(dlTransferId)
@@ -3619,7 +3757,18 @@ class StorageRepository @Inject constructor(
             cloudFileDao.setOfflinePinned(internalId, false)
             Result.success(false)
         } else {
-            downloadFile(internalId, pinOffline = true).map { true }
+            // Route every Keep Offline action through the centralized transfer queue so a
+            // persistent transfer record is registered immediately and survives restarts.
+            val enqueued = enqueueDownloads(
+                internalIds = listOf(internalId),
+                exportToGallery = false,
+                pinOffline = true
+            )
+            if (enqueued.queuedCount > 0 || enqueued.alreadyActiveCount > 0) {
+                Result.success(true)
+            } else {
+                Result.failure(IllegalStateException("Unable to queue offline download"))
+            }
         }
     }
 
@@ -3697,11 +3846,67 @@ class StorageRepository @Inject constructor(
     }
 
     /**
+     * Fetches ONLY Telegram's lightweight thumbnail bytes into memory for perceptual hashing.
+     * NEVER downloads full-resolution original media and NEVER persists scan images to disk/gallery.
+     * Returns null when no thumbnail handle is available or payload exceeds [maxBytes].
+     */
+    suspend fun downloadThumbnailBytesForScan(
+        entity: CloudFileEntity,
+        maxBytes: Int = 512 * 1024
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (entity.isClientEncrypted || entity.telegramChannelId == 0L || entity.telegramMessageId <= 0L) {
+            return@withContext null
+        }
+        var thumbId = entity.thumbnailFileId ?: entity.thumbnailRemoteFileId?.let { remote ->
+            tdLibGateway.resolveRemoteFileId(remote).getOrNull()
+        }
+        if (thumbId == null && entity.telegramMessageId > 0L) {
+            val msg = tdLibGateway.getMessage(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            if (msg != null) {
+                cloudFileDao.updateTelegramHandles(
+                    internalId = entity.internalId,
+                    fileId = msg.fileId,
+                    remoteFileId = msg.remoteFileId,
+                    thumbFileId = msg.thumbnailFileId,
+                    thumbRemoteFileId = msg.thumbnailRemoteFileId,
+                    fileSize = msg.fileSize
+                )
+                thumbId = msg.thumbnailFileId ?: msg.thumbnailRemoteFileId?.let {
+                    tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                }
+            }
+        }
+        val resolvedThumbId = thumbId ?: return@withContext null
+        val path = tdLibGateway.downloadFile(resolvedThumbId, priority = 6).getOrNull() ?: return@withContext null
+        val file = File(path)
+        if (!file.exists() || file.length() <= 0L || file.length() > maxBytes.toLong()) {
+            return@withContext null
+        }
+        return@withContext try {
+            file.readBytes()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Exposes channel permission and shared-member metadata for safe duplicate deletion UI warnings.
+     */
+    suspend fun inspectDuplicateChannelSafety(channelId: Long): Result<com.example.telegram.TelegramChannelInfo> =
+        withContext(Dispatchers.IO) {
+            tdLibGateway.verifyChannelPermissions(channelId)
+        }
+
+    /**
      * Permanently deletes selected cloud duplicates ONLY after Telegram confirms message deletion.
      * Guarantees:
-     * - Never deletes a Telegram message that a kept active row still uses.
-     * - Writes tombstones & removes Room rows ONLY for items whose Telegram deletion succeeded.
-     * - Reports per-item failures and rate-limit retries cleanly.
+     * - Serialized via [duplicateDeletionMutex] to prevent concurrent/duplicate deletion races.
+     * - Checks channel delete permission when available before dispatching delete requests.
+     * - Never deletes a Telegram message that a kept active row still references.
+     * - Verifies message cloud state via getMessageFresh before issuing destructive requests
+     *   (handles already-removed messages from other devices cleanly).
+     * - Never blindly retries ambiguous deletes; reports per-item failures cleanly.
+     * - Writes tombstones, removes Room rows/fingerprints, and records audit logs ONLY on confirmed results.
      */
     suspend fun deleteCloudDuplicatesConfirmed(
         channelId: Long,
@@ -3710,79 +3915,274 @@ class StorageRepository @Inject constructor(
         if (plan.deletableEntities.isEmpty()) {
             return@withContext com.example.backup.CloudDuplicateDeleteSummary(
                 skippedSharedMessageIds = plan.skippedSharedMessageIds,
-                protectedLastCopyIds = plan.protectedLastCopyIds
+                protectedLastCopyIds = plan.protectedLastCopyIds,
+                channelId = channelId
+            )
+        }
+        if (!duplicateDeletionMutex.tryLock()) {
+            return@withContext com.example.backup.CloudDuplicateDeleteSummary(
+                failedItems = plan.deletableEntities.associate { it.internalId to "Another deletion is already in progress" },
+                skippedSharedMessageIds = plan.skippedSharedMessageIds,
+                protectedLastCopyIds = plan.protectedLastCopyIds,
+                channelId = channelId
             )
         }
 
-        val skippedSharedSet = plan.skippedSharedMessageIds.toSet()
-        val confirmedDeletedIds = ArrayList<String>()
-        var freedBytes = 0L
-        val failedItems = LinkedHashMap<String, String>()
-
-        val candidates = plan.deletableEntities.filter { it.internalId !in skippedSharedSet }
-        val entitiesByMsgId = candidates.filter { it.telegramMessageId > 0L }.groupBy { it.telegramMessageId }
-        val unsharedMessageIds = plan.unsharedMessageIdsToDelete
-
-        suspend fun removeConfirmedEntity(entity: CloudFileEntity) {
-            val pair = if (entity.telegramChannelId != 0L && entity.telegramMessageId > 0L) {
-                listOf(entity.telegramChannelId to entity.telegramMessageId)
-            } else emptyList()
-            tombstoneStore.markCloudDeleted(
-                internalIds = listOf(entity.internalId),
-                channelMessagePairs = pair
-            )
-            entity.localCachedPath?.let { runCatching { File(it).delete() } }
-            entity.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
-            cancelActiveDownload(entity.internalId)
-            cloudFileDao.deleteByIds(listOf(entity.internalId))
-            backupTrackedFileDao.clearCloudLinksForDeleted(listOf(entity.internalId))
-            attachedFingerprintDao?.deleteByIds(listOf(entity.internalId))
-            confirmedDeletedIds.add(entity.internalId)
-            freedBytes += entity.fileSize.coerceAtLeast(0L)
-        }
-
-        suspend fun deleteBatchWithRetry(msgIds: List<Long>): Result<Unit> {
-            var lastErr: Throwable? = null
-            for (attempt in 1..3) {
-                val res = tdLibGateway.deleteMessages(channelId, msgIds)
-                if (res.isSuccess) return res
-                val err = res.exceptionOrNull() ?: IllegalStateException("Telegram deletion failed")
-                lastErr = err
-                val waitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(429, err.message)
-                if (attempt < 3) {
-                    delay(if (waitSec != null) waitSec.coerceIn(1L, 30L) * 1000L else (800L * attempt))
+        try {
+            // Optional pre-flight permission & shared-channel check (gracefully skipped only if gateway does not implement it)
+            var sharedChannelWarning: String? = null
+            val permRes = tdLibGateway.verifyChannelPermissions(channelId)
+            if (permRes.isSuccess) {
+                val info = permRes.getOrThrow()
+                if (!info.permissions.canDeleteMessages) {
+                    val reason = "Missing Telegram permission to delete messages in ${info.title}"
+                    recordDeleteLogs(
+                        channelId = channelId,
+                        entities = plan.deletableEntities,
+                        status = "PERMISSION_DENIED",
+                        reason = reason
+                    )
+                    return@withContext com.example.backup.CloudDuplicateDeleteSummary(
+                        failedItems = plan.deletableEntities.associate { it.internalId to reason },
+                        skippedSharedMessageIds = plan.skippedSharedMessageIds,
+                        protectedLastCopyIds = plan.protectedLastCopyIds,
+                        permissionDeniedError = reason,
+                        channelId = channelId
+                    )
+                }
+                if (info.memberCount > 1 || !info.isPrivate) {
+                    sharedChannelWarning = "Shared channel (${info.memberCount} members): deleted messages are removed for everyone."
                 }
             }
-            return Result.failure(lastErr ?: IllegalStateException("Telegram deletion failed"))
-        }
 
-        // Delete unshared Telegram messages in batches; fall back to single-message retry to pinpoint failures
-        unsharedMessageIds.chunked(10).forEach { batchMsgIds ->
-            val batchRes = deleteBatchWithRetry(batchMsgIds)
-            if (batchRes.isSuccess) {
-                for (msgId in batchMsgIds) {
-                    entitiesByMsgId[msgId].orEmpty().forEach { removeConfirmedEntity(it) }
+            val skippedSharedSet = plan.skippedSharedMessageIds.toSet()
+            val confirmedDeletedIds = ArrayList<String>()
+            val alreadyDeletedOnCloudIds = ArrayList<String>()
+            var freedBytes = 0L
+            val failedItems = LinkedHashMap<String, String>()
+            val auditLogs = ArrayList<com.example.database.CloudDuplicateDeleteLogEntity>()
+            val now = System.currentTimeMillis()
+
+            // Log protected last copies and shared-message skips
+            plan.protectedLastCopyIds.forEach { id ->
+                auditLogs.add(
+                    com.example.database.CloudDuplicateDeleteLogEntity(
+                        channelId = channelId,
+                        internalId = id,
+                        telegramMessageId = 0L,
+                        filename = "",
+                        fileSize = 0L,
+                        status = "PROTECTED_LAST_COPY",
+                        reason = "Last remaining copy in group",
+                        timestamp = now
+                    )
+                )
+            }
+            plan.deletableEntities.filter { it.internalId in skippedSharedSet }.forEach { entity ->
+                auditLogs.add(
+                    com.example.database.CloudDuplicateDeleteLogEntity(
+                        channelId = channelId,
+                        internalId = entity.internalId,
+                        telegramMessageId = entity.telegramMessageId,
+                        filename = entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = "SKIPPED_SHARED",
+                        reason = "Telegram message #${entity.telegramMessageId} is shared with a kept file",
+                        timestamp = now
+                    )
+                )
+            }
+
+            val candidates = plan.deletableEntities.filter { it.internalId !in skippedSharedSet }
+            val entitiesByMsgId = candidates.filter { it.telegramMessageId > 0L }.groupBy { it.telegramMessageId }
+            val unsharedMessageIds = plan.unsharedMessageIdsToDelete
+
+            suspend fun removeConfirmedEntity(
+                entity: CloudFileEntity,
+                logStatus: String,
+                reason: String? = null
+            ) {
+                val pair = if (entity.telegramChannelId != 0L && entity.telegramMessageId > 0L) {
+                    listOf(entity.telegramChannelId to entity.telegramMessageId)
+                } else emptyList()
+                tombstoneStore.markCloudDeleted(
+                    internalIds = listOf(entity.internalId),
+                    channelMessagePairs = pair
+                )
+                entity.localCachedPath?.let { runCatching { File(it).delete() } }
+                entity.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+                cancelActiveDownload(entity.internalId)
+                cloudFileDao.deleteByIds(listOf(entity.internalId))
+                backupTrackedFileDao.clearCloudLinksForDeleted(listOf(entity.internalId))
+                attachedFingerprintDao?.deleteByIds(listOf(entity.internalId))
+                confirmedDeletedIds.add(entity.internalId)
+                freedBytes += entity.fileSize.coerceAtLeast(0L)
+                auditLogs.add(
+                    com.example.database.CloudDuplicateDeleteLogEntity(
+                        channelId = channelId,
+                        internalId = entity.internalId,
+                        telegramMessageId = entity.telegramMessageId,
+                        filename = entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = logStatus,
+                        reason = reason,
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+            }
+
+            // Re-verify DB shared-message safety right before hitting Telegram (guards concurrent uploads/links)
+            val liveSharedMsgIds = if (unsharedMessageIds.isNotEmpty()) {
+                val deletingIdSet = candidates.map { it.internalId }.toSet()
+                unsharedMessageIds.chunked(500)
+                    .flatMap { cloudFileDao.getActiveFilesByMessageIds(channelId, it) }
+                    .filter { it.internalId !in deletingIdSet }
+                    .map { it.telegramMessageId }
+                    .toSet()
+            } else emptySet()
+
+            val verifiedToDeleteMsgIds = ArrayList<Long>(unsharedMessageIds.size)
+            val runtimeSkippedShared = ArrayList<String>()
+            for (msgId in unsharedMessageIds) {
+                if (msgId in liveSharedMsgIds) {
+                    entitiesByMsgId[msgId].orEmpty().forEach { e ->
+                        runtimeSkippedShared.add(e.internalId)
+                        auditLogs.add(
+                            com.example.database.CloudDuplicateDeleteLogEntity(
+                                channelId = channelId,
+                                internalId = e.internalId,
+                                telegramMessageId = msgId,
+                                filename = e.originalFilename,
+                                fileSize = e.fileSize,
+                                status = "SKIPPED_SHARED",
+                                reason = "Message became shared with another active file before delete",
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    continue
                 }
-            } else {
-                for (msgId in batchMsgIds) {
-                    val singleRes = deleteBatchWithRetry(listOf(msgId))
-                    if (singleRes.isSuccess) {
-                        entitiesByMsgId[msgId].orEmpty().forEach { removeConfirmedEntity(it) }
+                // Check live cloud message existence where supported; detect already-deleted messages cleanly
+                val freshCheck = tdLibGateway.getMessageFresh(channelId, msgId)
+                val freshErrMsg = freshCheck.exceptionOrNull()?.message.orEmpty()
+                val looksNotFound = freshErrMsg.contains("not found", ignoreCase = true) ||
+                    freshErrMsg.contains("MESSAGE_ID_INVALID", ignoreCase = true) ||
+                    freshErrMsg.contains("404", ignoreCase = true)
+                if (freshCheck.isFailure && looksNotFound) {
+                    entitiesByMsgId[msgId].orEmpty().forEach { entity ->
+                        alreadyDeletedOnCloudIds.add(entity.internalId)
+                        removeConfirmedEntity(
+                            entity = entity,
+                            logStatus = "ALREADY_DELETED_CLOUD",
+                            reason = "Message was already deleted on Telegram"
+                        )
+                    }
+                    continue
+                }
+                verifiedToDeleteMsgIds.add(msgId)
+            }
+
+            // Delete unshared Telegram messages in batches; only retry on explicit 429 rate limits
+            suspend fun deleteBatchRespectingRateLimit(msgIds: List<Long>): Result<Unit> {
+                var lastErr: Throwable? = null
+                for (attempt in 1..3) {
+                    val res = tdLibGateway.deleteMessages(channelId, msgIds)
+                    if (res.isSuccess) return res
+                    val err = res.exceptionOrNull() ?: IllegalStateException("Telegram deletion failed")
+                    lastErr = err
+                    val waitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(429, err.message)
+                    // Avoid ambiguous retries for non-rate-limit errors; caller isolates per-message
+                    if (waitSec != null && attempt < 3) {
+                        delay(waitSec.coerceIn(1L, 30L) * 1000L)
                     } else {
-                        val reason = singleRes.exceptionOrNull()?.message ?: "Telegram did not confirm deletion"
-                        entitiesByMsgId[msgId].orEmpty().forEach { failedItems[it.internalId] = reason }
+                        break
+                    }
+                }
+                return Result.failure(lastErr ?: IllegalStateException("Telegram deletion failed"))
+            }
+
+            verifiedToDeleteMsgIds.chunked(10).forEach { batchMsgIds ->
+                val batchRes = deleteBatchRespectingRateLimit(batchMsgIds)
+                if (batchRes.isSuccess) {
+                    for (msgId in batchMsgIds) {
+                        entitiesByMsgId[msgId].orEmpty().forEach {
+                            removeConfirmedEntity(it, logStatus = "DELETED", reason = "Confirmed by Telegram")
+                        }
+                    }
+                } else {
+                    // Isolate individual failures so partial successes are recorded accurately
+                    for (msgId in batchMsgIds) {
+                        val singleRes = deleteBatchRespectingRateLimit(listOf(msgId))
+                        if (singleRes.isSuccess) {
+                            entitiesByMsgId[msgId].orEmpty().forEach {
+                                removeConfirmedEntity(it, logStatus = "DELETED", reason = "Confirmed by Telegram")
+                            }
+                        } else {
+                            val reason = singleRes.exceptionOrNull()?.message ?: "Telegram did not confirm deletion"
+                            entitiesByMsgId[msgId].orEmpty().forEach { entity ->
+                                failedItems[entity.internalId] = reason
+                                auditLogs.add(
+                                    com.example.database.CloudDuplicateDeleteLogEntity(
+                                        channelId = channelId,
+                                        internalId = entity.internalId,
+                                        telegramMessageId = entity.telegramMessageId,
+                                        filename = entity.originalFilename,
+                                        fileSize = entity.fileSize,
+                                        status = "FAILED",
+                                        reason = reason,
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        com.example.backup.CloudDuplicateDeleteSummary(
-            deletedIds = confirmedDeletedIds,
-            freedBytes = freedBytes,
-            failedItems = failedItems,
-            skippedSharedMessageIds = plan.skippedSharedMessageIds,
-            protectedLastCopyIds = plan.protectedLastCopyIds
-        )
+            if (auditLogs.isNotEmpty()) {
+                runCatching { attachedDeleteLogDao?.insertAll(auditLogs) }
+            }
+
+            com.example.backup.CloudDuplicateDeleteSummary(
+                deletedIds = confirmedDeletedIds,
+                freedBytes = freedBytes,
+                failedItems = failedItems,
+                skippedSharedMessageIds = (plan.skippedSharedMessageIds + runtimeSkippedShared).distinct(),
+                protectedLastCopyIds = plan.protectedLastCopyIds,
+                alreadyDeletedOnCloudIds = alreadyDeletedOnCloudIds,
+                sharedChannelWarning = sharedChannelWarning,
+                channelId = channelId,
+                verifiedAfterDelete = true
+            )
+        } finally {
+            duplicateDeletionMutex.unlock()
+        }
+    }
+
+    private suspend fun recordDeleteLogs(
+        channelId: Long,
+        entities: List<CloudFileEntity>,
+        status: String,
+        reason: String
+    ) {
+        val dao = attachedDeleteLogDao ?: return
+        val now = System.currentTimeMillis()
+        runCatching {
+            dao.insertAll(
+                entities.map { entity ->
+                    com.example.database.CloudDuplicateDeleteLogEntity(
+                        channelId = channelId,
+                        internalId = entity.internalId,
+                        telegramMessageId = entity.telegramMessageId,
+                        filename = entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = status,
+                        reason = reason,
+                        timestamp = now
+                    )
+                }
+            )
+        }
     }
 
     suspend fun deleteFiles(ids: List<String>): Result<Unit> = withContext(Dispatchers.IO) {
@@ -4786,6 +5186,8 @@ class StorageRepository @Inject constructor(
         backupTrackedFileDao.clearAll()
         backupHistoryDao.clearAll()
         attachedFingerprintDao?.clearAll()
+        attachedCheckpointDao?.clearAll()
+        attachedDeleteLogDao?.clearAll()
 
         runCatching {
             com.example.core.util.VerifiedMediaPathCache.clear()
@@ -4828,6 +5230,8 @@ class StorageRepository @Inject constructor(
         backupTrackedFileDao.clearAll()
         backupHistoryDao.clearAll()
         attachedFingerprintDao?.clearAll()
+        attachedCheckpointDao?.clearAll()
+        attachedDeleteLogDao?.clearAll()
 
         runCatching {
             com.example.core.util.VerifiedMediaPathCache.clear()

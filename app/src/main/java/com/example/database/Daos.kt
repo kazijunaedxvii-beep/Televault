@@ -105,6 +105,48 @@ interface CloudFileDao {
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND isDeleted = 0 ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
     suspend fun getBackedUpFilesForChannel(channelId: Long): List<CloudFileEntity>
 
+    @Query("SELECT COUNT(*) FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND isDeleted = 0")
+    suspend fun countBackedUpFilesForChannel(channelId: Long): Int
+
+    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND isDeleted = 0 ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC LIMIT :limit")
+    suspend fun loadBackedUpFilesFirstPage(channelId: Long, limit: Int): List<CloudFileEntity>
+
+    @Query(
+        """
+        SELECT * FROM cloud_files
+        WHERE telegramChannelId = :channelId
+          AND telegramMessageId > 0
+          AND isDeleted = 0
+          AND (
+              uploadTimestamp < :cursorTimestamp
+              OR (uploadTimestamp = :cursorTimestamp AND telegramMessageId < :cursorMessageId)
+              OR (uploadTimestamp = :cursorTimestamp AND telegramMessageId = :cursorMessageId AND internalId > :cursorInternalId)
+          )
+        ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun loadBackedUpFilesAfterCursor(
+        channelId: Long,
+        cursorTimestamp: Long,
+        cursorMessageId: Long,
+        cursorInternalId: String,
+        limit: Int
+    ): List<CloudFileEntity>
+
+    @Query(
+        """
+        SELECT fileSize FROM cloud_files
+        WHERE telegramChannelId = :channelId
+          AND telegramMessageId > 0
+          AND isDeleted = 0
+          AND fileSize > 0
+        GROUP BY fileSize
+        HAVING COUNT(*) >= 2
+        """
+    )
+    suspend fun getDuplicateCandidateFileSizes(channelId: Long): List<Long>
+
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND telegramMessageId IN (:messageIds)")
     suspend fun getActiveFilesByMessageIds(channelId: Long, messageIds: List<Long>): List<CloudFileEntity>
 
@@ -268,14 +310,20 @@ interface FileVersionDao {
 
 @Dao
 interface TransferRecordDao {
-    @Query("SELECT * FROM transfer_records WHERE fileName NOT LIKE '.%' ORDER BY updatedAt DESC LIMIT 200")
+    @Query("SELECT * FROM transfer_records WHERE fileName NOT LIKE '.%' ORDER BY updatedAt DESC LIMIT 1000")
     fun observeAll(): Flow<List<TransferRecordEntity>>
 
-    @Query("SELECT * FROM transfer_records WHERE fileName NOT LIKE '.%' ORDER BY updatedAt DESC LIMIT 200")
+    @Query("SELECT * FROM transfer_records WHERE fileName NOT LIKE '.%' ORDER BY updatedAt DESC LIMIT 1000")
     suspend fun getAllTransfers(): List<TransferRecordEntity>
 
     @Query("SELECT * FROM transfer_records WHERE transferId = :transferId LIMIT 1")
     suspend fun findById(transferId: String): TransferRecordEntity?
+
+    @Query("SELECT * FROM transfer_records WHERE idempotencyKey IS NOT NULL AND idempotencyKey = :key LIMIT 1")
+    suspend fun findByIdempotencyKey(key: String): TransferRecordEntity?
+
+    @Query("SELECT * FROM transfer_records WHERE status IN ('PENDING', 'INITIALIZING', 'ACTIVE', 'WAITING_FOR_NETWORK', 'RETRYING') ORDER BY createdAt ASC")
+    suspend fun getActionableTransfers(): List<TransferRecordEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: TransferRecordEntity)
@@ -624,6 +672,40 @@ interface CloudFileFingerprintDao {
     @Query("SELECT * FROM cloud_file_fingerprints WHERE telegramChannelId = :channelId")
     suspend fun getAllForChannel(channelId: Long): List<CloudFileFingerprintEntity>
 
+    @Query("SELECT COUNT(*) FROM cloud_file_fingerprints WHERE telegramChannelId = :channelId")
+    suspend fun countForChannel(channelId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM cloud_file_fingerprints WHERE telegramChannelId = :channelId AND indexStatus IN ('INDEXED_THUMBNAIL', 'VERIFIED_EXACT')")
+    suspend fun countIndexedForChannel(channelId: Long): Int
+
+    @Query("SELECT * FROM cloud_file_fingerprints WHERE telegramChannelId = :channelId ORDER BY internalId ASC LIMIT :limit")
+    suspend fun loadPageFirst(channelId: Long, limit: Int): List<CloudFileFingerprintEntity>
+
+    @Query("SELECT * FROM cloud_file_fingerprints WHERE telegramChannelId = :channelId AND internalId > :cursorInternalId ORDER BY internalId ASC LIMIT :limit")
+    suspend fun loadPageAfter(channelId: Long, cursorInternalId: String, limit: Int): List<CloudFileFingerprintEntity>
+
+    @Query(
+        """
+        SELECT f.* FROM cloud_file_fingerprints f
+        LEFT JOIN cloud_files c ON f.internalId = c.internalId AND c.isDeleted = 0 AND c.telegramMessageId > 0
+        WHERE f.telegramChannelId = :channelId AND c.internalId IS NULL
+        LIMIT :limit
+        """
+    )
+    suspend fun findOrphanIds(channelId: Long, limit: Int = 500): List<CloudFileFingerprintEntity>
+
+    @Query(
+        """
+        DELETE FROM cloud_file_fingerprints
+        WHERE telegramChannelId = :channelId
+          AND internalId NOT IN (
+              SELECT internalId FROM cloud_files
+              WHERE telegramChannelId = :channelId AND isDeleted = 0 AND telegramMessageId > 0
+          )
+        """
+    )
+    suspend fun deleteOrphansForChannel(channelId: Long): Int
+
     @Query("SELECT * FROM cloud_file_fingerprints WHERE internalId = :internalId LIMIT 1")
     suspend fun getById(internalId: String): CloudFileFingerprintEntity?
 
@@ -645,3 +727,40 @@ interface CloudFileFingerprintDao {
     @Query("DELETE FROM cloud_file_fingerprints")
     suspend fun clearAll()
 }
+
+@Dao
+interface CloudDuplicateCheckpointDao {
+    @Query("SELECT * FROM cloud_duplicate_scan_checkpoints WHERE channelId = :channelId LIMIT 1")
+    suspend fun getForChannel(channelId: Long): CloudDuplicateScanCheckpointEntity?
+
+    @Query("SELECT * FROM cloud_duplicate_scan_checkpoints WHERE channelId = :channelId LIMIT 1")
+    fun observeForChannel(channelId: Long): Flow<CloudDuplicateScanCheckpointEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(checkpoint: CloudDuplicateScanCheckpointEntity)
+
+    @Query("DELETE FROM cloud_duplicate_scan_checkpoints WHERE channelId = :channelId")
+    suspend fun deleteForChannel(channelId: Long)
+
+    @Query("DELETE FROM cloud_duplicate_scan_checkpoints")
+    suspend fun clearAll()
+}
+
+@Dao
+interface CloudDuplicateDeleteLogDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(logs: List<CloudDuplicateDeleteLogEntity>)
+
+    @Query("SELECT * FROM cloud_duplicate_delete_logs WHERE channelId = :channelId ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentForChannel(channelId: Long, limit: Int = 200): List<CloudDuplicateDeleteLogEntity>
+
+    @Query("SELECT * FROM cloud_duplicate_delete_logs WHERE channelId = :channelId ORDER BY timestamp DESC LIMIT :limit")
+    fun observeRecentForChannel(channelId: Long, limit: Int = 100): Flow<List<CloudDuplicateDeleteLogEntity>>
+
+    @Query("DELETE FROM cloud_duplicate_delete_logs WHERE channelId = :channelId")
+    suspend fun deleteForChannel(channelId: Long)
+
+    @Query("DELETE FROM cloud_duplicate_delete_logs")
+    suspend fun clearAll()
+}
+

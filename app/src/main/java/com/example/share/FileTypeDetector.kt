@@ -7,6 +7,7 @@ enum class SharedFileCategory {
     VIDEO,
     AUDIO,
     DOCUMENT,
+    ARCHIVE,
     OTHER
 }
 
@@ -28,10 +29,10 @@ object FileTypeDetector {
         declaredMime: String?,
         fileName: String?
     ): DetectedFileType {
-        detectByMagicBytes(header)?.let { return it }
+        val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        detectByMagicBytes(header, ext)?.let { return it }
 
         val inferredMime = CloudHiddenFilter.inferMimeType(declaredMime, fileName).lowercase()
-        val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
 
         return when {
             CloudHiddenFilter.isAudioMimeOrExtension(inferredMime, fileName) -> DetectedFileType(
@@ -54,6 +55,11 @@ object FileTypeDetector {
                 mimeType = inferredMime,
                 suggestedExtension = ext.ifBlank { extensionForMime(inferredMime) }
             )
+            CloudHiddenFilter.isArchiveMimeOrExtension(inferredMime, fileName) -> DetectedFileType(
+                category = SharedFileCategory.ARCHIVE,
+                mimeType = inferredMime.ifBlank { "application/zip" },
+                suggestedExtension = ext.ifBlank { extensionForMime(inferredMime) ?: "zip" }
+            )
             inferredMime.startsWith("text/") || ext in setOf("txt", "md", "csv", "log", "json", "xml", "rtf") -> DetectedFileType(
                 category = SharedFileCategory.DOCUMENT,
                 mimeType = if (inferredMime.startsWith("text/")) inferredMime else "text/plain",
@@ -67,7 +73,7 @@ object FileTypeDetector {
         }
     }
 
-    internal fun detectByMagicBytes(header: ByteArray): DetectedFileType? {
+    internal fun detectByMagicBytes(header: ByteArray, fileExtension: String = ""): DetectedFileType? {
         if (header.size < 3) return null
         fun b(i: Int): Int = header[i].toInt() and 0xFF
         fun ascii(offset: Int, len: Int): String {
@@ -177,11 +183,67 @@ object FileTypeDetector {
             b(0) == 0xD0 && b(1) == 0xCF && b(2) == 0x11 && b(3) == 0xE0 &&
             b(4) == 0xA1 && b(5) == 0xB1 && b(6) == 0x1A && b(7) == 0xE1
         ) {
-            return DetectedFileType(SharedFileCategory.DOCUMENT, "application/msword", "doc")
+            return when (fileExtension.lowercase()) {
+                "xls" -> DetectedFileType(SharedFileCategory.DOCUMENT, "application/vnd.ms-excel", "xls")
+                "ppt" -> DetectedFileType(SharedFileCategory.DOCUMENT, "application/vnd.ms-powerpoint", "ppt")
+                else -> DetectedFileType(SharedFileCategory.DOCUMENT, "application/msword", "doc")
+            }
         }
-        // ZIP (OOXML / EPUB / archive) — inspected by caller if extension available
+        // ZIP container: distinguish OOXML / EPUB documents from general ZIP archives
         if (header.size >= 4 && b(0) == 0x50 && b(1) == 0x4B && (b(2) == 0x03 || b(2) == 0x05 || b(2) == 0x07)) {
-            return null
+            return when (fileExtension.lowercase()) {
+                "docx" -> DetectedFileType(
+                    SharedFileCategory.DOCUMENT,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "docx"
+                )
+                "xlsx" -> DetectedFileType(
+                    SharedFileCategory.DOCUMENT,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "xlsx"
+                )
+                "pptx" -> DetectedFileType(
+                    SharedFileCategory.DOCUMENT,
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "pptx"
+                )
+                "epub" -> DetectedFileType(
+                    SharedFileCategory.DOCUMENT,
+                    "application/epub+zip",
+                    "epub"
+                )
+                else -> DetectedFileType(SharedFileCategory.ARCHIVE, "application/zip", "zip")
+            }
+        }
+        // RAR (v4 & v5): 52 61 72 21 1A 07
+        if (header.size >= 6 &&
+            b(0) == 0x52 && b(1) == 0x61 && b(2) == 0x72 && b(3) == 0x21 && b(4) == 0x1A && b(5) == 0x07
+        ) {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/vnd.rar", "rar")
+        }
+        // 7-Zip: 37 7A BC AF 27 1C
+        if (header.size >= 6 &&
+            b(0) == 0x37 && b(1) == 0x7A && b(2) == 0xBC && b(3) == 0xAF && b(4) == 0x27 && b(5) == 0x1C
+        ) {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/x-7z-compressed", "7z")
+        }
+        // GZIP: 1F 8B
+        if (header.size >= 3 && b(0) == 0x1F && b(1) == 0x8B) {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/gzip", if (fileExtension == "tgz") "tgz" else "gz")
+        }
+        // BZIP2: BZh
+        if (header.size >= 3 && ascii(0, 3) == "BZh") {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/x-bzip2", "bz2")
+        }
+        // XZ: FD 37 7A 58 5A 00
+        if (header.size >= 6 &&
+            b(0) == 0xFD && b(1) == 0x37 && b(2) == 0x7A && b(3) == 0x58 && b(4) == 0x5A && b(5) == 0x00
+        ) {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/x-xz", "xz")
+        }
+        // POSIX TAR: "ustar" at offset 257 (only if caller read >=262 bytes)
+        if (header.size >= 262 && ascii(257, 5) == "ustar") {
+            return DetectedFileType(SharedFileCategory.ARCHIVE, "application/x-tar", "tar")
         }
         return null
     }
@@ -200,6 +262,7 @@ object FileTypeDetector {
         "video/x-matroska" -> "mkv"
         "video/webm" -> "webm"
         "video/3gpp" -> "3gp"
+        "video/x-msvideo" -> "avi"
         "audio/mpeg" -> "mp3"
         "audio/mp4" -> "m4a"
         "audio/flac" -> "flac"
@@ -208,9 +271,22 @@ object FileTypeDetector {
         "audio/opus" -> "opus"
         "audio/aac" -> "aac"
         "application/pdf" -> "pdf"
+        "application/msword" -> "doc"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+        "application/vnd.ms-excel" -> "xls"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+        "application/vnd.ms-powerpoint" -> "ppt"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+        "application/rtf", "text/rtf" -> "rtf"
         "text/plain" -> "txt"
         "text/csv" -> "csv"
-        "application/zip" -> "zip"
+        "application/zip", "application/x-zip-compressed" -> "zip"
+        "application/vnd.rar", "application/x-rar-compressed" -> "rar"
+        "application/x-7z-compressed" -> "7z"
+        "application/x-tar" -> "tar"
+        "application/gzip", "application/x-gzip" -> "gz"
+        "application/x-bzip2" -> "bz2"
+        "application/x-xz" -> "xz"
         else -> null
     }
 }

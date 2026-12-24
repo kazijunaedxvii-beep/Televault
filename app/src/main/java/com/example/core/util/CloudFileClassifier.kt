@@ -2,12 +2,13 @@ package com.example.core.util
 
 import com.example.database.CloudFileEntity
 
-enum class CloudFileCategory {
-    PHOTO,
-    VIDEO,
-    DOCUMENT,
-    MUSIC,
-    OTHER
+enum class CloudFileCategory(val displayLabel: String, val folderName: String) {
+    PHOTO("Gallery", "Photos"),
+    VIDEO("Videos", "Videos"),
+    DOCUMENT("Documents", "Documents"),
+    MUSIC("Music", "Music"),
+    ARCHIVE("Archives", "Archives"),
+    OTHER("Other", "Others")
 }
 
 enum class OthersSubfolder(val title: String) {
@@ -23,17 +24,21 @@ data class OthersSectionPartition(
 
 object CloudFileClassifier {
 
-    fun classify(file: CloudFileEntity): CloudFileCategory = when {
-        CloudHiddenFilter.isImageMimeOrExtension(file.mimeType, file.originalFilename) -> CloudFileCategory.PHOTO
-        CloudHiddenFilter.isVideoMimeOrExtension(file.mimeType, file.originalFilename) -> CloudFileCategory.VIDEO
-        CloudHiddenFilter.isAudioMimeOrExtension(file.mimeType, file.originalFilename) -> CloudFileCategory.MUSIC
-        CloudHiddenFilter.isDocumentMimeOrExtension(file.mimeType, file.originalFilename) -> CloudFileCategory.DOCUMENT
+    fun classify(file: CloudFileEntity): CloudFileCategory =
+        classifyMeta(file.mimeType, file.originalFilename)
+
+    fun classifyMeta(mimeType: String?, fileName: String?): CloudFileCategory = when {
+        CloudHiddenFilter.isImageMimeOrExtension(mimeType, fileName) -> CloudFileCategory.PHOTO
+        CloudHiddenFilter.isVideoMimeOrExtension(mimeType, fileName) -> CloudFileCategory.VIDEO
+        CloudHiddenFilter.isAudioMimeOrExtension(mimeType, fileName) -> CloudFileCategory.MUSIC
+        CloudHiddenFilter.isDocumentMimeOrExtension(mimeType, fileName) -> CloudFileCategory.DOCUMENT
+        CloudHiddenFilter.isArchiveMimeOrExtension(mimeType, fileName) -> CloudFileCategory.ARCHIVE
         else -> CloudFileCategory.OTHER
     }
 
     /**
      * Partitions all non-photo/non-video cloud files into dedicated Documents and Music folders
-     * inside "Others" plus any remaining miscellaneous files below, preserving uniqueness.
+     * inside "Others" plus any remaining miscellaneous files (including archives) below.
      */
     fun partitionOthersSection(allFiles: List<CloudFileEntity>): OthersSectionPartition {
         val cleaned = allFiles
@@ -50,6 +55,7 @@ object CloudFileClassifier {
                 CloudFileCategory.VIDEO -> Unit
                 CloudFileCategory.DOCUMENT -> documents += file
                 CloudFileCategory.MUSIC -> music += file
+                CloudFileCategory.ARCHIVE,
                 CloudFileCategory.OTHER -> misc += file
             }
         }

@@ -41,9 +41,13 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -173,16 +177,22 @@ private fun transfersTheme(isDark: Boolean): ResolvedTransfersTheme = if (isDark
 enum class TransfersTab(val label: String) {
     ALL("All"),
     UPLOADS("Uploads"),
-    DOWNLOADS("Downloads")
+    DOWNLOADS("Downloads"),
+    COMPLETED("Completed"),
+    FAILED("Failed")
 }
 
 enum class TransferRowState {
     ACTIVE_UPLOAD,
     ACTIVE_DOWNLOAD,
     INITIALIZING,
+    RETRYING,
     PAUSED,
+    WAITING_FOR_NETWORK,
     QUEUED,
-    FAILED
+    FAILED,
+    COMPLETED,
+    CANCELLED
 }
 
 @Immutable
@@ -195,17 +205,25 @@ data class TransferQueueItem(
     val transferredBytes: Long,
     val speedBytesPerSec: Long,
     val errorMessage: String?,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val source: String = "",
+    val destination: String = "",
+    val category: String = "",
+    val isKeepOffline: Boolean = false
 ) {
     val progressFraction: Float
         get() = if (totalBytes > 0L) {
             (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
         } else 0f
 
+    val remainingBytes: Long
+        get() = (totalBytes - transferredBytes).coerceAtLeast(0L)
+
     val isInActiveSection: Boolean
         get() = state == TransferRowState.ACTIVE_UPLOAD ||
             state == TransferRowState.ACTIVE_DOWNLOAD ||
             state == TransferRowState.INITIALIZING ||
+            state == TransferRowState.RETRYING ||
             state == TransferRowState.PAUSED
 }
 
@@ -245,6 +263,8 @@ object TransfersQueueMapper {
                 .coerceIn(0L, pending.fileSize.coerceAtLeast(pending.bytesUploaded))
             val rowState = when {
                 pending.status == SyncStatus.FAILED.name || rec?.status == TransferStatus.FAILED.name -> TransferRowState.FAILED
+                rec?.status == TransferStatus.WAITING_FOR_NETWORK.name -> TransferRowState.WAITING_FOR_NETWORK
+                rec?.status == TransferStatus.RETRYING.name -> TransferRowState.RETRYING
                 rec?.status == TransferStatus.PAUSED.name -> TransferRowState.PAUSED
                 pending.status == SyncStatus.UPLOADING.name -> TransferRowState.ACTIVE_UPLOAD
                 else -> TransferRowState.QUEUED
@@ -257,11 +277,15 @@ object TransfersQueueMapper {
                     state = rowState,
                     totalBytes = pending.fileSize.coerceAtLeast(0L),
                     transferredBytes = transferred,
-                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD) {
+                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD || rowState == TransferRowState.RETRYING) {
                         (rec?.speedBytesPerSec ?: 0L).coerceAtLeast(0L)
                     } else 0L,
                     errorMessage = pending.lastError ?: rec?.errorMessage,
-                    updatedAt = maxOf(pending.createdAt, rec?.updatedAt ?: 0L)
+                    updatedAt = maxOf(pending.createdAt, rec?.updatedAt ?: 0L),
+                    source = rec?.source.orEmpty(),
+                    destination = rec?.destination.orEmpty(),
+                    category = rec?.category.orEmpty(),
+                    isKeepOffline = false
                 )
             )
         }
@@ -277,7 +301,9 @@ object TransfersQueueMapper {
                     TransferRowState.ACTIVE_DOWNLOAD
                 }
                 TransferStatus.INITIALIZING.name -> TransferRowState.INITIALIZING
+                TransferStatus.RETRYING.name -> TransferRowState.RETRYING
                 TransferStatus.PAUSED.name -> TransferRowState.PAUSED
+                TransferStatus.WAITING_FOR_NETWORK.name -> TransferRowState.WAITING_FOR_NETWORK
                 TransferStatus.PENDING.name -> TransferRowState.QUEUED
                 TransferStatus.FAILED.name -> TransferRowState.FAILED
                 else -> continue // Exclude COMPLETED / CANCELLED from live queue view
@@ -290,11 +316,18 @@ object TransfersQueueMapper {
                     state = rowState,
                     totalBytes = rec.totalBytes.coerceAtLeast(0L),
                     transferredBytes = rec.transferredBytes.coerceIn(0L, rec.totalBytes.coerceAtLeast(rec.transferredBytes)),
-                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD || rowState == TransferRowState.ACTIVE_DOWNLOAD) {
+                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD ||
+                        rowState == TransferRowState.ACTIVE_DOWNLOAD ||
+                        rowState == TransferRowState.RETRYING
+                    ) {
                         rec.speedBytesPerSec.coerceAtLeast(0L)
                     } else 0L,
                     errorMessage = rec.errorMessage,
-                    updatedAt = rec.updatedAt
+                    updatedAt = rec.updatedAt,
+                    source = rec.source,
+                    destination = rec.destination,
+                    category = rec.category,
+                    isKeepOffline = rec.isKeepOffline
                 )
             )
         }
@@ -303,13 +336,46 @@ object TransfersQueueMapper {
             when (s) {
                 TransferRowState.ACTIVE_UPLOAD -> 0
                 TransferRowState.ACTIVE_DOWNLOAD -> 1
-                TransferRowState.INITIALIZING -> 2
-                TransferRowState.PAUSED -> 3
-                TransferRowState.QUEUED -> 4
-                TransferRowState.FAILED -> 5
+                TransferRowState.RETRYING -> 2
+                TransferRowState.INITIALIZING -> 3
+                TransferRowState.PAUSED -> 4
+                TransferRowState.WAITING_FOR_NETWORK -> 5
+                TransferRowState.QUEUED -> 6
+                TransferRowState.FAILED -> 7
+                TransferRowState.CANCELLED -> 8
+                TransferRowState.COMPLETED -> 9
             }
         }
         return items.sortedWith(compareBy<TransferQueueItem> { rank(it.state) }.thenByDescending { it.updatedAt })
+    }
+
+    fun buildCompletedItems(transferRecords: List<TransferRecordEntity>): List<TransferQueueItem> {
+        return transferRecords
+            .filter {
+                it.status == TransferStatus.COMPLETED.name || it.status == TransferStatus.CANCELLED.name
+            }
+            .sortedByDescending { it.updatedAt }
+            .map { rec ->
+                TransferQueueItem(
+                    id = rec.transferId,
+                    fileName = rec.fileName,
+                    isUpload = rec.direction == TransferDirection.UPLOAD.name,
+                    state = if (rec.status == TransferStatus.COMPLETED.name) {
+                        TransferRowState.COMPLETED
+                    } else {
+                        TransferRowState.CANCELLED
+                    },
+                    totalBytes = rec.totalBytes.coerceAtLeast(0L),
+                    transferredBytes = rec.transferredBytes.coerceIn(0L, rec.totalBytes.coerceAtLeast(rec.transferredBytes)),
+                    speedBytesPerSec = 0L,
+                    errorMessage = rec.errorMessage,
+                    updatedAt = rec.updatedAt,
+                    source = rec.source,
+                    destination = rec.destination,
+                    category = rec.category,
+                    isKeepOffline = rec.isKeepOffline
+                )
+            }
     }
 
     fun computeSummary(items: List<TransferQueueItem>): TransfersSummary {
@@ -330,7 +396,8 @@ object TransfersQueueMapper {
                     transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
                     speedBps += item.speedBytesPerSec
                 }
-                TransferRowState.INITIALIZING -> {
+                TransferRowState.INITIALIZING,
+                TransferRowState.RETRYING -> {
                     totalFiles++
                     activeCount++
                     totalBytes += item.totalBytes
@@ -342,13 +409,16 @@ object TransfersQueueMapper {
                     totalBytes += item.totalBytes
                     transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
                 }
-                TransferRowState.QUEUED -> {
+                TransferRowState.QUEUED,
+                TransferRowState.WAITING_FOR_NETWORK -> {
                     totalFiles++
                     queuedCount++
                     totalBytes += item.totalBytes
                     transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
                 }
-                TransferRowState.FAILED -> Unit
+                TransferRowState.FAILED,
+                TransferRowState.COMPLETED,
+                TransferRowState.CANCELLED -> Unit
             }
         }
         val fraction = if (totalBytes > 0L) {
@@ -493,7 +563,8 @@ fun TransfersQueueScreen(
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onDeleteSelected: (List<String>) -> Unit = {},
-    onRedownloadSelected: (List<String>) -> Unit = {}
+    onRedownloadSelected: (List<String>) -> Unit = {},
+    onClearCompleted: () -> Unit = {}
 ) {
     val theme = remember(isDarkTheme) { transfersTheme(isDarkTheme) }
     var selectedTab by rememberSaveable { mutableStateOf(TransfersTab.ALL) }
@@ -504,17 +575,25 @@ fun TransfersQueueScreen(
     val allItems = remember(pendingUploads, transferRecords) {
         TransfersQueueMapper.buildItems(pendingUploads, transferRecords)
     }
-    val filteredItems = remember(allItems, selectedTab) {
+    val completedItems = remember(transferRecords) {
+        TransfersQueueMapper.buildCompletedItems(transferRecords)
+    }
+    val failedOnlyItems = remember(allItems) {
+        allItems.filter { it.state == TransferRowState.FAILED }
+    }
+    val filteredItems = remember(allItems, completedItems, failedOnlyItems, selectedTab) {
         when (selectedTab) {
             TransfersTab.ALL -> allItems
             TransfersTab.UPLOADS -> allItems.filter { it.isUpload }
             TransfersTab.DOWNLOADS -> allItems.filter { !it.isUpload }
+            TransfersTab.COMPLETED -> completedItems
+            TransfersTab.FAILED -> failedOnlyItems
         }
     }
     val visibleIds = remember(filteredItems) { filteredItems.map { it.id }.toSet() }
     val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }
-    val selectedDownloadIds = remember(allItems, selectedIds) {
-        allItems.filter { it.id in selectedIds && !it.isUpload }.map { it.id }
+    val selectedDownloadIds = remember(allItems, completedItems, selectedIds) {
+        (allItems + completedItems).filter { it.id in selectedIds && !it.isUpload }.map { it.id }.distinct()
     }
 
     val exitSelection = {
@@ -689,7 +768,7 @@ fun TransfersQueueScreen(
                 )
             }
 
-            // 3. Segmented pill filter track: All / Uploads / Downloads
+            // 3. Scrollable pill filter track: All / Uploads / Downloads / Completed / Failed
             item(key = "transfers_tabs_row") {
                 Spacer(Modifier.height(6.dp))
                 Box(
@@ -708,25 +787,33 @@ fun TransfersQueueScreen(
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .horizontalScroll(rememberScrollState())
                     ) {
                         TransfersTab.entries.forEach { tab ->
                             val selected = selectedTab == tab
+                            val badgeCount = when (tab) {
+                                TransfersTab.COMPLETED -> completedItems.size
+                                TransfersTab.FAILED -> failedOnlyItems.size
+                                else -> 0
+                            }
+                            val labelText = if (badgeCount > 0) "${tab.label} ($badgeCount)" else tab.label
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .weight(1f)
                                     .fillMaxHeight()
                                     .clip(CircleShape)
                                     .background(if (selected) theme.accent else Color.Transparent)
                                     .clickable(role = Role.Tab, onClick = { selectedTab = tab })
+                                    .padding(horizontal = 16.dp)
                                     .testTag("transfers_tab_${tab.name.lowercase()}")
                             ) {
                                 Text(
-                                    text = tab.label,
+                                    text = labelText,
                                     fontFamily = RobotoBoldFontFamily,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                                    fontSize = 14.sp,
+                                    fontSize = 13.5.sp,
                                     color = if (selected) Color.White else theme.secondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -779,17 +866,44 @@ fun TransfersQueueScreen(
                 }
             }
 
-            // 4b. "Waiting and failed" section
+            // 4b. "Waiting and failed" / "Completed" section
             if (waitingAndFailedItems.isNotEmpty()) {
                 item(key = "section_waiting_failed") {
-                    Text(
-                        text = "Waiting and failed",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        color = theme.secondary,
-                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp, bottom = 2.dp)
+                    ) {
+                        val headerText = when (selectedTab) {
+                            TransfersTab.COMPLETED -> "Completed (${waitingAndFailedItems.size})"
+                            TransfersTab.FAILED -> "Failed (${waitingAndFailedItems.size})"
+                            else -> "Waiting and failed"
+                        }
+                        Text(
+                            text = headerText,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = theme.secondary
+                        )
+                        if (selectedTab == TransfersTab.COMPLETED && completedItems.isNotEmpty()) {
+                            Text(
+                                text = "Clear history",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.5.sp,
+                                color = theme.accent,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(role = Role.Button, onClick = onClearCompleted)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("transfers_clear_completed_button")
+                            )
+                        }
+                    }
                 }
                 items(waitingAndFailedItems, key = { "wait_${it.id}" }) { item ->
                     val isSelected = item.id in selectedIds
@@ -808,10 +922,12 @@ fun TransfersQueueScreen(
                             selectedIds = selectedIds + item.id
                         },
                         onAction = {
-                            if (item.state == TransferRowState.FAILED) {
-                                onRetryTransfer(item.id)
-                            } else {
-                                onCancelTransfer(item.id)
+                            when (item.state) {
+                                TransferRowState.FAILED,
+                                TransferRowState.WAITING_FOR_NETWORK,
+                                TransferRowState.CANCELLED -> onRetryTransfer(item.id)
+                                TransferRowState.COMPLETED -> onRedownloadSelected(listOf(item.id))
+                                else -> onCancelTransfer(item.id)
                             }
                         }
                     )
@@ -832,11 +948,15 @@ fun TransfersQueueScreen(
                             TransfersTab.ALL -> "No transfers yet"
                             TransfersTab.UPLOADS -> "No uploads yet"
                             TransfersTab.DOWNLOADS -> "No downloads yet"
+                            TransfersTab.COMPLETED -> "No completed transfers"
+                            TransfersTab.FAILED -> "No failed transfers"
                         }
                         val subtitle = when (selectedTab) {
                             TransfersTab.ALL -> "Uploads and downloads will show up here."
                             TransfersTab.UPLOADS -> "Files you upload will show up here."
                             TransfersTab.DOWNLOADS -> "Files you download will show up here."
+                            TransfersTab.COMPLETED -> "Finished uploads and downloads appear here."
+                            TransfersTab.FAILED -> "Transfers that need retry appear here."
                         }
                         Text(
                             text = title,
@@ -1096,29 +1216,51 @@ private fun TransferQueueRow(
     val shape = RoundedCornerShape(18.dp)
     val showProgressBar = item.state == TransferRowState.ACTIVE_UPLOAD ||
         item.state == TransferRowState.ACTIVE_DOWNLOAD ||
+        item.state == TransferRowState.RETRYING ||
         item.state == TransferRowState.PAUSED
 
     val leadingIcon = when (item.state) {
         TransferRowState.ACTIVE_UPLOAD -> Icons.Rounded.ArrowUpward
         TransferRowState.ACTIVE_DOWNLOAD -> Icons.Rounded.ArrowDownward
         TransferRowState.INITIALIZING -> Icons.Rounded.ArrowDownward
+        TransferRowState.RETRYING -> Icons.Rounded.Refresh
         TransferRowState.PAUSED -> Icons.Rounded.Pause
+        TransferRowState.WAITING_FOR_NETWORK -> Icons.Rounded.WifiOff
         TransferRowState.QUEUED -> Icons.Rounded.Schedule
-        TransferRowState.FAILED -> Icons.Rounded.Close
+        TransferRowState.COMPLETED -> Icons.Rounded.CheckCircleOutline
+        TransferRowState.FAILED,
+        TransferRowState.CANCELLED -> Icons.Rounded.Close
     }
     val leadingTint = when (item.state) {
         TransferRowState.ACTIVE_UPLOAD,
         TransferRowState.ACTIVE_DOWNLOAD,
-        TransferRowState.INITIALIZING -> theme.accent
+        TransferRowState.RETRYING,
+        TransferRowState.INITIALIZING,
+        TransferRowState.COMPLETED -> theme.accent
         TransferRowState.PAUSED,
-        TransferRowState.QUEUED -> theme.secondary
+        TransferRowState.WAITING_FOR_NETWORK,
+        TransferRowState.QUEUED,
+        TransferRowState.CANCELLED -> theme.secondary
         TransferRowState.FAILED -> theme.error
     }
 
     val statusText = when (item.state) {
-        TransferRowState.ACTIVE_UPLOAD, TransferRowState.ACTIVE_DOWNLOAD -> {
+        TransferRowState.ACTIVE_UPLOAD, TransferRowState.ACTIVE_DOWNLOAD, TransferRowState.RETRYING -> {
             val pair = TransfersQueueMapper.formatCompactPair(item.transferredBytes, item.totalBytes)
-            if (item.speedBytesPerSec > 0L) "$pair · ${TransfersQueueMapper.formatSpeed(item.speedBytesPerSec)}" else pair
+            val eta = TransfersQueueMapper.formatEta(item.remainingBytes, item.speedBytesPerSec)
+            val prefix = if (item.state == TransferRowState.RETRYING) "Retrying · " else ""
+            buildString {
+                append(prefix)
+                append(pair)
+                if (item.speedBytesPerSec > 0L) {
+                    append(" · ")
+                    append(TransfersQueueMapper.formatSpeed(item.speedBytesPerSec))
+                }
+                if (eta != null) {
+                    append(" · ")
+                    append(eta)
+                }
+            }
         }
         TransferRowState.INITIALIZING -> {
             if (item.totalBytes > 0L) {
@@ -1130,8 +1272,18 @@ private fun TransferQueueRow(
         TransferRowState.PAUSED -> {
             "Paused · ${TransfersQueueMapper.formatCompactPair(item.transferredBytes, item.totalBytes)}"
         }
+        TransferRowState.WAITING_FOR_NETWORK -> {
+            "Waiting for network · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}"
+        }
         TransferRowState.QUEUED -> {
             if (item.totalBytes > 0L) "Queued · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}" else "Queued"
+        }
+        TransferRowState.COMPLETED -> {
+            val dest = item.destination.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            "Completed · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}$dest"
+        }
+        TransferRowState.CANCELLED -> {
+            "Cancelled · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}"
         }
         TransferRowState.FAILED -> {
             val reason = item.errorMessage?.takeIf { it.isNotBlank() } ?: "No connection"
@@ -1143,18 +1295,26 @@ private fun TransferQueueRow(
     val actionIcon = when (item.state) {
         TransferRowState.ACTIVE_UPLOAD,
         TransferRowState.ACTIVE_DOWNLOAD,
+        TransferRowState.RETRYING,
         TransferRowState.INITIALIZING -> Icons.Rounded.Pause
         TransferRowState.PAUSED -> Icons.Rounded.PlayArrow
         TransferRowState.QUEUED -> Icons.Rounded.Close
-        TransferRowState.FAILED -> Icons.Rounded.Refresh
+        TransferRowState.WAITING_FOR_NETWORK,
+        TransferRowState.FAILED,
+        TransferRowState.CANCELLED,
+        TransferRowState.COMPLETED -> Icons.Rounded.Refresh
     }
     val actionDescription = when (item.state) {
         TransferRowState.ACTIVE_UPLOAD,
         TransferRowState.ACTIVE_DOWNLOAD,
+        TransferRowState.RETRYING,
         TransferRowState.INITIALIZING -> "Pause ${item.fileName}"
         TransferRowState.PAUSED -> "Resume ${item.fileName}"
         TransferRowState.QUEUED -> "Cancel ${item.fileName}"
-        TransferRowState.FAILED -> "Retry ${item.fileName}"
+        TransferRowState.WAITING_FOR_NETWORK,
+        TransferRowState.FAILED,
+        TransferRowState.CANCELLED -> "Retry ${item.fileName}"
+        TransferRowState.COMPLETED -> "Re-download ${item.fileName}"
     }
 
     Row(
@@ -1224,6 +1384,33 @@ private fun TransferQueueRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val routeMeta = remember(item.source, item.destination, item.isKeepOffline, item.state) {
+                if (item.state == TransferRowState.COMPLETED || item.state == TransferRowState.INITIALIZING) {
+                    ""
+                } else {
+                    buildString {
+                        if (item.isKeepOffline) append("Keep Offline")
+                        if (item.source.isNotBlank() && item.destination.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append("${item.source} → ${item.destination}")
+                        } else if (item.destination.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(item.destination)
+                        }
+                    }
+                }
+            }
+            if (routeMeta.isNotEmpty()) {
+                Text(
+                    text = routeMeta,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 11.sp,
+                    color = theme.secondary.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (showProgressBar) {
                 Spacer(Modifier.height(3.dp))
                 TransferProgressBar(

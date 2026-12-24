@@ -137,6 +137,7 @@ class TransferManager @Inject constructor(
 
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
     private val activeShareJobs = ConcurrentHashMap<String, Job>()
+    private val speedTracker = TransferSpeedTracker()
 
     companion object {
         const val TRANSFER_CHANNEL_ID = "televault_transfers"
@@ -450,6 +451,18 @@ class TransferManager @Inject constructor(
                 isVideo = item.isVideo
             ).getOrElse { err ->
                 val msg = err.localizedMessage ?: "Unable to save to Gallery"
+                val dlTransferId = "dl_$cloudId"
+                val existingRec = transferRecordDao.findById(dlTransferId)
+                if (existingRec != null) {
+                    transferRecordDao.upsert(
+                        existingRec.copy(
+                            status = TransferStatus.FAILED.name,
+                            speedBytesPerSec = 0L,
+                            errorMessage = msg,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
                 updateTransferState(
                     MediaTransferState(
                         mediaId = item.id,
@@ -460,6 +473,33 @@ class TransferManager @Inject constructor(
                 )
                 return@withContext DownloadToGalleryOutcome.Failure(msg)
             }
+
+            val dlTransferId = "dl_$cloudId"
+            val galleryDest = if (item.isVideo) "Movies/TeleVault" else "Pictures/TeleVault"
+            val existingDlRec = transferRecordDao.findById(dlTransferId)
+            val resolvedCategory = TransferMetadataHelper.resolveCategory(item.mimeType, item.displayName).name
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = dlTransferId,
+                    fileInternalId = cloudId,
+                    fileName = item.displayName,
+                    mimeType = item.mimeType,
+                    direction = TransferDirection.DOWNLOAD.name,
+                    totalBytes = maxOf(item.size, existingDlRec?.totalBytes ?: 0L),
+                    transferredBytes = maxOf(item.size, existingDlRec?.totalBytes ?: 0L),
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.COMPLETED.name,
+                    errorMessage = null,
+                    createdAt = existingDlRec?.createdAt ?: System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                    source = TransferMetadataHelper.SOURCE_CLOUD,
+                    destination = galleryDest,
+                    category = resolvedCategory,
+                    isKeepOffline = false,
+                    localOutputPath = savedUri.toString(),
+                    idempotencyKey = TransferMetadataHelper.downloadIdempotencyKey(cloudId)
+                )
+            )
 
             storageRepository.releaseTemporaryViewCache(cloudId)
             mediaItemDao.updateLocalUri(item.id, savedUri.toString())
@@ -534,6 +574,38 @@ class TransferManager @Inject constructor(
             return@withContext Result.failure(IllegalStateException("Select a Telegram storage channel first"))
         }
 
+        val internalId = item.cloudInternalId ?: item.id
+        val transferId = "up_$internalId"
+        val now = System.currentTimeMillis()
+        val hasNetwork = isNetworkAvailable(requireUnmetered = settings.wifiOnlyBackup)
+        val initialStatus = if (hasNetwork) TransferStatus.PENDING.name else TransferStatus.WAITING_FOR_NETWORK.name
+        val category = TransferMetadataHelper.resolveCategory(item.mimeType, item.displayName)
+        val destination = TransferMetadataHelper.resolveUploadDestination(item.mimeType, item.displayName)
+        val existingRec = transferRecordDao.findById(transferId)
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = transferId,
+                fileInternalId = internalId,
+                fileName = HashUtils.sanitizeFilename(item.displayName),
+                mimeType = item.mimeType,
+                direction = TransferDirection.UPLOAD.name,
+                totalBytes = item.size.coerceAtLeast(0L),
+                transferredBytes = 0L,
+                speedBytesPerSec = 0L,
+                status = initialStatus,
+                errorMessage = if (hasNetwork) null else "Waiting for network connection",
+                createdAt = existingRec?.createdAt ?: now,
+                updatedAt = now,
+                source = TransferMetadataHelper.SOURCE_DEVICE,
+                destination = destination,
+                category = category.name,
+                isKeepOffline = false,
+                retryCount = existingRec?.retryCount ?: 0,
+                sourceUri = localUriStr,
+                idempotencyKey = TransferMetadataHelper.uploadIdempotencyKey(internalId, item.hash)
+            )
+        )
+
         mediaItemDao.upsert(item.copy(backupState = MediaBackupState.UPLOADING.name, uploadProgress = 0, lastError = null))
         updateTransferState(
             MediaTransferState(
@@ -592,6 +664,14 @@ class TransferManager @Inject constructor(
             } ?: return@withContext Result.failure(IllegalStateException("Cannot read device file"))
 
             val sha = hashResult.sha256
+            val internalId = item.cloudInternalId ?: item.id
+            val transferId = "up_$internalId"
+            val existingRec = transferRecordDao.findById(transferId)
+            val transferCreatedAt = existingRec?.createdAt ?: System.currentTimeMillis()
+            val uploadCategory = TransferMetadataHelper.resolveCategory(item.mimeType, safeName)
+            val uploadDest = TransferMetadataHelper.resolveUploadDestination(item.mimeType, safeName)
+            val uploadIdempKey = TransferMetadataHelper.uploadIdempotencyKey(internalId, sha)
+
             val existingCloud = cloudFileDao.findBySha256(channelId, sha)
             if (existingCloud != null) {
                 mediaItemDao.updateBackupState(
@@ -601,6 +681,27 @@ class TransferManager @Inject constructor(
                     telegramFileId = existingCloud.telegramFileId,
                     telegramMessageId = existingCloud.telegramMessageId,
                     lastError = null
+                )
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = transferId,
+                        fileInternalId = existingCloud.internalId,
+                        fileName = safeName,
+                        mimeType = item.mimeType,
+                        direction = TransferDirection.UPLOAD.name,
+                        totalBytes = tempFile.length(),
+                        transferredBytes = tempFile.length(),
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.COMPLETED.name,
+                        errorMessage = null,
+                        createdAt = transferCreatedAt,
+                        updatedAt = System.currentTimeMillis(),
+                        source = TransferMetadataHelper.SOURCE_DEVICE,
+                        destination = uploadDest,
+                        category = uploadCategory.name,
+                        sourceUri = sourceUriStr,
+                        idempotencyKey = uploadIdempKey
+                    )
                 )
                 tempFile.delete()
                 return@withContext Result.success(Unit)
@@ -622,9 +723,6 @@ class TransferManager @Inject constructor(
                 )
             )
 
-            val internalId = item.cloudInternalId ?: UUID.randomUUID().toString()
-            val transferId = "up_$internalId"
-            val transferCreatedAt = System.currentTimeMillis()
             transferRecordDao.upsert(
                 TransferRecordEntity(
                     transferId = transferId,
@@ -638,7 +736,13 @@ class TransferManager @Inject constructor(
                     status = TransferStatus.INITIALIZING.name,
                     errorMessage = null,
                     createdAt = transferCreatedAt,
-                    updatedAt = transferCreatedAt
+                    updatedAt = System.currentTimeMillis(),
+                    source = TransferMetadataHelper.SOURCE_DEVICE,
+                    destination = uploadDest,
+                    category = uploadCategory.name,
+                    retryCount = existingRec?.retryCount ?: 0,
+                    sourceUri = sourceUriStr,
+                    idempotencyKey = uploadIdempKey
                 )
             )
             val payload = FileMetadataPayload(
@@ -675,6 +779,12 @@ class TransferManager @Inject constructor(
                         val now = System.currentTimeMillis()
                         if (event.isUploadingCompleted || now - lastDbWriteMs >= 350L) {
                             lastDbWriteMs = now
+                            val speed = if (event.isUploadingCompleted) {
+                                speedTracker.remove(transferId)
+                                0L
+                            } else {
+                                speedTracker.recordAndComputeBps(transferId, uploaded, now)
+                            }
                             mediaItemDao.updateBackupState(
                                 id = mediaId,
                                 state = MediaBackupState.UPLOADING.name,
@@ -690,11 +800,17 @@ class TransferManager @Inject constructor(
                                     direction = TransferDirection.UPLOAD.name,
                                     totalBytes = total,
                                     transferredBytes = uploaded,
-                                    speedBytesPerSec = 0L,
+                                    speedBytesPerSec = speed,
                                     status = TransferStatus.ACTIVE.name,
                                     errorMessage = null,
                                     createdAt = transferCreatedAt,
-                                    updatedAt = now
+                                    updatedAt = now,
+                                    source = TransferMetadataHelper.SOURCE_DEVICE,
+                                    destination = uploadDest,
+                                    category = uploadCategory.name,
+                                    retryCount = existingRec?.retryCount ?: 0,
+                                    sourceUri = sourceUriStr,
+                                    idempotencyKey = uploadIdempKey
                                 )
                             )
                         }
@@ -725,6 +841,8 @@ class TransferManager @Inject constructor(
 
             val sent = uploadOutcome.getOrElse { err ->
                 val msg = err.localizedMessage ?: "Upload failed"
+                val isNetErr = TransferMetadataHelper.isNetworkFailure(err)
+                speedTracker.remove(transferId)
                 mediaItemDao.updateBackupState(
                     id = mediaId,
                     state = MediaBackupState.FAILED.name,
@@ -741,10 +859,16 @@ class TransferManager @Inject constructor(
                         totalBytes = tempFile.length(),
                         transferredBytes = 0L,
                         speedBytesPerSec = 0L,
-                        status = TransferStatus.FAILED.name,
+                        status = if (isNetErr) TransferStatus.WAITING_FOR_NETWORK.name else TransferStatus.FAILED.name,
                         errorMessage = msg,
                         createdAt = transferCreatedAt,
-                        updatedAt = System.currentTimeMillis()
+                        updatedAt = System.currentTimeMillis(),
+                        source = TransferMetadataHelper.SOURCE_DEVICE,
+                        destination = uploadDest,
+                        category = uploadCategory.name,
+                        retryCount = (existingRec?.retryCount ?: 0) + 1,
+                        sourceUri = sourceUriStr,
+                        idempotencyKey = uploadIdempKey
                     )
                 )
                 updateTransferState(
@@ -830,6 +954,7 @@ class TransferManager @Inject constructor(
                     updatedAt = System.currentTimeMillis()
                 )
             )
+            speedTracker.remove(transferId)
             transferRecordDao.upsert(
                 TransferRecordEntity(
                     transferId = transferId,
@@ -843,7 +968,13 @@ class TransferManager @Inject constructor(
                     status = TransferStatus.COMPLETED.name,
                     errorMessage = null,
                     createdAt = transferCreatedAt,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    source = TransferMetadataHelper.SOURCE_DEVICE,
+                    destination = uploadDest,
+                    category = uploadCategory.name,
+                    retryCount = existingRec?.retryCount ?: 0,
+                    sourceUri = sourceUriStr,
+                    idempotencyKey = uploadIdempKey
                 )
             )
             updateTransferState(
