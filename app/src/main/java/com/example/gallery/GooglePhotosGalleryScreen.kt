@@ -89,6 +89,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -102,6 +103,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -200,6 +202,7 @@ private enum class GallerySearchFilter(val label: String) {
 }
 
 private val SelectedTileShape = RoundedCornerShape(10.dp)
+private val LocalReportBrokenDeviceUri = staticCompositionLocalOf<(String) -> Unit> { {} }
 
 fun computeGalleryColumnCount(availableWidth: Dp): Int {
     return when {
@@ -251,6 +254,9 @@ fun GooglePhotosGalleryScreen(
     onDeleteCloudFiles: (List<String>) -> Unit = {},
     onOptimisticallyDeleteDeviceItems: (List<String>) -> Unit = {},
     onRollbackDeletedDeviceItems: (List<String>) -> Unit = {},
+    onOptimisticallyHideCloudFiles: (List<String>) -> Unit = {},
+    onRollbackHiddenCloudFiles: (List<String>) -> Unit = {},
+    onReportBrokenDeviceUri: (String) -> Unit = {},
     onSelectionModeChanged: (Boolean) -> Unit = {},
     onOpenBackupDashboard: () -> Unit = {},
     onOpenUploadMenu: () -> Unit = {},
@@ -278,10 +284,14 @@ fun GooglePhotosGalleryScreen(
     var selectedKeys by selectedKeysState
     var showLegacyDeleteDialog by remember { mutableStateOf(false) }
     var showBackedUpScopeDialog by remember { mutableStateOf(false) }
+    var isDeletingSelection by remember { mutableStateOf(false) }
+    var isRecoverablePermissionFlow by remember { mutableStateOf(false) }
     var pendingCloudDeleteIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingBackedUpCloudIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingLocalDeleteItems by remember { mutableStateOf<List<DeviceMediaItem>>(emptyList()) }
     var pendingLocalDeleteKeys by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingLegacyRemainingItems by remember { mutableStateOf<List<DeviceMediaItem>>(emptyList()) }
+    var pendingLegacyAlreadyDeletedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchFilter by rememberSaveable { mutableStateOf(GallerySearchFilter.ALL) }
@@ -289,6 +299,10 @@ fun GooglePhotosGalleryScreen(
     val selectionModeState = remember { derivedStateOf { selectedKeysState.value.isNotEmpty() } }
     val selectionMode by selectionModeState
     val newItemKeysState = rememberUpdatedState(newItemKeys)
+    val onReportBrokenDeviceUriRef = rememberUpdatedState(onReportBrokenDeviceUri)
+    val stableReportBrokenDeviceUri: (String) -> Unit = remember {
+        { uri -> onReportBrokenDeviceUriRef.value(uri) }
+    }
 
     androidx.compose.runtime.LaunchedEffect(selectionMode) {
         onSelectionModeChanged(selectionMode)
@@ -303,32 +317,117 @@ fun GooglePhotosGalleryScreen(
         onRefreshGallery()
     }
 
-    val deleteSenderLauncher = rememberLauncherForActivityResult(
+    lateinit var deleteSenderLauncher: androidx.activity.result.ActivityResultLauncher<IntentSenderRequest>
+    deleteSenderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        val wasRecoverableFlow = isRecoverablePermissionFlow
+        val localItems = pendingLocalDeleteItems
         val localKeys = pendingLocalDeleteKeys
         val cloudIds = pendingCloudDeleteIds
+        val remainingItems = pendingLegacyRemainingItems
+        val prevDeletedKeys = pendingLegacyAlreadyDeletedKeys
+
+        isRecoverablePermissionFlow = false
         pendingLocalDeleteKeys = emptyList()
         pendingLocalDeleteItems = emptyList()
         pendingCloudDeleteIds = emptyList()
         pendingBackedUpCloudIds = emptyList()
+        pendingLegacyRemainingItems = emptyList()
+        pendingLegacyAlreadyDeletedKeys = emptyList()
+
+        if (wasRecoverableFlow) {
+            if (result.resultCode == Activity.RESULT_OK && remainingItems.isNotEmpty()) {
+                scope.launch {
+                    val keyByUri = remainingItems.associate { it.contentUri() to it.uniqueKey }
+                    val itemByUri = remainingItems.associateBy { it.contentUri() }
+                    val batchResult = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                        contentResolver = context.contentResolver,
+                        uris = remainingItems.map { it.contentUri() }
+                    )
+                    val newlyDeletedKeys = batchResult.succeededUris.mapNotNull { keyByUri[it] }
+                    val allDeletedKeys = (prevDeletedKeys + newlyDeletedKeys).distinct()
+                    val failedKeys = batchResult.failedUris.mapNotNull { keyByUri[it] }.distinct()
+                    if (failedKeys.isNotEmpty()) {
+                        onRollbackDeletedDeviceItems(failedKeys)
+                    }
+                    val nextSender = batchResult.recoverableSender
+                    if (nextSender != null && batchResult.remainingUris.isNotEmpty()) {
+                        val nextRemaining = batchResult.remainingUris.mapNotNull { itemByUri[it] }
+                        isRecoverablePermissionFlow = true
+                        pendingLocalDeleteItems = localItems
+                        pendingLocalDeleteKeys = localKeys
+                        pendingCloudDeleteIds = cloudIds
+                        pendingLegacyRemainingItems = nextRemaining
+                        pendingLegacyAlreadyDeletedKeys = allDeletedKeys
+                        deleteSenderLauncher.launch(IntentSenderRequest.Builder(nextSender).build())
+                    } else {
+                        if (cloudIds.isNotEmpty()) {
+                            onDeleteCloudFiles(cloudIds)
+                        }
+                        isDeletingSelection = false
+                        selectedKeys = emptySet()
+                        when {
+                            allDeletedKeys.isNotEmpty() && failedKeys.isEmpty() && cloudIds.isEmpty() ->
+                                onNotifyUser("Deleted ${allDeletedKeys.size} device item(s)")
+                            allDeletedKeys.isNotEmpty() && failedKeys.isNotEmpty() ->
+                                onNotifyUser("Deleted ${allDeletedKeys.size} item(s); ${failedKeys.size} could not be deleted")
+                            failedKeys.isNotEmpty() && cloudIds.isEmpty() ->
+                                onNotifyUser(batchResult.lastErrorMessage ?: "Could not delete selected items")
+                        }
+                    }
+                }
+            } else {
+                val keysToRestore = remainingItems.map { it.uniqueKey }.ifEmpty { localKeys }
+                if (keysToRestore.isNotEmpty()) {
+                    onRollbackDeletedDeviceItems(keysToRestore)
+                }
+                if (cloudIds.isNotEmpty()) {
+                    onRollbackHiddenCloudFiles(cloudIds)
+                }
+                isDeletingSelection = false
+                onNotifyUser("Deletion cancelled")
+            }
+            return@rememberLauncherForActivityResult
+        }
 
         if (result.resultCode == Activity.RESULT_OK) {
-            if (localKeys.isNotEmpty()) {
-                onOptimisticallyDeleteDeviceItems(localKeys)
+            scope.launch {
+                val (succeeded, stillActive) = if (localItems.isNotEmpty()) {
+                    PlatformMediaTrashHelper.filterVerifiedTrashedOrGone(context.contentResolver, localItems)
+                } else {
+                    emptyList<DeviceMediaItem>() to emptyList()
+                }
+                if (stillActive.isNotEmpty()) {
+                    onRollbackDeletedDeviceItems(stillActive.map { it.uniqueKey })
+                }
+                if (cloudIds.isNotEmpty()) {
+                    onDeleteCloudFiles(cloudIds)
+                }
+                isDeletingSelection = false
+                selectedKeys = emptySet()
+                when {
+                    stillActive.isNotEmpty() && succeeded.isEmpty() -> {
+                        onNotifyUser("Could not move selected items to Trash")
+                    }
+                    stillActive.isNotEmpty() -> {
+                        onNotifyUser("Moved ${succeeded.size} item(s) to Trash; ${stillActive.size} remained on device")
+                    }
+                    cloudIds.isEmpty() -> {
+                        val movedCount = succeeded.size.takeIf { it > 0 } ?: localKeys.size
+                        onNotifyUser("Moved $movedCount item(s) to Trash")
+                    }
+                }
             }
-            if (cloudIds.isNotEmpty()) {
-                onDeleteCloudFiles(cloudIds)
-            }
-            if (cloudIds.isEmpty()) {
-                onNotifyUser("Deleted selected device item(s)")
-            }
-            selectedKeys = emptySet()
-            onRefreshGallery()
         } else {
             if (localKeys.isNotEmpty()) {
                 onRollbackDeletedDeviceItems(localKeys)
             }
+            if (cloudIds.isNotEmpty()) {
+                onRollbackHiddenCloudFiles(cloudIds)
+            }
+            isDeletingSelection = false
+            onNotifyUser("Deletion cancelled")
         }
     }
 
@@ -515,13 +614,14 @@ fun GooglePhotosGalleryScreen(
         localTargets: List<DeviceMediaItem>,
         cloudIds: List<String>
     ) {
-        pendingLocalDeleteItems = localTargets
-        pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
-        pendingCloudDeleteIds = cloudIds
+        if (isDeletingSelection) return
+        val localKeys = localTargets.map { it.uniqueKey }.filter(String::isNotBlank).distinct()
+        val distinctCloudIds = cloudIds.filter(String::isNotBlank).distinct()
 
         if (localTargets.isEmpty()) {
-            if (cloudIds.isNotEmpty()) {
-                onDeleteCloudFiles(cloudIds)
+            if (distinctCloudIds.isNotEmpty()) {
+                onOptimisticallyHideCloudFiles(distinctCloudIds)
+                onDeleteCloudFiles(distinctCloudIds)
             }
             pendingCloudDeleteIds = emptyList()
             pendingLocalDeleteItems = emptyList()
@@ -530,60 +630,87 @@ fun GooglePhotosGalleryScreen(
             return
         }
 
-        val uris = localTargets.map { it.contentUri() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
-                deleteSenderLauncher.launch(
-                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
-                )
+            val uris = localTargets.map { it.contentUri() }
+            val senderResult = PlatformMediaTrashHelper.createTrashIntentSender(context.contentResolver, uris)
+            senderResult.onSuccess { intentSender ->
+                isDeletingSelection = true
+                isRecoverablePermissionFlow = false
+                pendingLocalDeleteItems = localTargets
+                pendingLocalDeleteKeys = localKeys
+                pendingCloudDeleteIds = distinctCloudIds
+                if (localKeys.isNotEmpty()) {
+                    onOptimisticallyDeleteDeviceItems(localKeys)
+                }
+                if (distinctCloudIds.isNotEmpty()) {
+                    onOptimisticallyHideCloudFiles(distinctCloudIds)
+                }
+                selectedKeys = emptySet()
+                runCatching {
+                    deleteSenderLauncher.launch(
+                        IntentSenderRequest.Builder(intentSender).build()
+                    )
+                }.onFailure { err ->
+                    isDeletingSelection = false
+                    pendingCloudDeleteIds = emptyList()
+                    pendingLocalDeleteItems = emptyList()
+                    pendingLocalDeleteKeys = emptyList()
+                    if (localKeys.isNotEmpty()) onRollbackDeletedDeviceItems(localKeys)
+                    if (distinctCloudIds.isNotEmpty()) onRollbackHiddenCloudFiles(distinctCloudIds)
+                    onNotifyUser(err.localizedMessage ?: "Unable to request media Trash permission")
+                }
             }.onFailure { err ->
                 pendingCloudDeleteIds = emptyList()
                 pendingLocalDeleteItems = emptyList()
                 pendingLocalDeleteKeys = emptyList()
-                onNotifyUser(err.localizedMessage ?: "Unable to request media deletion")
+                onNotifyUser(err.localizedMessage ?: "Unable to prepare selected items for Trash")
             }
         } else {
+            pendingLocalDeleteItems = localTargets
+            pendingLocalDeleteKeys = localKeys
+            pendingCloudDeleteIds = distinctCloudIds
             showLegacyDeleteDialog = true
         }
     }
 
     fun triggerDeleteForSelected() {
+        if (isDeletingSelection) return
         val targets = selectedItems
         if (targets.isEmpty()) return
-        val localTargets = targets.mapNotNull { it.deviceItem }
-        val backedUpCloudIds = targets.mapNotNull {
-            if (it.deviceItem != null && it.isBackedUp) it.cloudFile?.internalId else null
-        }
-        val cloudOnlyIds = targets.mapNotNull { if (it.deviceItem == null) it.cloudFile?.internalId else null }
+        val plan = DeleteBatchPlan.fromSelection(targets)
+        if (plan.isEmpty) return
 
-        if (localTargets.isEmpty()) {
-            if (cloudOnlyIds.isNotEmpty()) {
+        if (!plan.hasLocalTargets) {
+            if (plan.hasCloudOnly) {
                 pendingLocalDeleteItems = emptyList()
                 pendingLocalDeleteKeys = emptyList()
-                pendingCloudDeleteIds = cloudOnlyIds
+                pendingCloudDeleteIds = plan.cloudOnlyIds
                 showLegacyDeleteDialog = true
             }
             return
         }
 
-        if (backedUpCloudIds.isNotEmpty()) {
-            pendingLocalDeleteItems = localTargets
-            pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
-            pendingCloudDeleteIds = cloudOnlyIds
-            pendingBackedUpCloudIds = backedUpCloudIds
+        if (plan.hasBackedUpLocal) {
+            pendingLocalDeleteItems = plan.localTargets
+            pendingLocalDeleteKeys = plan.localTargets.map { it.uniqueKey }
+            pendingCloudDeleteIds = plan.cloudOnlyIds
+            pendingBackedUpCloudIds = plan.backedUpCloudIds
             showBackedUpScopeDialog = true
             return
         }
 
-        launchDeviceAndCloudDelete(localTargets = localTargets, cloudIds = cloudOnlyIds)
+        launchDeviceAndCloudDelete(localTargets = plan.localTargets, cloudIds = plan.cloudOnlyIds)
     }
 
     fun performLegacyOrCloudDelete() {
+        if (isDeletingSelection) return
         val localTargets = pendingLocalDeleteItems.ifEmpty { selectedItems.mapNotNull { it.deviceItem } }
-        val cloudIds = pendingCloudDeleteIds
+        val cloudIds = pendingCloudDeleteIds.distinct()
+        val localKeys = localTargets.map { it.uniqueKey }.filter(String::isNotBlank).distinct()
+
         if (localTargets.isEmpty()) {
             if (cloudIds.isNotEmpty()) {
+                onOptimisticallyHideCloudFiles(cloudIds)
                 onDeleteCloudFiles(cloudIds)
             }
             pendingCloudDeleteIds = emptyList()
@@ -592,45 +719,53 @@ fun GooglePhotosGalleryScreen(
             selectedKeys = emptySet()
             return
         }
+
+        isDeletingSelection = true
+        if (localKeys.isNotEmpty()) {
+            onOptimisticallyDeleteDeviceItems(localKeys)
+        }
+        if (cloudIds.isNotEmpty()) {
+            onOptimisticallyHideCloudFiles(cloudIds)
+        }
+        selectedKeys = emptySet()
+        pendingCloudDeleteIds = emptyList()
+        pendingLocalDeleteItems = emptyList()
+        pendingLocalDeleteKeys = emptyList()
+        pendingBackedUpCloudIds = emptyList()
+
         scope.launch {
-            val deletedKeys = mutableListOf<String>()
-            var recoverableSender: android.content.IntentSender? = null
-            withContext(Dispatchers.IO) {
-                for (item in localTargets) {
-                    try {
-                        val rows = context.contentResolver.delete(item.contentUri(), null, null)
-                        if (rows > 0) deletedKeys.add(item.uniqueKey)
-                    } catch (sec: SecurityException) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
-                            recoverableSender = sec.userAction.actionIntent.intentSender
-                            break
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
+            val keyByUri = localTargets.associate { it.contentUri() to it.uniqueKey }
+            val itemByUri = localTargets.associateBy { it.contentUri() }
+            val batchResult = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                contentResolver = context.contentResolver,
+                uris = localTargets.map { it.contentUri() }
+            )
+            val deletedKeys = batchResult.succeededUris.mapNotNull { keyByUri[it] }.distinct()
+            val failedKeys = batchResult.failedUris.mapNotNull { keyByUri[it] }.distinct()
+            if (failedKeys.isNotEmpty()) {
+                onRollbackDeletedDeviceItems(failedKeys)
             }
-            val sender = recoverableSender
-            if (sender != null) {
-                pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
+            val sender = batchResult.recoverableSender
+            if (sender != null && batchResult.remainingUris.isNotEmpty()) {
+                isRecoverablePermissionFlow = true
+                pendingLocalDeleteItems = localTargets
+                pendingLocalDeleteKeys = localKeys
                 pendingCloudDeleteIds = cloudIds
+                pendingLegacyRemainingItems = batchResult.remainingUris.mapNotNull { itemByUri[it] }
+                pendingLegacyAlreadyDeletedKeys = deletedKeys
                 deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
             } else {
-                if (deletedKeys.isNotEmpty()) {
-                    onOptimisticallyDeleteDeviceItems(deletedKeys)
-                }
                 if (cloudIds.isNotEmpty()) {
                     onDeleteCloudFiles(cloudIds)
                 }
-                pendingCloudDeleteIds = emptyList()
-                pendingLocalDeleteItems = emptyList()
-                pendingLocalDeleteKeys = emptyList()
-                pendingBackedUpCloudIds = emptyList()
-                selectedKeys = emptySet()
-                onRefreshGallery()
-                if (deletedKeys.isNotEmpty()) {
-                    onNotifyUser("Deleted ${deletedKeys.size} device item(s)")
-                } else if (cloudIds.isEmpty()) {
-                    onNotifyUser("Could not delete selected items")
+                isDeletingSelection = false
+                when {
+                    deletedKeys.isNotEmpty() && failedKeys.isEmpty() && cloudIds.isEmpty() ->
+                        onNotifyUser("Deleted ${deletedKeys.size} device item(s)")
+                    deletedKeys.isNotEmpty() && failedKeys.isNotEmpty() ->
+                        onNotifyUser("Deleted ${deletedKeys.size} item(s); ${failedKeys.size} could not be deleted")
+                    cloudIds.isEmpty() ->
+                        onNotifyUser(batchResult.lastErrorMessage ?: "Could not delete selected items")
                 }
             }
         }
@@ -671,12 +806,13 @@ fun GooglePhotosGalleryScreen(
         else -> 112.dp
     }
 
-    Box(modifier = modifier.fillMaxSize().background(colors.background)) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (embeddedInHomeShell) Modifier else Modifier.statusBarsPadding())
-        ) {
+    CompositionLocalProvider(LocalReportBrokenDeviceUri provides stableReportBrokenDeviceUri) {
+        Box(modifier = modifier.fillMaxSize().background(colors.background)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (embeddedInHomeShell) Modifier else Modifier.statusBarsPadding())
+            ) {
             if (embeddedInHomeShell) {
                 val headerTitle = when {
                     activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null ->
@@ -1294,6 +1430,7 @@ fun GooglePhotosGalleryScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -2642,6 +2779,7 @@ private fun UnifiedGallerySquareTileContent(
             )
             .testTag("gallery_tile_${item.stableKey}")
     ) {
+        val reportBrokenDeviceUri = LocalReportBrokenDeviceUri.current
         CoverThumb(
             model = activeModel,
             cacheKey = localCacheKey ?: cloudCacheKey,
@@ -2652,6 +2790,14 @@ private fun UnifiedGallerySquareTileContent(
             surfaceColor = Color.Transparent,
             placeholderColor = placeholderColor,
             smoothReveal = true,
+            onError = {
+                if (dev != null) {
+                    reportBrokenDeviceUri(dev.contentUriString)
+                } else if (cloud != null) {
+                    VerifiedMediaPathCache.invalidate(cloud.thumbnailLocalPath)
+                    VerifiedMediaPathCache.invalidate(cloud.localCachedPath)
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(if (isSelected) 8.dp else 0.dp)

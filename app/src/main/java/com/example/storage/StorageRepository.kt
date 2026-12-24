@@ -4221,6 +4221,13 @@ class StorageRepository @Inject constructor(
         tombstoneStore.markCloudDeleted(internalIds = ids, channelMessagePairs = unsharedPairs)
 
         entities.forEach { entity ->
+            com.example.core.util.VerifiedMediaPathCache.invalidate(entity.localCachedPath)
+            com.example.core.util.VerifiedMediaPathCache.invalidate(entity.thumbnailLocalPath)
+            com.example.gallery.DeviceMediaThumbnailFetcher.invalidateCloudThumbnailsFor(
+                context = context,
+                internalId = entity.internalId,
+                candidatePaths = listOf(entity.thumbnailLocalPath, entity.localCachedPath)
+            )
             entity.localCachedPath?.let { runCatching { File(it).delete() } }
             entity.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
             cancelActiveDownload(entity.internalId)

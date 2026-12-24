@@ -132,6 +132,9 @@ fun PhotosScreen(
     },
     onOptimisticallyDeleteDeviceItems: (List<String>) -> Unit = {},
     onRollbackDeletedDeviceItems: (List<String>) -> Unit = {},
+    onOptimisticallyHideCloudFiles: (List<String>) -> Unit = {},
+    onRollbackHiddenCloudFiles: (List<String>) -> Unit = {},
+    onReportBrokenDeviceUri: (String) -> Unit = {},
     onNotifyUser: (String) -> Unit = {},
     onBack: (() -> Unit)? = null
 ) {
@@ -189,6 +192,9 @@ fun PhotosScreen(
         onDeleteCloudFiles = onDeleteFiles,
         onOptimisticallyDeleteDeviceItems = onOptimisticallyDeleteDeviceItems,
         onRollbackDeletedDeviceItems = onRollbackDeletedDeviceItems,
+        onOptimisticallyHideCloudFiles = onOptimisticallyHideCloudFiles,
+        onRollbackHiddenCloudFiles = onRollbackHiddenCloudFiles,
+        onReportBrokenDeviceUri = onReportBrokenDeviceUri,
         onOpenBackupDashboard = onOpenBackupDashboard,
         onOpenUploadMenu = onOpenUploadSheet,
         onOpenSettings = onOpenSettings,

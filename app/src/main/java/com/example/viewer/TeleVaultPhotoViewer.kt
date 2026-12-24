@@ -1057,7 +1057,6 @@ fun TeleVaultPhotoViewer(
                 val performRoomTrash = {
                     scope.launch {
                         onMoveToTrash(target, deleteScope).onSuccess { restoreSnap ->
-                            onRefreshGallery()
                             if (pagerPhotos.size <= 1) onBack()
                             val res = snackbarHostState.showSnackbar(
                                 message = "Moved to Trash (30 days)",
@@ -1066,7 +1065,6 @@ fun TeleVaultPhotoViewer(
                             )
                             if (res == SnackbarResult.ActionPerformed) {
                                 onRestoreTrash(restoreSnap)
-                                onRefreshGallery()
                             }
                         }.onFailure { err ->
                             onNotifyUser(err.localizedMessage ?: "Delete failed")

@@ -2366,7 +2366,10 @@ fun RecycleBinScreen(
                             )
                             .testTag("trash_tile_${file.originalFilename}")
                     ) {
-                        if (thumbFile != null && (file.isImage || file.isVideo)) {
+                        var thumbLoadFailed by remember(file.internalId, thumbFile?.absolutePath) {
+                            mutableStateOf(false)
+                        }
+                        if (thumbFile != null && !thumbLoadFailed && (file.isImage || file.isVideo)) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(thumbFile)
@@ -2375,6 +2378,7 @@ fun RecycleBinScreen(
                                     .build(),
                                 contentDescription = file.originalFilename,
                                 contentScale = ContentScale.Crop,
+                                onError = { thumbLoadFailed = true },
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {

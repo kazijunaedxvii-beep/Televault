@@ -110,15 +110,16 @@ fun CoverThumb(
                 .fillMaxSize()
                 .clip(innerShape)
                 .background(
-                    if (smoothReveal && !imageLoaded && model != null && !loadFailed) {
-                        colors.shadowDark.copy(alpha = 0.28f)
-                    } else if (model != null && !loadFailed) {
+                    if (model != null && !loadFailed && imageLoaded) {
                         Color.Transparent
                     } else {
                         resolvedPlaceholderBg
                     }
                 )
         ) {
+            if ((model == null || loadFailed || (smoothReveal && !imageLoaded)) && placeholder != null) {
+                placeholder()
+            }
             if (model != null && !loadFailed) {
                 key(cacheKey ?: model) {
                     AsyncImage(
@@ -154,8 +155,6 @@ fun CoverThumb(
                             )
                     )
                 }
-            } else if (placeholder != null) {
-                placeholder()
             }
         }
         if (badge != null) {

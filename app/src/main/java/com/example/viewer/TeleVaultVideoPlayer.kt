@@ -801,7 +801,6 @@ fun TeleVaultVideoPlayer(
                 scope.launch {
                     onMoveToTrash(item, delScope)
                         .onSuccess { snapshot ->
-                            onRefreshGallery()
                             val res = snackbarHostState.showSnackbar(
                                 message = "Moved to Recycle Bin (30 days)",
                                 actionLabel = "Undo",
@@ -809,7 +808,6 @@ fun TeleVaultVideoPlayer(
                             )
                             if (res == SnackbarResult.ActionPerformed) {
                                 onRestoreTrash(snapshot)
-                                onRefreshGallery()
                             } else if (safeVideos.size <= 1) {
                                 onBack()
                             } else {

@@ -117,6 +117,7 @@ class DeviceMediaRepository @Inject constructor(
     private var contentObserver: ContentObserver? = null
 
     init {
+        DeviceMediaThumbnailFetcher.isDeviceKeyDeletedGuard = { key -> tombstoneStore.isDeviceDeleted(key) }
         scope.launch {
             runCatching { hydrateFromLocalCacheIfEmpty() }
         }
@@ -243,30 +244,57 @@ class DeviceMediaRepository @Inject constructor(
         val keySet = uniqueKeys.filterTo(HashSet()) { it.isNotBlank() }
         if (keySet.isEmpty()) return
         tombstoneStore.markDeviceDeleted(keySet)
+        lastMediaStoreFingerprint = null
 
         val currentAll = _mediaItems.value
-        val removed = currentAll.filter { it.uniqueKey in keySet }
-        for (item in removed) {
-            DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, item.uniqueKey, item.contentUriString)
-            uriResolver.clearNegativeCacheFor(item.contentUriString)
+        val removedByKey = currentAll.filter { it.uniqueKey in keySet }.associateBy { it.uniqueKey }
+        for (key in keySet) {
+            val item = removedByKey[key]
+            DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, key, item?.contentUriString)
+            item?.contentUriString?.let { uriResolver.clearNegativeCacheFor(it) }
         }
-        if (removed.isNotEmpty()) {
+        if (removedByKey.isNotEmpty()) {
             val remainingAll = currentAll.filterNot { it.uniqueKey in keySet }
             val remainingImages = _imageItems.value.filterNot { it.uniqueKey in keySet }
             _mediaItems.value = remainingAll
             _imageItems.value = remainingImages
             _albums.value = DeviceMediaTimelineHelper.buildAlbums(remainingAll)
+            _newItemKeys.value = _newItemKeys.value - keySet.map { "local_$it" }.toSet()
             scope.launch { saveSnapshot(remainingAll) }
+        }
+        attachedMediaItemDao?.let { dao ->
+            val now = System.currentTimeMillis()
+            val keysList = keySet.toList()
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    keysList.chunked(200).forEach { chunk ->
+                        dao.trashByDeviceKeys(chunk, now, "DEVICE_ONLY")
+                    }
+                }
+            }
         }
     }
 
     /**
-     * Reverts optimistic tombstones (e.g., if user cancels Android's system delete sheet)
+     * Reverts optimistic tombstones (e.g., if user cancels Android's system trash/delete sheet)
      * and triggers a fresh MediaStore reconciliation.
      */
     fun rollbackDeletedItems(uniqueKeys: Collection<String>) {
         if (uniqueKeys.isEmpty()) return
-        tombstoneStore.unmarkDeviceDeleted(uniqueKeys)
+        val keysList = uniqueKeys.filter(String::isNotBlank).distinct()
+        if (keysList.isEmpty()) return
+        tombstoneStore.unmarkDeviceDeleted(keysList)
+        lastMediaStoreFingerprint = null
+        attachedMediaItemDao?.let { dao ->
+            val now = System.currentTimeMillis()
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    keysList.chunked(200).forEach { chunk ->
+                        dao.restoreByDeviceKeys(chunk, now)
+                    }
+                }
+            }
+        }
         refreshAsync(force = true)
     }
 
@@ -334,6 +362,11 @@ class DeviceMediaRepository @Inject constructor(
 
     fun reportBrokenUri(uriString: String) {
         if (uriString.isBlank()) return
+        val match = _mediaItems.value.firstOrNull { it.contentUriString == uriString }
+        if (match != null) {
+            DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, match.uniqueKey, uriString)
+            uriResolver.clearNegativeCacheFor(uriString)
+        }
         scheduleDebouncedRefresh()
     }
 
@@ -405,10 +438,11 @@ class DeviceMediaRepository @Inject constructor(
                 }
             }
 
-            if (previousImages.isNotEmpty()) {
-                val nextImageByKey = queriedImages.associateBy { it.uniqueKey }
-                for (oldItem in previousImages) {
-                    val newItem = nextImageByKey[oldItem.uniqueKey]
+            // Invalidate thumbnails for ALL removed or changed media (both photos AND videos)
+            if (previousAll.isNotEmpty()) {
+                val nextAllByKey = queriedAll.associateBy { it.uniqueKey }
+                for (oldItem in previousAll) {
+                    val newItem = nextAllByKey[oldItem.uniqueKey]
                     val changed = newItem == null ||
                         newItem.contentUriString != oldItem.contentUriString ||
                         newItem.dateModifiedSec != oldItem.dateModifiedSec ||
@@ -446,9 +480,10 @@ class DeviceMediaRepository @Inject constructor(
                 _albums.value = DeviceMediaTimelineHelper.buildAlbums(queriedAll)
                 updated = true
             }
-            if (updated || !snapshotFile.exists()) {
+            val allowPruneStaleRows = currentPermission == GalleryPermissionState.FULL_GRANTED
+            if (updated || !snapshotFile.exists() || forceFullScan) {
                 saveSnapshot(queriedAll)
-                persistDeviceMetadataToRoom(queriedAll)
+                persistDeviceMetadataToRoom(queriedAll, allowPruneStaleRows = allowPruneStaleRows)
             }
             lastMediaStoreFingerprint = withContext(Dispatchers.IO) { computeMediaStoreFingerprint() }
             hasCompletedInitialHydration = true
@@ -505,13 +540,18 @@ class DeviceMediaRepository @Inject constructor(
         )
     }.getOrNull()
 
-    private suspend fun persistDeviceMetadataToRoom(items: List<DeviceMediaItem>) = withContext(Dispatchers.IO) {
+    private suspend fun persistDeviceMetadataToRoom(
+        items: List<DeviceMediaItem>,
+        allowPruneStaleRows: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         val dao = attachedMediaItemDao ?: return@withContext
         runCatching {
             val existingByKey = dao.loadAllActiveDeviceCachedBatched().associateBy { it.deviceUniqueKey }
             val toUpsert = ArrayList<MediaItemEntity>()
+            val presentKeys = HashSet<String>(items.size)
             val now = System.currentTimeMillis()
             for (item in items) {
+                presentKeys.add(item.uniqueKey)
                 val existing = existingByKey[item.uniqueKey]
                 val candidate = MediaItemEntity(
                     id = existing?.id ?: "local_${item.uniqueKey}",
@@ -555,6 +595,19 @@ class DeviceMediaRepository @Inject constructor(
             }
             if (toUpsert.isNotEmpty()) {
                 toUpsert.chunked(200).forEach { dao.upsertAll(it) }
+            }
+            // Permanently prune stale active device rows that MediaStore no longer returns
+            // (preserving cloud-backed rows by detaching only their dead local URI/key).
+            if (allowPruneStaleRows) {
+                val staleKeys = existingByKey.keys
+                    .filterNotNull()
+                    .filter { it !in presentKeys }
+                if (staleKeys.isNotEmpty()) {
+                    staleKeys.chunked(200).forEach { chunk ->
+                        dao.deleteLocalOnlyByDeviceKeys(chunk)
+                        dao.detachDeviceCopyByDeviceKeys(chunk, now)
+                    }
+                }
             }
         }
     }

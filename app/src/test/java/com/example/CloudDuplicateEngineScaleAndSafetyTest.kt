@@ -564,8 +564,8 @@ class CloudDuplicateEngineScaleAndSafetyTest {
         private val missingMessageIds: Set<Long> = emptySet(),
         private val channelInfo: TelegramChannelInfo
     ) : TdLibGateway {
-        val downloadedFileIds = mutableListOf<Int>()
-        val deletedMessageIds = mutableListOf<Long>()
+        val downloadedFileIds = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val deletedMessageIds = java.util.concurrent.CopyOnWriteArrayList<Long>()
         override val authState: StateFlow<TelegramAuthState> = MutableStateFlow(TelegramAuthState.Ready(null))
         override val connectionStatus: StateFlow<ConnectionStatus> = MutableStateFlow(ConnectionStatus.READY)
         override val updates: Flow<TdLibUpdateEvent> = MutableSharedFlow()

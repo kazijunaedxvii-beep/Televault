@@ -1,11 +1,8 @@
 package com.example.viewer
 
 import android.app.Activity
-import android.app.RecoverableSecurityException
-import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +19,7 @@ import com.example.database.MediaBackupState
 import com.example.database.MediaItemEntity
 import com.example.database.MediaItemType
 import com.example.gallery.DeviceMediaItem
+import com.example.gallery.PlatformMediaTrashHelper
 import com.example.gallery.UnifiedGalleryItem
 import com.example.gallery.UnifiedGalleryMerger
 import com.example.gallery.UriRecoveryResult
@@ -153,6 +151,128 @@ object UnifiedMediaEntityMapper {
  * Room persistence, TransferManager workers, and scoped MediaStore delete permission requests.
  */
 @Composable
+private fun rememberScopedDeviceTrashRequester(
+    viewModel: VaultViewModel
+): (Uri, () -> Unit) -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var wasRecoverableFlow by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+
+    val launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        val uri = pendingUri
+        val cb = pendingCallback
+        val recoverable = wasRecoverableFlow
+        pendingUri = null
+        pendingCallback = null
+        wasRecoverableFlow = false
+
+        if (uri == null) {
+            isBusy = false
+            return@rememberLauncherForActivityResult
+        }
+
+        if (recoverable) {
+            if (res.resultCode == Activity.RESULT_OK) {
+                scope.launch {
+                    val batch = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                        contentResolver = context.contentResolver,
+                        uris = listOf(uri)
+                    )
+                    isBusy = false
+                    if (batch.succeededUris.isNotEmpty()) {
+                        cb?.invoke()
+                    } else {
+                        viewModel.emitGalleryMessage(batch.lastErrorMessage ?: "Unable to delete device file")
+                    }
+                }
+            } else {
+                isBusy = false
+                viewModel.emitGalleryMessage("Deletion cancelled")
+            }
+            return@rememberLauncherForActivityResult
+        }
+
+        if (res.resultCode == Activity.RESULT_OK) {
+            scope.launch {
+                val goneOrTrashed = withContext(Dispatchers.IO) {
+                    PlatformMediaTrashHelper.isUriMissingOrTrashed(context.contentResolver, uri)
+                }
+                isBusy = false
+                if (goneOrTrashed) {
+                    cb?.invoke()
+                } else {
+                    viewModel.emitGalleryMessage("Could not move device file to Trash")
+                }
+            }
+        } else {
+            isBusy = false
+            viewModel.emitGalleryMessage("Deletion cancelled")
+        }
+    }
+
+    return remember(context, viewModel) {
+        { uri: Uri, onDeleted: () -> Unit ->
+            if (isBusy) return@remember
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                PlatformMediaTrashHelper.createTrashIntentSender(context.contentResolver, listOf(uri))
+                    .onSuccess { sender ->
+                        isBusy = true
+                        wasRecoverableFlow = false
+                        pendingUri = uri
+                        pendingCallback = onDeleted
+                        runCatching {
+                            launcher.launch(IntentSenderRequest.Builder(sender).build())
+                        }.onFailure { err ->
+                            isBusy = false
+                            pendingUri = null
+                            pendingCallback = null
+                            viewModel.emitGalleryMessage(err.localizedMessage ?: "Unable to request Trash permission")
+                        }
+                    }
+                    .onFailure { err ->
+                        viewModel.emitGalleryMessage(err.localizedMessage ?: "Unable to move device file to Trash")
+                    }
+            } else {
+                isBusy = true
+                scope.launch {
+                    val batch = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                        contentResolver = context.contentResolver,
+                        uris = listOf(uri)
+                    )
+                    val sender = batch.recoverableSender
+                    if (sender != null) {
+                        wasRecoverableFlow = true
+                        pendingUri = uri
+                        pendingCallback = onDeleted
+                        runCatching {
+                            launcher.launch(IntentSenderRequest.Builder(sender).build())
+                        }.onFailure { err ->
+                            isBusy = false
+                            wasRecoverableFlow = false
+                            pendingUri = null
+                            pendingCallback = null
+                            viewModel.emitGalleryMessage(err.localizedMessage ?: "Unable to request permission")
+                        }
+                    } else if (batch.succeededUris.isNotEmpty()) {
+                        isBusy = false
+                        onDeleted()
+                    } else {
+                        isBusy = false
+                        viewModel.emitGalleryMessage(batch.lastErrorMessage ?: "Unable to delete device file")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun TeleVaultPhotoViewerRouteHost(
     viewModel: VaultViewModel,
     photos: List<MediaItemEntity>,
@@ -161,24 +281,12 @@ fun TeleVaultPhotoViewerRouteHost(
     cloudFilesById: Map<String, CloudFileEntity> = emptyMap(),
     onBack: () -> Unit
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val transferStates by viewModel.transferStates.collectAsStateWithLifecycle()
     val albums by viewModel.albums.collectAsStateWithLifecycle()
     val hasVaultPin by viewModel.hasVaultPin.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-
-    var pendingDeviceDeleteCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    val deleteSenderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { res ->
-        val cb = pendingDeviceDeleteCallback
-        pendingDeviceDeleteCallback = null
-        if (res.resultCode == Activity.RESULT_OK) {
-            cb?.invoke()
-        }
-    }
+    val requestScopedDeviceTrash = rememberScopedDeviceTrashRequester(viewModel)
 
     suspend fun ensureInRoom(item: MediaItemEntity): MediaItemEntity {
         val dev = item.deviceUniqueKey?.let { deviceItemsByKey[it] }
@@ -286,42 +394,7 @@ fun TeleVaultPhotoViewerRouteHost(
             viewModel.moveMediaToTrash(ensured.id, delScope)
         },
         onRestoreTrash = viewModel::restoreMediaFromTrash,
-        onRequestDeviceDelete = { uri, onDeleted ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
-                    val pi = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
-                    pendingDeviceDeleteCallback = onDeleted
-                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                }.onFailure { err ->
-                    pendingDeviceDeleteCallback = null
-                    viewModel.emitGalleryMessage(err.localizedMessage ?: "Unable to delete device file")
-                }
-            } else {
-                scope.launch {
-                    var deleted = false
-                    var sender: IntentSender? = null
-                    withContext(Dispatchers.IO) {
-                        try {
-                            deleted = context.contentResolver.delete(uri, null, null) > 0
-                        } catch (sec: SecurityException) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
-                                sender = sec.userAction.actionIntent.intentSender
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    val reqSender = sender
-                    if (reqSender != null) {
-                        pendingDeviceDeleteCallback = onDeleted
-                        deleteSenderLauncher.launch(IntentSenderRequest.Builder(reqSender).build())
-                    } else if (deleted) {
-                        onDeleted()
-                    } else {
-                        viewModel.emitGalleryMessage("Unable to delete device file")
-                    }
-                }
-            }
-        },
+        onRequestDeviceDelete = requestScopedDeviceTrash,
         onRename = { item, newName ->
             scope.launch {
                 val ensured = ensureInRoom(item)
@@ -366,21 +439,9 @@ fun TeleVaultVideoPlayerRouteHost(
     cloudFilesById: Map<String, CloudFileEntity> = emptyMap(),
     onBack: () -> Unit
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val transferStates by viewModel.transferStates.collectAsStateWithLifecycle()
-
-    var pendingDeviceDeleteCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    val deleteSenderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { res ->
-        val cb = pendingDeviceDeleteCallback
-        pendingDeviceDeleteCallback = null
-        if (res.resultCode == Activity.RESULT_OK) {
-            cb?.invoke()
-        }
-    }
+    val requestScopedDeviceTrash = rememberScopedDeviceTrashRequester(viewModel)
 
     suspend fun ensureInRoom(item: MediaItemEntity): MediaItemEntity {
         val dev = item.deviceUniqueKey?.let { deviceItemsByKey[it] }
@@ -462,42 +523,7 @@ fun TeleVaultVideoPlayerRouteHost(
             viewModel.moveMediaToTrash(ensured.id, delScope)
         },
         onRestoreTrash = viewModel::restoreMediaFromTrash,
-        onRequestDeviceDelete = { uri, onDeleted ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
-                    val pi = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
-                    pendingDeviceDeleteCallback = onDeleted
-                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                }.onFailure { err ->
-                    pendingDeviceDeleteCallback = null
-                    viewModel.emitGalleryMessage(err.localizedMessage ?: "Unable to delete device file")
-                }
-            } else {
-                scope.launch {
-                    var deleted = false
-                    var sender: IntentSender? = null
-                    withContext(Dispatchers.IO) {
-                        try {
-                            deleted = context.contentResolver.delete(uri, null, null) > 0
-                        } catch (sec: SecurityException) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
-                                sender = sec.userAction.actionIntent.intentSender
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    val reqSender = sender
-                    if (reqSender != null) {
-                        pendingDeviceDeleteCallback = onDeleted
-                        deleteSenderLauncher.launch(IntentSenderRequest.Builder(reqSender).build())
-                    } else if (deleted) {
-                        onDeleted()
-                    } else {
-                        viewModel.emitGalleryMessage("Unable to delete device file")
-                    }
-                }
-            }
-        },
+        onRequestDeviceDelete = requestScopedDeviceTrash,
         onRefreshGallery = viewModel::refreshDeviceGallery,
         onNotifyUser = viewModel::emitGalleryMessage
     )

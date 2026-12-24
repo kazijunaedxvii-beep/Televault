@@ -108,6 +108,8 @@ fun DeviceMediaViewerScreen(
     onUploadToCloud: (List<Uri>) -> Unit,
     onShareItem: (DeviceMediaItem) -> Unit,
     onMediaDeleted: () -> Unit,
+    onOptimisticallyDeleteDeviceItem: (String) -> Unit = {},
+    onRollbackDeletedDeviceItem: (String) -> Unit = {},
     onNotifyUser: (String) -> Unit
 ) {
     val palette = TeleVaultTheme.colors
@@ -167,6 +169,9 @@ fun DeviceMediaViewerScreen(
     var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showLegacyDeleteDialog by remember { mutableStateOf(false) }
+    var isDeleting by remember { mutableStateOf(false) }
+    var isRecoverablePermissionFlow by remember { mutableStateOf(false) }
+    var pendingDeleteItem by remember { mutableStateOf<DeviceMediaItem?>(null) }
     val initialDisplayMetrics = remember(context) { context.resources.displayMetrics }
     var viewerContainerW by remember { mutableIntStateOf(initialDisplayMetrics.widthPixels) }
     var viewerContainerH by remember { mutableIntStateOf(initialDisplayMetrics.heightPixels) }
@@ -290,26 +295,105 @@ fun DeviceMediaViewerScreen(
     val deleteSenderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        val target = pendingDeleteItem
+        val wasRecoverable = isRecoverablePermissionFlow
+        pendingDeleteItem = null
+        isRecoverablePermissionFlow = false
+
+        if (target == null) {
+            isDeleting = false
+            return@rememberLauncherForActivityResult
+        }
+
+        if (wasRecoverable) {
+            if (result.resultCode == Activity.RESULT_OK) {
+                scope.launch {
+                    val batchResult = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                        contentResolver = context.contentResolver,
+                        uris = listOf(target.contentUri())
+                    )
+                    isDeleting = false
+                    if (batchResult.succeededUris.isNotEmpty()) {
+                        DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, target.uniqueKey, target.contentUriString)
+                        onMediaDeleted()
+                        onNotifyUser("Deleted from device gallery")
+                        if (pagerItems.isEmpty()) onBack()
+                    } else {
+                        onRollbackDeletedDeviceItem(target.uniqueKey)
+                        onNotifyUser(batchResult.lastErrorMessage ?: "Unable to delete item")
+                    }
+                }
+            } else {
+                isDeleting = false
+                onRollbackDeletedDeviceItem(target.uniqueKey)
+                onNotifyUser("Deletion cancelled")
+            }
+            return@rememberLauncherForActivityResult
+        }
+
         if (result.resultCode == Activity.RESULT_OK) {
-            onNotifyUser("Deleted from device gallery")
-            onMediaDeleted()
-            if (pagerItems.size <= 1) onBack()
+            scope.launch {
+                val (succeeded, stillActive) = PlatformMediaTrashHelper.filterVerifiedTrashedOrGone(
+                    contentResolver = context.contentResolver,
+                    items = listOf(target)
+                )
+                isDeleting = false
+                if (succeeded.isNotEmpty() || stillActive.isEmpty()) {
+                    DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, target.uniqueKey, target.contentUriString)
+                    onMediaDeleted()
+                    onNotifyUser("Moved to Trash")
+                    if (pagerItems.isEmpty()) onBack()
+                } else {
+                    onRollbackDeletedDeviceItem(target.uniqueKey)
+                    onNotifyUser("Could not move item to Trash")
+                }
+            }
+        } else {
+            isDeleting = false
+            onRollbackDeletedDeviceItem(target.uniqueKey)
+            onNotifyUser("Deletion cancelled")
+        }
+    }
+
+    fun advanceSelectionBeforeOptimisticRemoval(targetKey: String) {
+        val currentIdx = pagerItems.indexOfFirst { it.uniqueKey == targetKey }
+        if (currentIdx >= 0) {
+            val neighbor = pagerItems.getOrNull(currentIdx + 1) ?: pagerItems.getOrNull(currentIdx - 1)
+            if (neighbor != null) {
+                committedUniqueKey = neighbor.uniqueKey
+            }
         }
     }
 
     fun requestDeleteActiveItem() {
+        if (isDeleting) return
         val target = activeItem?.let(::resolvedItemFor) ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val pendingIntent = MediaStore.createDeleteRequest(
-                    context.contentResolver,
-                    listOf(target.contentUri())
-                )
-                deleteSenderLauncher.launch(
-                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
-                )
+            val senderResult = PlatformMediaTrashHelper.createTrashIntentSender(
+                contentResolver = context.contentResolver,
+                uris = listOf(target.contentUri())
+            )
+            senderResult.onSuccess { sender ->
+                isDeleting = true
+                isRecoverablePermissionFlow = false
+                pendingDeleteItem = target
+                val wasLastItem = pagerItems.size <= 1
+                advanceSelectionBeforeOptimisticRemoval(target.uniqueKey)
+                onOptimisticallyDeleteDeviceItem(target.uniqueKey)
+                DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, target.uniqueKey, target.contentUriString)
+                runCatching {
+                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                }.onFailure { err ->
+                    isDeleting = false
+                    pendingDeleteItem = null
+                    onRollbackDeletedDeviceItem(target.uniqueKey)
+                    onNotifyUser(err.localizedMessage ?: "Unable to request Trash permission")
+                }
+                if (wasLastItem && pendingDeleteItem != null) {
+                    // Keep viewer alive until system sheet returns so result launcher stays registered
+                }
             }.onFailure { err ->
-                onNotifyUser(err.localizedMessage ?: "Unable to delete item")
+                onNotifyUser(err.localizedMessage ?: "Unable to prepare item for Trash")
             }
         } else {
             showLegacyDeleteDialog = true
@@ -317,29 +401,40 @@ fun DeviceMediaViewerScreen(
     }
 
     fun performLegacyDelete(target: DeviceMediaItem) {
+        if (isDeleting) return
         val effectiveTarget = resolvedItemFor(target)
+        isDeleting = true
+        advanceSelectionBeforeOptimisticRemoval(effectiveTarget.uniqueKey)
+        onOptimisticallyDeleteDeviceItem(effectiveTarget.uniqueKey)
+        DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(context, effectiveTarget.uniqueKey, effectiveTarget.contentUriString)
+        val wasLastItem = pagerItems.size <= 1
         scope.launch {
-            var deleted = false
-            var recoverableSender: android.content.IntentSender? = null
-            withContext(Dispatchers.IO) {
-                try {
-                    deleted = context.contentResolver.delete(effectiveTarget.contentUri(), null, null) > 0
-                } catch (sec: SecurityException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
-                        recoverableSender = sec.userAction.actionIntent.intentSender
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            val sender = recoverableSender
+            val batchResult = PlatformMediaTrashHelper.executeLegacyDeleteBatch(
+                contentResolver = context.contentResolver,
+                uris = listOf(effectiveTarget.contentUri())
+            )
+            val sender = batchResult.recoverableSender
             if (sender != null) {
-                deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
-            } else if (deleted) {
+                isRecoverablePermissionFlow = true
+                pendingDeleteItem = effectiveTarget
+                runCatching {
+                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                }.onFailure { err ->
+                    isDeleting = false
+                    isRecoverablePermissionFlow = false
+                    pendingDeleteItem = null
+                    onRollbackDeletedDeviceItem(effectiveTarget.uniqueKey)
+                    onNotifyUser(err.localizedMessage ?: "Unable to request permission")
+                }
+            } else if (batchResult.succeededUris.isNotEmpty()) {
+                isDeleting = false
                 onNotifyUser("Deleted from device gallery")
                 onMediaDeleted()
-                if (pagerItems.size <= 1) onBack()
+                if (wasLastItem) onBack()
             } else {
-                onNotifyUser("Unable to delete item")
+                isDeleting = false
+                onRollbackDeletedDeviceItem(effectiveTarget.uniqueKey)
+                onNotifyUser(batchResult.lastErrorMessage ?: "Unable to delete item")
             }
         }
     }

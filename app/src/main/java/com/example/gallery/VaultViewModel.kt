@@ -403,15 +403,26 @@ class VaultViewModel @Inject constructor(
         .map { list -> list.filter { it.status == BackupFileStatus.BACKED_UP.name } }
         .distinctUntilChanged()
 
+    val deletionCoordinator = MediaDeletionCoordinator()
+
+    private val optimisticDeletionSets: Flow<Pair<Set<String>, Set<String>>> = combine(
+        deletionCoordinator.hiddenDeviceKeys,
+        deletionCoordinator.hiddenCloudIds
+    ) { devKeys, cloudIds -> devKeys to cloudIds }
+        .distinctUntilChanged()
+
     val unifiedGalleryItems: StateFlow<List<UnifiedGalleryItem>> = combine(
         deviceMediaItems,
         allFiles,
         confirmedTrackedBackupFiles,
-        _localMediaHashes
-    ) { devItems, cloudList, trackedList, hashMap ->
+        _localMediaHashes,
+        optimisticDeletionSets
+    ) { devItems, cloudList, trackedList, hashMap, (hiddenDev, hiddenCloud) ->
+        val visibleDev = if (hiddenDev.isEmpty()) devItems else devItems.filterNot { it.uniqueKey in hiddenDev }
+        val visibleCloud = if (hiddenCloud.isEmpty()) cloudList else cloudList.filterNot { it.internalId in hiddenCloud }
         UnifiedGalleryMerger.merge(
-            deviceItems = devItems,
-            cloudFiles = cloudList,
+            deviceItems = visibleDev,
+            cloudFiles = visibleCloud,
             trackedFiles = trackedList,
             localSha256ByKey = hashMap
         )
@@ -1508,24 +1519,54 @@ class VaultViewModel @Inject constructor(
         mediaId: String,
         scope: DeleteMediaScope
     ): Result<TrashRestoreSnapshot> {
+        val deviceKey = deviceMediaItems.value.firstOrNull { "local_${it.uniqueKey}" == mediaId }?.uniqueKey
+            ?: mediaId.removePrefix("local_").takeIf { mediaId.startsWith("local_") }
+        val reserved = deletionCoordinator.tryBeginTrash(
+            stableKeys = listOf(mediaId),
+            deviceKeys = if (scope != DeleteMediaScope.CLOUD_ONLY && !deviceKey.isNullOrBlank()) listOf(deviceKey) else emptyList()
+        )
+        if (reserved.isEmpty()) {
+            return Result.failure(IllegalStateException("Deletion already in progress for this item"))
+        }
         val result = mediaRepository.moveToTrash(mediaId, scope)
-        if (result.isSuccess && scope != DeleteMediaScope.CLOUD_ONLY) {
-            val deviceKey = deviceMediaItems.value.firstOrNull { "local_${it.uniqueKey}" == mediaId }?.uniqueKey
-                ?: mediaId.removePrefix("local_").takeIf { mediaId.startsWith("local_") }
-            if (!deviceKey.isNullOrBlank()) {
+        if (result.isSuccess) {
+            deletionCoordinator.markTrashed(
+                stableKeys = listOf(mediaId),
+                deviceKeys = if (scope != DeleteMediaScope.CLOUD_ONLY && !deviceKey.isNullOrBlank()) listOf(deviceKey) else emptyList()
+            )
+            if (scope != DeleteMediaScope.CLOUD_ONLY && !deviceKey.isNullOrBlank()) {
                 deviceMediaRepository.optimisticallyDeleteItems(listOf(deviceKey))
             }
+        } else {
+            deletionCoordinator.rollback(
+                stableKeys = listOf(mediaId),
+                deviceKeys = if (!deviceKey.isNullOrBlank()) listOf(deviceKey) else emptyList(),
+                markAsError = true
+            )
         }
         return result
     }
 
     suspend fun restoreMediaFromTrash(snapshot: TrashRestoreSnapshot): Result<Unit> {
+        val deviceKey = snapshot.mediaId.removePrefix("local_").takeIf { snapshot.mediaId.startsWith("local_") }
+        deletionCoordinator.markRestoring(
+            stableKeys = listOf(snapshot.mediaId),
+            deviceKeys = if (!deviceKey.isNullOrBlank()) listOf(deviceKey) else emptyList()
+        )
         val result = mediaRepository.restoreFromTrash(snapshot)
-        if (result.isSuccess && snapshot.scope != DeleteMediaScope.CLOUD_ONLY) {
-            val deviceKey = snapshot.mediaId.removePrefix("local_").takeIf { snapshot.mediaId.startsWith("local_") }
-            if (!deviceKey.isNullOrBlank()) {
+        if (result.isSuccess) {
+            deletionCoordinator.markNormal(
+                stableKeys = listOf(snapshot.mediaId),
+                deviceKeys = if (!deviceKey.isNullOrBlank()) listOf(deviceKey) else emptyList()
+            )
+            if (snapshot.scope != DeleteMediaScope.CLOUD_ONLY && !deviceKey.isNullOrBlank()) {
                 deviceMediaRepository.rollbackDeletedItems(listOf(deviceKey))
             }
+        } else {
+            deletionCoordinator.rollback(
+                stableKeys = listOf(snapshot.mediaId),
+                markAsError = true
+            )
         }
         return result
     }
@@ -1966,33 +2007,73 @@ class VaultViewModel @Inject constructor(
     }
 
     fun moveToRecycleBin(ids: List<String>) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return
+        val reserved = deletionCoordinator.tryBeginTrash(
+            stableKeys = distinctIds.map { "cloud_$it" },
+            cloudIds = distinctIds
+        )
+        if (reserved.isEmpty()) return
+        val reservedIds = reserved.map { it.removePrefix("cloud_") }
         viewModelScope.launch {
-            cloudOperationsRepository.moveToRecycleBin(ids)
+            cloudOperationsRepository.moveToRecycleBin(reservedIds)
                 .onSuccess { count ->
-                    _snackbarEvents.tryEmit("Moved $count item(s) to Recycle Bin")
+                    deletionCoordinator.markTrashed(
+                        stableKeys = reserved,
+                        cloudIds = reservedIds
+                    )
+                    val shownCount = if (count > 0) count else reservedIds.size
+                    _snackbarEvents.tryEmit("Moved $shownCount item(s) to Recycle Bin")
                 }
-                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Failed to move to Recycle Bin") }
+                .onFailure { err ->
+                    deletionCoordinator.rollback(
+                        stableKeys = reserved,
+                        cloudIds = reservedIds,
+                        markAsError = true
+                    )
+                    _snackbarEvents.tryEmit(err.message ?: "Failed to move to Recycle Bin")
+                }
         }
     }
 
     fun restoreFromRecycleBin(ids: List<String>) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return
+        val stableKeys = distinctIds.map { "cloud_$it" }
+        deletionCoordinator.markRestoring(stableKeys = stableKeys, cloudIds = distinctIds)
         viewModelScope.launch {
-            cloudOperationsRepository.restoreFromRecycleBin(ids)
+            cloudOperationsRepository.restoreFromRecycleBin(distinctIds)
                 .onSuccess { count ->
+                    deletionCoordinator.markNormal(stableKeys = stableKeys, cloudIds = distinctIds)
                     _snackbarEvents.tryEmit("Restored $count item(s)")
                 }
-                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Restore failed") }
+                .onFailure { err ->
+                    deletionCoordinator.rollback(stableKeys = stableKeys, markAsError = true)
+                    _snackbarEvents.tryEmit(err.message ?: "Restore failed")
+                }
         }
     }
 
     fun permanentlyDeleteFiles(ids: List<String>) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return
+        val reserved = deletionCoordinator.tryBeginTrash(
+            stableKeys = distinctIds.map { "perm_$it" },
+            cloudIds = distinctIds
+        )
+        if (reserved.isEmpty()) return
+        val reservedIds = reserved.map { it.removePrefix("perm_") }
         viewModelScope.launch {
-            cloudOperationsRepository.permanentlyDeleteFromRecycleBin(ids)
+            cloudOperationsRepository.permanentlyDeleteFromRecycleBin(reservedIds)
                 .onSuccess {
+                    deletionCoordinator.markTrashed(stableKeys = reserved, cloudIds = reservedIds)
                     refreshCacheSize()
-                    _snackbarEvents.tryEmit("Permanently deleted ${ids.size} item(s) from Telegram & device")
+                    _snackbarEvents.tryEmit("Permanently deleted ${reservedIds.size} item(s) from Telegram & device")
                 }
-                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Permanent delete failed") }
+                .onFailure { err ->
+                    deletionCoordinator.rollback(stableKeys = reserved, cloudIds = reservedIds, markAsError = true)
+                    _snackbarEvents.tryEmit(err.message ?: "Permanent delete failed")
+                }
         }
     }
 
@@ -3045,11 +3126,40 @@ class VaultViewModel @Inject constructor(
     }
 
     fun optimisticallyDeleteDeviceMedia(uniqueKeys: Collection<String>) {
-        deviceMediaRepository.optimisticallyDeleteItems(uniqueKeys)
+        val valid = uniqueKeys.filter(String::isNotBlank).distinct()
+        if (valid.isEmpty()) return
+        deletionCoordinator.hideOptimistically(deviceKeys = valid)
+        deviceMediaRepository.optimisticallyDeleteItems(valid)
+        deletionCoordinator.confirmDeviceKeysHiddenInRepo(valid)
     }
 
     fun rollbackDeletedDeviceMedia(uniqueKeys: Collection<String>) {
-        deviceMediaRepository.rollbackDeletedItems(uniqueKeys)
+        val valid = uniqueKeys.filter(String::isNotBlank).distinct()
+        if (valid.isEmpty()) return
+        deletionCoordinator.rollback(
+            stableKeys = valid.map { "local_$it" },
+            deviceKeys = valid
+        )
+        deviceMediaRepository.rollbackDeletedItems(valid)
+    }
+
+    fun optimisticallyHideCloudFiles(cloudIds: Collection<String>) {
+        val valid = cloudIds.filter(String::isNotBlank).distinct()
+        if (valid.isEmpty()) return
+        deletionCoordinator.hideOptimistically(cloudIds = valid)
+    }
+
+    fun rollbackHiddenCloudFiles(cloudIds: Collection<String>) {
+        val valid = cloudIds.filter(String::isNotBlank).distinct()
+        if (valid.isEmpty()) return
+        deletionCoordinator.rollback(
+            stableKeys = valid.map { "cloud_$it" },
+            cloudIds = valid
+        )
+    }
+
+    fun reportBrokenDeviceMediaUri(uriString: String) {
+        deviceMediaRepository.reportBrokenUri(uriString)
     }
 
     fun emitGalleryMessage(message: String) {

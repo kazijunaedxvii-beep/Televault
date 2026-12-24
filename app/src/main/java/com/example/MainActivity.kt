@@ -560,6 +560,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onDownloadSelectedGalleryItems = viewModel::downloadSelectedGalleryItems,
                                     onOptimisticallyDeleteDeviceItems = viewModel::optimisticallyDeleteDeviceMedia,
                                     onRollbackDeletedDeviceItems = viewModel::rollbackDeletedDeviceMedia,
+                                    onOptimisticallyHideCloudFiles = viewModel::optimisticallyHideCloudFiles,
+                                    onRollbackHiddenCloudFiles = viewModel::rollbackHiddenCloudFiles,
+                                    onReportBrokenDeviceUri = viewModel::reportBrokenDeviceMediaUri,
                                     onSyncCloudNow = viewModel::syncChannelHistory,
                                     newGalleryItemKeys = newGalleryItemKeys,
                                     onRetryGallerySync = viewModel::retryGallerySync,
@@ -684,6 +687,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onShareUnifiedItems = viewModel::shareUnifiedGalleryItems,
                                     onOptimisticallyDeleteDeviceItems = viewModel::optimisticallyDeleteDeviceMedia,
                                     onRollbackDeletedDeviceItems = viewModel::rollbackDeletedDeviceMedia,
+                                    onOptimisticallyHideCloudFiles = viewModel::optimisticallyHideCloudFiles,
+                                    onRollbackHiddenCloudFiles = viewModel::rollbackHiddenCloudFiles,
+                                    onReportBrokenDeviceUri = viewModel::reportBrokenDeviceMediaUri,
                                     onNotifyUser = viewModel::emitGalleryMessage,
                                     onBack = { navController.popBackStack() }
                                 )
@@ -1258,7 +1264,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         onBack = { navController.popBackStack() },
                                         onUploadToCloud = { uris -> viewModel.uploadUris(uris) },
                                         onShareItem = { item -> viewModel.shareDeviceMediaUris(listOf(item)) },
-                                        onMediaDeleted = viewModel::refreshDeviceGallery,
+                                        onMediaDeleted = {},
+                                        onOptimisticallyDeleteDeviceItem = { key -> viewModel.optimisticallyDeleteDeviceMedia(listOf(key)) },
+                                        onRollbackDeletedDeviceItem = { key -> viewModel.rollbackDeletedDeviceMedia(listOf(key)) },
                                         onNotifyUser = viewModel::emitGalleryMessage
                                     )
                                 }

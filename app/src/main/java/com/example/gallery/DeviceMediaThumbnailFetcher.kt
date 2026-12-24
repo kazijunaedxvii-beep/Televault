@@ -77,6 +77,9 @@ class DeviceMediaThumbnailFetcher(
     @OptIn(ExperimentalCoilApi::class)
     override suspend fun fetch(): FetchResult? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        if (isDeviceKeyDeletedGuard?.invoke(data.uniqueKey) == true) {
+            return@withContext null
+        }
 
         val diskKey = options.diskCacheKey
             ?: buildThumbnailCacheKey(
@@ -129,6 +132,11 @@ class DeviceMediaThumbnailFetcher(
                 runCatching { diskCache.remove(diskKey) }
             }
             if (cachedBitmap != null) {
+                if (isDeviceKeyDeletedGuard?.invoke(data.uniqueKey) == true) {
+                    if (!cachedBitmap.isRecycled) cachedBitmap.recycle()
+                    runCatching { diskCache.remove(diskKey) }
+                    return@withContext null
+                }
                 return@withContext DrawableResult(
                     drawable = BitmapDrawable(context.resources, cachedBitmap),
                     isSampled = true,
@@ -139,8 +147,9 @@ class DeviceMediaThumbnailFetcher(
 
         currentCoroutineContext().ensureActive()
 
-        val uri = Uri.parse(data.contentUriString)
+        val uri = runCatching { Uri.parse(data.contentUriString) }.getOrNull() ?: return@withContext null
         val cancellationSignal = CancellationSignal()
+        registerActiveSignal(data.uniqueKey, cancellationSignal)
         val job = currentCoroutineContext().job
         val completionHandle = job.invokeOnCompletion { cause ->
             if (cause != null) {
@@ -149,7 +158,7 @@ class DeviceMediaThumbnailFetcher(
         }
         try {
             val rawBitmap = loadThumbnailBitmap(uri, cancellationSignal) ?: return@withContext null
-            if (cancellationSignal.isCanceled) {
+            if (cancellationSignal.isCanceled || isDeviceKeyDeletedGuard?.invoke(data.uniqueKey) == true) {
                 if (!rawBitmap.isRecycled) rawBitmap.recycle()
                 return@withContext null
             }
@@ -160,7 +169,7 @@ class DeviceMediaThumbnailFetcher(
             // 2. Persist compact thumbnail in Coil's bounded disk cache asynchronously
             // so the visible tile renders immediately without waiting for JPEG compression + commit.
             if (options.diskCachePolicy.writeEnabled && diskCache != null && !sizedBitmap.isRecycled) {
-                enqueueBackgroundDiskWrite(diskCache, diskKey, sizedBitmap)
+                enqueueBackgroundDiskWrite(diskCache, diskKey, data.uniqueKey, sizedBitmap)
             }
 
             DrawableResult(
@@ -169,6 +178,7 @@ class DeviceMediaThumbnailFetcher(
                 dataSource = DataSource.DISK
             )
         } finally {
+            unregisterActiveSignal(data.uniqueKey, cancellationSignal)
             completionHandle.dispose()
         }
     }
@@ -186,7 +196,37 @@ class DeviceMediaThumbnailFetcher(
         private const val MAX_URI_HASH_CACHE = 65_536
 
         private val knownDiskKeysByUniqueKey = BoundedLruCache<String, KnownThumbEntry>(MAX_KNOWN_THUMB_KEYS)
+        private val allKnownDiskKeysByUniqueKey = ConcurrentHashMap<String, MutableSet<String>>()
+        private val activeSignalsByUniqueKey = ConcurrentHashMap<String, MutableSet<CancellationSignal>>()
         private val uriHashCache = BoundedLruCache<String, String>(MAX_URI_HASH_CACHE)
+
+        @Volatile
+        var isDeviceKeyDeletedGuard: ((String) -> Boolean)? = null
+
+        private fun registerActiveSignal(uniqueKey: String, signal: CancellationSignal) {
+            if (uniqueKey.isBlank()) return
+            activeSignalsByUniqueKey.getOrPut(uniqueKey) { ConcurrentHashMap.newKeySet() }.add(signal)
+        }
+
+        internal fun registerActiveSignalForTest(uniqueKey: String, signal: CancellationSignal) {
+            registerActiveSignal(uniqueKey, signal)
+        }
+
+        private fun unregisterActiveSignal(uniqueKey: String, signal: CancellationSignal) {
+            val set = activeSignalsByUniqueKey[uniqueKey] ?: return
+            set.remove(signal)
+            if (set.isEmpty()) {
+                activeSignalsByUniqueKey.remove(uniqueKey, set)
+            }
+        }
+
+        fun cancelActiveRequestsFor(uniqueKey: String) {
+            if (uniqueKey.isBlank()) return
+            val set = activeSignalsByUniqueKey.remove(uniqueKey) ?: return
+            for (signal in set) {
+                runCatching { signal.cancel() }
+            }
+        }
 
         internal fun normalizeVolume(volumeName: String?): String =
             volumeName?.takeIf { it.isNotBlank() }?.lowercase() ?: "ext"
@@ -236,6 +276,10 @@ class DeviceMediaThumbnailFetcher(
                     contentUriHash = stableUriHash(contentUriString)
                 )
             )
+            if (allKnownDiskKeysByUniqueKey.size > MAX_KNOWN_THUMB_KEYS) {
+                allKnownDiskKeysByUniqueKey.clear()
+            }
+            allKnownDiskKeysByUniqueKey.getOrPut(uniqueKey) { ConcurrentHashMap.newKeySet() }.add(diskKey)
         }
 
         /**
@@ -310,6 +354,7 @@ class DeviceMediaThumbnailFetcher(
         fun trimMemory(aggressive: Boolean) {
             if (aggressive) {
                 knownDiskKeysByUniqueKey.clear()
+                allKnownDiskKeysByUniqueKey.clear()
                 uriHashCache.clear()
             } else {
                 knownDiskKeysByUniqueKey.trimToSize(MAX_KNOWN_THUMB_KEYS / 2)
@@ -319,6 +364,7 @@ class DeviceMediaThumbnailFetcher(
 
         fun clearInMemoryCaches() {
             knownDiskKeysByUniqueKey.clear()
+            allKnownDiskKeysByUniqueKey.clear()
             uriHashCache.clear()
         }
 
@@ -329,23 +375,61 @@ class DeviceMediaThumbnailFetcher(
             oldUriString: String? = null
         ) {
             if (uniqueKey.isBlank()) return
+            // Immediately cancel any active thumbnail decode for the deleted/changed item.
+            cancelActiveRequestsFor(uniqueKey)
             val imageLoader = coil.Coil.imageLoader(context)
             val memCache = imageLoader.memoryCache
             val diskCache = imageLoader.diskCache
-            val previousEntry = knownDiskKeysByUniqueKey.remove(uniqueKey)
-            if (previousEntry != null) {
-                runCatching { diskCache?.remove(previousEntry.diskKey) }
-                runCatching { memCache?.remove(coil.memory.MemoryCache.Key(previousEntry.diskKey)) }
-            }
+            val keysToEvict = LinkedHashSet<String>()
+            knownDiskKeysByUniqueKey.remove(uniqueKey)?.let { keysToEvict.add(it.diskKey) }
+            allKnownDiskKeysByUniqueKey.remove(uniqueKey)?.let { keysToEvict.addAll(it) }
             if (memCache != null) {
-                val prefixes = listOf("mediastore_thumb_${uniqueKey}_", "device_gallery_${uniqueKey}_", "dev_photo_${uniqueKey}_")
+                val prefixes = listOf(
+                    "mediastore_thumb_${uniqueKey}_",
+                    "device_gallery_${uniqueKey}_",
+                    "dev_photo_${uniqueKey}_"
+                )
                 val oldHashToken = oldUriString?.takeIf { it.isNotBlank() }?.let(::stableUriHash)
                 for (key in memCache.keys.toList()) {
                     val raw = key.key
                     if (prefixes.any { raw.startsWith(it) } && (oldHashToken == null || raw.contains(oldHashToken) || !raw.startsWith("dev_photo_"))) {
-                        memCache.remove(key)
+                        keysToEvict.add(raw)
+                        runCatching { memCache.remove(key) }
                     }
                 }
+            }
+            for (diskKey in keysToEvict) {
+                runCatching { diskCache?.remove(diskKey) }
+                runCatching { memCache?.remove(coil.memory.MemoryCache.Key(diskKey)) }
+            }
+        }
+
+        @OptIn(ExperimentalCoilApi::class)
+        fun invalidateCloudThumbnailsFor(
+            context: Context,
+            internalId: String,
+            candidatePaths: Collection<String?> = emptyList()
+        ) {
+            candidatePaths.forEach { com.example.core.util.VerifiedMediaPathCache.invalidate(it) }
+            if (internalId.isBlank()) return
+            val imageLoader = runCatching { coil.Coil.imageLoader(context) }.getOrNull() ?: return
+            val memCache = imageLoader.memoryCache
+            val diskCache = imageLoader.diskCache
+            val pathTokens = candidatePaths.filterNotNull().filter(String::isNotBlank)
+            val matchedKeys = LinkedHashSet<String>()
+            if (memCache != null) {
+                for (key in memCache.keys.toList()) {
+                    val raw = key.key
+                    val matchesId = raw.contains(internalId)
+                    val matchesPath = pathTokens.any { raw.contains(it) }
+                    if (matchesId || matchesPath) {
+                        matchedKeys.add(raw)
+                        runCatching { memCache.remove(key) }
+                    }
+                }
+            }
+            for (k in matchedKeys) {
+                runCatching { diskCache?.remove(k) }
             }
         }
 
@@ -424,8 +508,13 @@ class DeviceMediaThumbnailFetcher(
         private val pendingDiskWrites = ConcurrentHashMap.newKeySet<String>()
 
         @OptIn(ExperimentalCoilApi::class)
-        private fun enqueueBackgroundDiskWrite(diskCache: DiskCache, diskKey: String, bitmap: Bitmap) {
-            if (bitmap.isRecycled || pendingDiskWrites.size > 256 || !pendingDiskWrites.add(diskKey)) return
+        private fun enqueueBackgroundDiskWrite(
+            diskCache: DiskCache,
+            diskKey: String,
+            uniqueKey: String,
+            bitmap: Bitmap
+        ) {
+            if (bitmap.isRecycled || isDeviceKeyDeletedGuard?.invoke(uniqueKey) == true || pendingDiskWrites.size > 256 || !pendingDiskWrites.add(diskKey)) return
             val snapshotCopy = runCatching {
                 val cfg = if (bitmap.hasAlpha()) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
                 bitmap.copy(cfg, false)
@@ -436,7 +525,7 @@ class DeviceMediaThumbnailFetcher(
             }
             diskWriteScope.launch {
                 try {
-                    if (snapshotCopy.isRecycled) return@launch
+                    if (snapshotCopy.isRecycled || isDeviceKeyDeletedGuard?.invoke(uniqueKey) == true) return@launch
                     val editor = runCatching { diskCache.openEditor(diskKey) }.getOrNull() ?: return@launch
                     var committed = false
                     try {
@@ -451,7 +540,7 @@ class DeviceMediaThumbnailFetcher(
                             compressOk = runCatching { snapshotCopy.compress(format, 82, out) }.getOrDefault(false)
                             out.flush()
                         }
-                        if (compressOk && outFile.exists() && outFile.length() > 0L) {
+                        if (compressOk && outFile.exists() && outFile.length() > 0L && isDeviceKeyDeletedGuard?.invoke(uniqueKey) != true) {
                             editor.commit()
                             committed = true
                         }

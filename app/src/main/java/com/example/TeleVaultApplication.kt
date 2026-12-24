@@ -50,6 +50,9 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
     lateinit var storageRepository: StorageRepository
 
     @Inject
+    lateinit var cloudOperationsRepository: com.example.storage.CloudOperationsRepository
+
+    @Inject
     lateinit var deviceMediaRepository: DeviceMediaRepository
 
     @Inject
@@ -63,6 +66,7 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
     override fun onCreate() {
         super.onCreate()
         deviceMediaRepository.attachRoomCache(mediaItemDao)
+        cloudOperationsRepository.attachMediaItemDao(mediaItemDao)
         deviceMediaRepository.ensureObserving()
         backupFolderMonitor.startObserving()
         appScope.launch {

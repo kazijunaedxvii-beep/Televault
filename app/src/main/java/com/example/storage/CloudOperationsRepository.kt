@@ -19,16 +19,20 @@ import com.example.database.TransferStatus
 import com.example.search.ContentIndexer
 import com.example.telegram.TdLibGateway
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import android.util.Log
+import com.example.core.util.VerifiedMediaPathCache
+import com.example.database.MediaItemDao
+import com.example.gallery.DeviceMediaThumbnailFetcher
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -55,6 +59,14 @@ class CloudOperationsRepository @Inject constructor(
     private val tombstoneStore: DeletedMediaTombstoneStore
 ) {
     private val scanUploadTempDir by lazy { File(context.cacheDir, "tdlib_upload_tmp").apply { mkdirs() } }
+    private val captionSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val captionSyncSemaphore = Semaphore(4)
+    @Volatile
+    private var attachedMediaItemDao: MediaItemDao? = null
+
+    fun attachMediaItemDao(dao: MediaItemDao) {
+        attachedMediaItemDao = dao
+    }
 
     fun observeFavoriteFiles(): Flow<List<CloudFileEntity>> =
         settingsRepository.settingsFlow.flatMapLatest { settings ->
@@ -102,8 +114,10 @@ class CloudOperationsRepository @Inject constructor(
 
     suspend fun moveToRecycleBin(ids: List<String>): Result<Int> = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext Result.success(0)
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return@withContext Result.success(0)
         val now = System.currentTimeMillis()
-        val entities = ids.chunked(500).flatMap { cloudFileDao.getFilesByIds(it) }
+        val entities = distinctIds.chunked(500).flatMap { cloudFileDao.getFilesByIds(it) }
         val toUpdate = mutableListOf<CloudFileEntity>()
         val deletedPairs = mutableListOf<Pair<Long, Long>>()
         for (file in entities) {
@@ -113,22 +127,41 @@ class CloudOperationsRepository @Inject constructor(
             if (!file.isDeleted) {
                 toUpdate.add(file.copy(isDeleted = true, deletedAt = now))
             }
+            // Cancel any pending cloud download and evict thumbnail/path caches immediately
+            runCatching { storageRepository.cancelActiveDownload(file.internalId) }
+            DeviceMediaThumbnailFetcher.invalidateCloudThumbnailsFor(
+                context = context,
+                internalId = file.internalId,
+                candidatePaths = listOf(file.thumbnailLocalPath, file.localCachedPath)
+            )
         }
         if (toUpdate.isNotEmpty()) {
             cloudFileDao.upsertAll(toUpdate)
         }
-        tombstoneStore.markCloudDeleted(internalIds = ids, channelMessagePairs = deletedPairs)
+        tombstoneStore.markCloudDeleted(internalIds = distinctIds, channelMessagePairs = deletedPairs)
+        attachedMediaItemDao?.let { dao ->
+            runCatching {
+                distinctIds.chunked(200).forEach { chunk ->
+                    dao.trashByCloudIds(chunk, now, "CLOUD_ONLY")
+                }
+            }.onFailure { err ->
+                Log.w("CloudOpsRepo", "Failed to mirror Recycle Bin trash to media_items", err)
+            }
+        }
 
         if (toUpdate.isNotEmpty()) {
-            val sem = Semaphore(4)
-            coroutineScope {
-                toUpdate.map { updated ->
-                    async {
-                        sem.withPermit {
+            val snapshot = toUpdate.toList()
+            captionSyncScope.launch {
+                for (updated in snapshot) {
+                    launch {
+                        captionSyncSemaphore.withPermit {
                             runCatching { storageRepository.syncFileCaptionToTelegram(updated) }
+                                .onFailure { err ->
+                                    Log.w("CloudOpsRepo", "Deferred trash caption sync failed for ${updated.internalId}", err)
+                                }
                         }
                     }
-                }.awaitAll()
+                }
             }
         }
         Result.success(toUpdate.size)
@@ -136,7 +169,9 @@ class CloudOperationsRepository @Inject constructor(
 
     suspend fun restoreFromRecycleBin(ids: List<String>): Result<Int> = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext Result.success(0)
-        val entities = ids.chunked(500).flatMap { cloudFileDao.getFilesByIds(it) }
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return@withContext Result.success(0)
+        val entities = distinctIds.chunked(500).flatMap { cloudFileDao.getFilesByIds(it) }
         val toRestore = mutableListOf<CloudFileEntity>()
         val restoredPairs = mutableListOf<Pair<Long, Long>>()
         for (file in entities) {
@@ -150,18 +185,31 @@ class CloudOperationsRepository @Inject constructor(
         if (toRestore.isNotEmpty()) {
             cloudFileDao.upsertAll(toRestore)
         }
-        tombstoneStore.unmarkCloudDeleted(internalIds = ids, channelMessagePairs = restoredPairs)
+        tombstoneStore.unmarkCloudDeleted(internalIds = distinctIds, channelMessagePairs = restoredPairs)
+        attachedMediaItemDao?.let { dao ->
+            val now = System.currentTimeMillis()
+            runCatching {
+                distinctIds.chunked(200).forEach { chunk ->
+                    dao.restoreByCloudIds(chunk, now)
+                }
+            }.onFailure { err ->
+                Log.w("CloudOpsRepo", "Failed to mirror Recycle Bin restore to media_items", err)
+            }
+        }
 
         if (toRestore.isNotEmpty()) {
-            val sem = Semaphore(4)
-            coroutineScope {
-                toRestore.map { updated ->
-                    async {
-                        sem.withPermit {
+            val snapshot = toRestore.toList()
+            captionSyncScope.launch {
+                for (updated in snapshot) {
+                    launch {
+                        captionSyncSemaphore.withPermit {
                             runCatching { storageRepository.syncFileCaptionToTelegram(updated) }
+                                .onFailure { err ->
+                                    Log.w("CloudOpsRepo", "Deferred restore caption sync failed for ${updated.internalId}", err)
+                                }
                         }
                     }
-                }.awaitAll()
+                }
             }
         }
         Result.success(toRestore.size)
@@ -279,12 +327,18 @@ class CloudOperationsRepository @Inject constructor(
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
         var freed = 0L
         file.localCachedPath?.let { path ->
+            VerifiedMediaPathCache.invalidate(path)
             val f = File(path)
             if (f.exists()) {
                 freed = f.length()
                 f.delete()
             }
         }
+        DeviceMediaThumbnailFetcher.invalidateCloudThumbnailsFor(
+            context = context,
+            internalId = internalId,
+            candidatePaths = listOf(file.localCachedPath)
+        )
         cloudFileDao.updateLocalCachePath(internalId, null, null)
         cloudFileDao.setOfflinePinned(internalId, false)
         Result.success(freed)

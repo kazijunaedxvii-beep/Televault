@@ -579,6 +579,30 @@ interface MediaItemDao {
     @Query("UPDATE media_items SET trashedAt = NULL, trashedScope = NULL, updatedAt = :now WHERE id = :id")
     suspend fun restoreFromTrash(id: String, now: Long = System.currentTimeMillis())
 
+    @Query("UPDATE media_items SET trashedAt = :trashedAt, trashedScope = :scope, updatedAt = :trashedAt WHERE deviceUniqueKey IN (:deviceKeys) AND (cloudInternalId IS NULL OR cloudInternalId = '')")
+    suspend fun trashByDeviceKeys(deviceKeys: List<String>, trashedAt: Long, scope: String)
+
+    @Query("UPDATE media_items SET trashedAt = NULL, trashedScope = NULL, updatedAt = :now WHERE deviceUniqueKey IN (:deviceKeys)")
+    suspend fun restoreByDeviceKeys(deviceKeys: List<String>, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE media_items SET localUri = NULL, deviceUniqueKey = NULL, updatedAt = :now WHERE id = :id")
+    suspend fun detachDeviceCopyById(id: String, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE media_items SET trashedAt = :trashedAt, trashedScope = :scope, updatedAt = :trashedAt WHERE cloudInternalId IN (:cloudIds)")
+    suspend fun trashByCloudIds(cloudIds: List<String>, trashedAt: Long, scope: String)
+
+    @Query("UPDATE media_items SET trashedAt = NULL, trashedScope = NULL, updatedAt = :now WHERE cloudInternalId IN (:cloudIds)")
+    suspend fun restoreByCloudIds(cloudIds: List<String>, now: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM media_items WHERE deviceUniqueKey IN (:deviceKeys) AND (cloudInternalId IS NULL OR cloudInternalId = '')")
+    suspend fun deleteLocalOnlyByDeviceKeys(deviceKeys: List<String>)
+
+    @Query("UPDATE media_items SET localUri = NULL, deviceUniqueKey = NULL, updatedAt = :now WHERE deviceUniqueKey IN (:deviceKeys) AND cloudInternalId IS NOT NULL AND cloudInternalId != ''")
+    suspend fun detachDeviceCopyByDeviceKeys(deviceKeys: List<String>, now: Long = System.currentTimeMillis())
+
+    @Query("SELECT deviceUniqueKey FROM media_items WHERE trashedAt IS NULL AND isVaultLocked = 0 AND deviceUniqueKey IS NOT NULL")
+    suspend fun getActiveDeviceKeys(): List<String>
+
     @Query("DELETE FROM media_items WHERE trashedAt IS NOT NULL AND trashedAt < :cutoffMs")
     suspend fun purgeExpiredTrash(cutoffMs: Long): Int
 

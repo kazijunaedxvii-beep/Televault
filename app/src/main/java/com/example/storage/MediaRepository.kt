@@ -555,11 +555,27 @@ class MediaRepository @Inject constructor(
         }
 
         if (scope == DeleteMediaScope.DEVICE_ONLY && current.cloudInternalId != null) {
-            // Kept in cloud, only device copy is being removed -> clear localUri and remain visible as cloud-only
-            mediaItemDao.updateLocalUri(mediaId, null)
+            // Kept in cloud, only device copy is being removed -> clear localUri and deviceUniqueKey so it stays active as cloud-only
+            mediaItemDao.detachDeviceCopyById(mediaId, now)
             cloudOperationsRepository.removeLocalCopyOnly(current.cloudInternalId)
         } else {
             mediaItemDao.moveToTrash(mediaId, now, scope.name)
+        }
+
+        current.deviceUniqueKey?.takeIf { it.isNotBlank() }?.let { devKey ->
+            com.example.gallery.DeviceMediaThumbnailFetcher.invalidateThumbnailsFor(
+                context = context,
+                uniqueKey = devKey,
+                oldUriString = current.localUri
+            )
+        }
+        if (scope != DeleteMediaScope.DEVICE_ONLY) {
+            current.cloudInternalId?.takeIf { it.isNotBlank() }?.let { cloudId ->
+                com.example.gallery.DeviceMediaThumbnailFetcher.invalidateCloudThumbnailsFor(
+                    context = context,
+                    internalId = cloudId
+                )
+            }
         }
 
         Result.success(
