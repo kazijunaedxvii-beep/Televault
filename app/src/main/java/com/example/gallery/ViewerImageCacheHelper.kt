@@ -352,6 +352,26 @@ object ViewerImageCacheHelper {
  */
 object ViewerPaginationHelper {
 
+    /**
+     * Dynamically adjusts preload distance based on runtime available memory and image dimensions
+     * to prevent memory pressure or OOM during swiping.
+     */
+    fun computeAdaptivePreloadRadius(
+        context: Context? = null,
+        targetPx: Int = 1440
+    ): Int {
+        val runtime = Runtime.getRuntime()
+        val maxMem = runtime.maxMemory()
+        val totalMem = runtime.totalMemory()
+        val freeMem = runtime.freeMemory()
+        val availableMemBytes = maxMem - (totalMem - freeMem)
+        return if (availableMemBytes < 64L * 1024L * 1024L || targetPx >= 2048) {
+            1
+        } else {
+            2
+        }
+    }
+
     fun computePreloadIndices(
         currentPage: Int,
         totalCount: Int,

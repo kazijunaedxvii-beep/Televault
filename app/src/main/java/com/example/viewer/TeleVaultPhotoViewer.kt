@@ -206,6 +206,21 @@ fun TeleVaultPhotoViewer(
             }
             committedMediaId = desiredId
             hasAlignedInitialPage = true
+        } else if (hasAlignedInitialPage && pagerPhotos.isNotEmpty()) {
+            val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
+            val neighbor = pagerPhotos.getOrNull(fallbackIdx)
+            if (neighbor != null) {
+                committedMediaId = neighbor.id
+                if (pagerState.currentPage != fallbackIdx) {
+                    isProgrammaticScroll = true
+                    try {
+                        pagerState.scrollToPage(fallbackIdx)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
+                }
+                onActivePhotoChanged(neighbor)
+            }
         } else if (!hasAlignedInitialPage) {
             hasAlignedInitialPage = true
         }
@@ -327,10 +342,11 @@ fun TeleVaultPhotoViewer(
         if (!hasAlignedInitialPage || pagerPhotos.isEmpty()) return@LaunchedEffect
         val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(viewerContainerW, viewerContainerH)
         val currentIdx = pagerState.currentPage
+        val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, baseTargetPx)
         val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
             currentPage = currentIdx,
             totalCount = pagerPhotos.size,
-            radius = 2
+            radius = preloadRadius
         )
         val desiredIds = desiredIndices.map { pagerPhotos[it].id }.toSet()
 

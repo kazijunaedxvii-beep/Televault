@@ -207,13 +207,18 @@ class AppSettingsRepository @Inject constructor(
         context.dataStore.edit { it[Keys.LAST_SYNC_TIMESTAMP] = timestamp }
     }
 
-    suspend fun setLastSyncCursor(channelId: Long, latestMessageId: Long, timestamp: Long) {
+    suspend fun setLastSyncCursor(
+        channelId: Long,
+        latestMessageId: Long,
+        timestamp: Long,
+        forceLatest: Boolean = false
+    ) {
         context.dataStore.edit { prefs ->
             prefs[Keys.LAST_SYNC_TIMESTAMP] = timestamp
-            if (latestMessageId > 0L) {
+            if (latestMessageId >= 0L) {
                 val prevChannel = prefs[Keys.LAST_SYNCED_CHANNEL_ID]
                 val prevMsg = prefs[Keys.LAST_SYNCED_MESSAGE_ID] ?: 0L
-                val nextMsg = if (prevChannel == channelId) maxOf(prevMsg, latestMessageId) else latestMessageId
+                val nextMsg = if (!forceLatest && prevChannel == channelId) maxOf(prevMsg, latestMessageId) else latestMessageId
                 prefs[Keys.LAST_SYNCED_CHANNEL_ID] = channelId
                 prefs[Keys.LAST_SYNCED_MESSAGE_ID] = nextMsg
             }

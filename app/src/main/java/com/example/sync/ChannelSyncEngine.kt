@@ -234,12 +234,14 @@ class ChannelSyncEngine @Inject constructor(
     private val tombstoneStore: DeletedMediaTombstoneStore
 ) {
     private val syncMutex = Mutex()
+    private val syncRequestVersion = java.util.concurrent.atomic.AtomicLong(0L)
     private val _syncState = MutableStateFlow(SyncProgressState())
     val syncState: StateFlow<SyncProgressState> = _syncState.asStateFlow()
 
     suspend fun reconstructFromChannelHistory(channelIdOverride: Long? = null): Result<SyncProgressState> =
         syncMutex.withLock {
             withContext(Dispatchers.IO) {
+                val syncVersion = syncRequestVersion.incrementAndGet()
                 val channelId = channelIdOverride ?: settingsRepository.getSnapshot().selectedChannelId
                     ?: return@withContext Result.failure(IllegalStateException("No Telegram storage channel selected."))
 
@@ -271,7 +273,8 @@ class ChannelSyncEngine @Inject constructor(
                 if (duplicateOldIds.isNotEmpty()) {
                     cloudFileDao.deleteByIds(duplicateOldIds)
                 }
-                val existingByInternalId = existingByMessageId.values.associateByTo(mutableMapOf()) { it.internalId }
+                val persistedByInternalId = existingByMessageId.values.associateByTo(mutableMapOf()) { it.internalId }
+                val latestScannedByInternalId = existingByMessageId.values.associateByTo(mutableMapOf()) { it.internalId }
                 val existingFoldersById = virtualFolderDao.getAllFolders().associateByTo(mutableMapOf()) { it.folderId }
                 val existingAlbumsById = photoAlbumDao.getAllAlbums().associateByTo(mutableMapOf()) { it.albumId }
 
@@ -285,6 +288,7 @@ class ChannelSyncEngine @Inject constructor(
                 var totalScanned = 0
                 var maxSeenMessageId = 0L
                 var knownTotalMessages: Int? = null
+                var reachedHistoryEnd = false
                 val seenMessageIds = mutableSetOf<Long>()
 
                 tdLibGateway.openChat(channelId)
@@ -315,6 +319,7 @@ class ChannelSyncEngine @Inject constructor(
                                 knownTotalMessages = maxOf(knownTotalMessages ?: 0, page.totalCount)
                             }
                             if (page.rawCount == 0) {
+                                reachedHistoryEnd = true
                                 break
                             }
 
@@ -330,6 +335,7 @@ class ChannelSyncEngine @Inject constructor(
                                     )
                                 }
                             } else {
+                                reachedHistoryEnd = true
                                 null
                             }
 
@@ -387,24 +393,25 @@ class ChannelSyncEngine @Inject constructor(
                                     channelId = channelId,
                                     existing = existingByMessageId[msg.messageId]
                                         ?: CloudMetadataCodec.decodeFileCaption(msg.caption)?.internalId?.let { candidateId ->
-                                            existingByInternalId[candidateId]?.takeIf {
+                                            latestScannedByInternalId[candidateId]?.takeIf {
                                                 it.telegramChannelId == channelId && it.telegramMessageId == msg.messageId
                                             }
                                         },
-                                    existingByInternalId = existingByInternalId,
+                                    existingByInternalId = latestScannedByInternalId,
                                     batchIdOwners = batchIdOwners
                                 ) ?: continue
 
                                 batchIdOwners[entity.internalId] = channelId to msg.messageId
                                 recoveredFiles.add(entity)
                                 pageBatchEntities.add(entity)
+                                latestScannedByInternalId[entity.internalId] = entity
                             }
 
                             // Progressive batch emit: write changed items from this batch immediately so UI shows files right away
-                            val changedBatch = pageBatchEntities.filter { existingByInternalId[it.internalId] != it }
+                            val changedBatch = pageBatchEntities.filter { persistedByInternalId[it.internalId] != it }
                             if (changedBatch.isNotEmpty()) {
                                 cloudFileDao.upsertAll(changedBatch)
-                                changedBatch.forEach { existingByInternalId[it.internalId] = it }
+                                changedBatch.forEach { persistedByInternalId[it.internalId] = it }
                             }
 
                             val (processed, total) = SyncProgressHelper.computeProgressCounts(
@@ -489,28 +496,42 @@ class ChannelSyncEngine @Inject constructor(
                     latestFolders = inferredById.values.toList()
                 }
 
+                if (syncVersion != syncRequestVersion.get()) {
+                    return@withContext Result.failure(CancellationException("Full sync superseded by newer sync request"))
+                }
+
                 // Resolve multi-device conflicts cleanly without losing any version
                 val resolvedFiles = SyncConflictResolver.resolvePathConflicts(recoveredFiles)
                 val conflictsCount = resolvedFiles.count { !it.conflictNote.isNullOrBlank() }
 
                 val recoveredIds = resolvedFiles.map { it.internalId }.toSet()
-                val deletedRemotelyIds = existingByMessageId.values
-                    .filter { it.internalId !in recoveredIds }
-                    .map { it.internalId }
-                if (deletedRemotelyIds.isNotEmpty()) {
-                    cloudFileDao.deleteByIds(deletedRemotelyIds)
-                    backupTrackedFileDao.clearCloudLinksForDeleted(deletedRemotelyIds)
+                // Never delete cached files simply because a partial API response does not contain them.
+                // Only remove files when deletion is explicitly confirmed by remote source.
+                val unrecoveredCandidates = existingByMessageId.values.filter { it.internalId !in recoveredIds }
+                val explicitlyDeletedIds = mutableListOf<String>()
+                if (unrecoveredCandidates.isNotEmpty() && reachedHistoryEnd) {
+                    for (candidate in unrecoveredCandidates) {
+                        if (isRemoteDeletionExplicitlyConfirmed(channelId, candidate)) {
+                            explicitlyDeletedIds.add(candidate.internalId)
+                        }
+                    }
                 }
-                val finalDiffs = resolvedFiles.filter { existingByInternalId[it.internalId] != it }
+                if (explicitlyDeletedIds.isNotEmpty()) {
+                    cloudFileDao.deleteByIds(explicitlyDeletedIds)
+                    backupTrackedFileDao.clearCloudLinksForDeleted(explicitlyDeletedIds)
+                }
+                val finalDiffs = resolvedFiles.filter { persistedByInternalId[it.internalId] != it }
                 if (finalDiffs.isNotEmpty()) {
                     cloudFileDao.upsertAll(finalDiffs)
+                    finalDiffs.forEach { persistedByInternalId[it.internalId] = it }
                 }
 
                 val nowMs = System.currentTimeMillis()
                 settingsRepository.setLastSyncCursor(
                     channelId = channelId,
                     latestMessageId = maxSeenMessageId,
-                    timestamp = nowMs
+                    timestamp = nowMs,
+                    forceLatest = true
                 )
 
                 val finalState = SyncProgressState(
@@ -535,7 +556,8 @@ class ChannelSyncEngine @Inject constructor(
         _syncState.value = SyncProgressState()
     }
 
-    private fun isLikelyOfflineError(err: Throwable): Boolean {
+    fun isLikelyOfflineError(err: Throwable?): Boolean {
+        if (err == null) return false
         val msg = err.message?.lowercase().orEmpty()
         return msg.contains("network") ||
             msg.contains("offline") ||
@@ -545,6 +567,22 @@ class ChannelSyncEngine @Inject constructor(
             msg.contains("unreachable") ||
             msg.contains("connection") ||
             msg.contains("no internet")
+    }
+
+    private suspend fun isRemoteDeletionExplicitlyConfirmed(channelId: Long, file: CloudFileEntity): Boolean {
+        if (tombstoneStore.isCloudDeleted(file.internalId, channelId, file.telegramMessageId)) {
+            return true
+        }
+        if (file.telegramMessageId <= 0L) {
+            return false
+        }
+        val check = tdLibGateway.getMessageFresh(channelId, file.telegramMessageId)
+        val err = check.exceptionOrNull()
+        if (err != null) {
+            val errStr = err.message.orEmpty().lowercase()
+            return errStr.contains("not found") || errStr.contains("deleted") || errStr.contains("404")
+        }
+        return check.getOrNull() == null
     }
 
     /**
@@ -568,6 +606,7 @@ class ChannelSyncEngine @Inject constructor(
      */
     suspend fun syncIncremental(): Result<SyncProgressState> = syncMutex.withLock {
         withContext(Dispatchers.IO) {
+            val syncVersion = syncRequestVersion.incrementAndGet()
             val snap = settingsRepository.getSnapshot()
             val channelId = snap.selectedChannelId
                 ?: return@withContext Result.success(_syncState.value)
@@ -584,7 +623,8 @@ class ChannelSyncEngine @Inject constructor(
 
             val existing = cloudFileDao.getAllFilesForChannel(channelId)
             val existingByMsg = existing.associateBy { it.telegramMessageId }
-            val existingById = existing.associateByTo(mutableMapOf()) { it.internalId }
+            val persistedById = existing.associateByTo(mutableMapOf()) { it.internalId }
+            val latestScannedById = existing.associateByTo(mutableMapOf()) { it.internalId }
             val deltaCutoffMsgId = SyncProgressHelper.computeDeltaCutoffMessageId(
                 dbMaxMessageId = cloudFileDao.getMaxMessageIdForChannel(channelId)
                     ?: existing.maxOfOrNull { it.telegramMessageId },
@@ -602,6 +642,7 @@ class ChannelSyncEngine @Inject constructor(
             var maxSeenMessageId = deltaCutoffMsgId
             var knownReportedTotal: Int? = null
             var anyBatchWritten = false
+            var lastPageReachedOverlap = false
 
             for (pageIdx in 0 until INCREMENTAL_MAX_PAGES) {
                 val page = tdLibGateway.getChatHistoryPage(
@@ -659,7 +700,7 @@ class ChannelSyncEngine @Inject constructor(
                         msg = msg,
                         channelId = channelId,
                         existing = prev,
-                        existingByInternalId = existingById,
+                        existingByInternalId = latestScannedById,
                         batchIdOwners = batchIdOwners
                     ) ?: continue
 
@@ -669,16 +710,14 @@ class ChannelSyncEngine @Inject constructor(
                     batchIdOwners[entity.internalId] = channelId to msg.messageId
                     merged.add(entity)
                     pageEntities.add(entity)
+                    latestScannedById[entity.internalId] = entity
                 }
 
                 // Progressive UI emission: emit changed items from this page immediately
-                val batchChanged = SyncConflictResolver.computeChangedEntities(
-                    existing = existingById.values.toList(),
-                    merged = pageEntities
-                )
+                val batchChanged = pageEntities.filter { persistedById[it.internalId] != it }
                 if (batchChanged.isNotEmpty()) {
                     cloudFileDao.upsertAll(batchChanged)
-                    batchChanged.forEach { existingById[it.internalId] = it }
+                    batchChanged.forEach { persistedById[it.internalId] = it }
                     anyBatchWritten = true
                 }
 
@@ -707,16 +746,29 @@ class ChannelSyncEngine @Inject constructor(
                     newItemsCount = newCloudKeys.size
                 )
 
-                if (overlapReached) break
+                if (overlapReached) {
+                    lastPageReachedOverlap = true
+                    break
+                }
                 val oldestId = page.oldestRawMessageId ?: break
                 if (oldestId == fromMessageId) break
                 fromMessageId = oldestId
             }
 
+            if (deltaCutoffMsgId > 0L && !lastPageReachedOverlap && fromMessageId != 0L) {
+                // Gap detected: incremental window could not bridge to the stored cursor.
+                // Fall back to full history reconciliation safely.
+                return@withContext reconstructFromChannelHistory(channelId)
+            }
+
+            if (syncVersion != syncRequestVersion.get()) {
+                return@withContext Result.failure(CancellationException("Incremental sync superseded by newer sync request"))
+            }
+
             // Final conflict reconciliation pass across all accumulated entities if anything changed
             val finalChanges = if (merged.isNotEmpty()) {
                 SyncConflictResolver.computeChangedEntities(
-                    existing = existingById.values.toList(),
+                    existing = persistedById.values.toList(),
                     merged = merged
                 )
             } else {
@@ -725,6 +777,7 @@ class ChannelSyncEngine @Inject constructor(
             val nowMs = System.currentTimeMillis()
             if (finalChanges.isNotEmpty()) {
                 cloudFileDao.upsertAll(finalChanges)
+                finalChanges.forEach { persistedById[it.internalId] = it }
                 anyBatchWritten = true
             }
             if (anyBatchWritten || maxSeenMessageId > deltaCutoffMsgId || snap.lastSyncTimestamp == 0L) {
@@ -766,6 +819,14 @@ class ChannelSyncEngine @Inject constructor(
     ): CloudFileEntity? {
         val meta = CloudMetadataCodec.decodeFileCaption(msg.caption)
         val candidateId = meta?.internalId ?: existing?.internalId
+        val existingOwner = candidateId?.let { existingByInternalId[it] } ?: existing
+        if (existingOwner != null) {
+            val incomingVersion = meta?.versionNumber ?: 1
+            // Prevent older synchronization responses from overwriting newer data:
+            if (existingOwner.telegramMessageId > msg.messageId || existingOwner.versionNumber > incomingVersion) {
+                return null
+            }
+        }
         val internalId = MediaIdentityUtils.resolveUniqueInternalId(
             preferredId = candidateId,
             channelId = channelId,

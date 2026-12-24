@@ -359,6 +359,160 @@ class SyncProgressAndSwipeViewerTest {
         runBlocking {
             assertEquals(Size(Dimension(targetPx), Dimension(targetPx)), request.sizeResolver.size())
         }
+
+        // Adaptive preload radius: radius = 1 for high-res images (>= 2048px), 2 for normal
+        assertEquals(1, ViewerPaginationHelper.computeAdaptivePreloadRadius(targetPx = 2048))
+        assertEquals(2, ViewerPaginationHelper.computeAdaptivePreloadRadius(targetPx = 1440))
+        assertEquals(listOf(3, 1), ViewerPaginationHelper.computePreloadIndices(currentPage = 2, totalCount = 5, radius = 1))
+    }
+
+    @Test
+    fun channelSyncEngine_olderResponsesDoNotOverwriteNewerData() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, CloudDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val settings = AppSettingsRepository(context)
+            settings.setSelectedChannel(channelId = 556L, title = "TeleVault Version Test", verified = true)
+            val tombstones = DeletedMediaTombstoneStore(context)
+            val gateway = PagedSyncFakeGateway().apply {
+                val newerPayload = FileMetadataPayload(
+                    internalId = "cf_stable_doc",
+                    originalFilename = "contract_v2.pdf",
+                    mimeType = "application/pdf",
+                    fileSize = 4096L,
+                    sha256Hash = "2".repeat(64),
+                    uploadTimestamp = 1700002000000L,
+                    versionNumber = 2
+                )
+                val olderPayload = FileMetadataPayload(
+                    internalId = "cf_stable_doc",
+                    originalFilename = "contract_v1.pdf",
+                    mimeType = "application/pdf",
+                    fileSize = 2048L,
+                    sha256Hash = "1".repeat(64),
+                    uploadTimestamp = 1700001000000L,
+                    versionNumber = 1
+                )
+                pagesByCursor[0L] = ChannelHistoryPage(
+                    records = listOf(
+                        TelegramMessageRecord(
+                            messageId = 500L,
+                            chatId = 556L,
+                            dateEpochSeconds = 1700002000L,
+                            caption = CloudMetadataCodec.encodeFileCaption(newerPayload),
+                            fileId = 1500,
+                            remoteFileId = "remote_500",
+                            fileName = "contract_v2.pdf",
+                            mimeType = "application/pdf",
+                            fileSize = 4096L,
+                            thumbnailFileId = null,
+                            thumbnailRemoteFileId = null
+                        ),
+                        TelegramMessageRecord(
+                            messageId = 100L,
+                            chatId = 556L,
+                            dateEpochSeconds = 1700001000L,
+                            caption = CloudMetadataCodec.encodeFileCaption(olderPayload),
+                            fileId = 1100,
+                            remoteFileId = "remote_100",
+                            fileName = "contract_v1.pdf",
+                            mimeType = "application/pdf",
+                            fileSize = 2048L,
+                            thumbnailFileId = null,
+                            thumbnailRemoteFileId = null
+                        )
+                    ),
+                    rawCount = 2,
+                    oldestRawMessageId = 100L,
+                    totalCount = 2
+                )
+            }
+            val engine = ChannelSyncEngine(
+                tdLibGateway = gateway,
+                cloudFileDao = db.cloudFileDao(),
+                virtualFolderDao = db.virtualFolderDao(),
+                photoAlbumDao = db.photoAlbumDao(),
+                backupTrackedFileDao = db.backupTrackedFileDao(),
+                settingsRepository = settings,
+                tombstoneStore = tombstones
+            )
+
+            val res = engine.reconstructFromChannelHistory(556L)
+            assertTrue(res.isSuccess)
+
+            val files = db.cloudFileDao().getAllFilesForChannel(556L)
+            assertEquals(1, files.size)
+            val doc = files.first()
+            assertEquals("contract_v2.pdf", doc.originalFilename)
+            assertEquals(500L, doc.telegramMessageId)
+            assertEquals(2, doc.versionNumber)
+            assertEquals("2".repeat(64), doc.sha256Hash)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun channelSyncEngine_unrecoveredFilesNeverDeletedUnlessExplicitlyConfirmed() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, CloudDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val settings = AppSettingsRepository(context)
+            settings.setSelectedChannel(channelId = 557L, title = "TeleVault Safe Delete Test", verified = true)
+            val tombstones = DeletedMediaTombstoneStore(context)
+            // Seed a cached file in Room that won't be in the initial history page
+            val cachedFile = CloudFileEntity(
+                internalId = "cf_cached_local",
+                telegramChannelId = 557L,
+                telegramMessageId = 300L,
+                telegramFileId = 1300,
+                telegramRemoteFileId = "remote_300",
+                originalFilename = "pre_cached.jpg",
+                mimeType = "image/jpeg",
+                fileSize = 5000L,
+                sha256Hash = "c".repeat(64),
+                uploadTimestamp = 1700000500000L,
+                syncStatus = SyncStatus.SYNCED.name
+            )
+            db.cloudFileDao().upsert(cachedFile)
+
+            val gateway = PagedSyncFakeGateway().apply {
+                pagesByCursor[0L] = ChannelHistoryPage(
+                    records = listOf(makeFileMessage(chatId = 557L, msgId = 500L, id = "cf_500")),
+                    rawCount = 1,
+                    oldestRawMessageId = 500L,
+                    totalCount = 2
+                )
+                // Message 300 still exists on server (not confirmed deleted)
+                freshMessages[300L] = makeFileMessage(chatId = 557L, msgId = 300L, id = "cf_cached_local")
+            }
+            val engine = ChannelSyncEngine(
+                tdLibGateway = gateway,
+                cloudFileDao = db.cloudFileDao(),
+                virtualFolderDao = db.virtualFolderDao(),
+                photoAlbumDao = db.photoAlbumDao(),
+                backupTrackedFileDao = db.backupTrackedFileDao(),
+                settingsRepository = settings,
+                tombstoneStore = tombstones
+            )
+
+            // Partial response / message not confirmed deleted -> cached file MUST NOT be deleted
+            engine.reconstructFromChannelHistory(557L)
+            val filesAfterScan = db.cloudFileDao().getAllFilesForChannel(557L)
+            assertTrue("Cached file must be preserved", filesAfterScan.any { it.internalId == "cf_cached_local" })
+
+            // Now simulate explicit remote deletion confirmation (404 Not Found)
+            gateway.freshMessages[300L] = null // Will return 404 Not Found error
+            engine.reconstructFromChannelHistory(557L)
+            val filesAfterConfirmedDelete = db.cloudFileDao().getAllFilesForChannel(557L)
+            assertFalse("Confirmed deleted file must now be removed", filesAfterConfirmedDelete.any { it.internalId == "cf_cached_local" })
+        } finally {
+            db.close()
+        }
     }
 
     private fun makeFileMessage(chatId: Long, msgId: Long, id: String): TelegramMessageRecord {
@@ -427,6 +581,19 @@ private class PagedSyncFakeGateway(
             page2Gate?.await()
         }
         return Result.success(pagesByCursor[fromMessageId] ?: ChannelHistoryPage(emptyList(), 0, null, null))
+    }
+
+    val freshMessages = mutableMapOf<Long, TelegramMessageRecord?>()
+
+    override suspend fun getMessageFresh(chatId: Long, messageId: Long): Result<TelegramMessageRecord?> {
+        val record = freshMessages[messageId]
+        return if (record != null) {
+            Result.success(record)
+        } else if (freshMessages.containsKey(messageId)) {
+            Result.failure(IllegalStateException("Message not found (404)"))
+        } else {
+            Result.success(null)
+        }
     }
 
     override suspend fun getMessageLink(chatId: Long, messageId: Long) = Result.success("")

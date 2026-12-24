@@ -832,7 +832,10 @@ class VaultViewModel @Inject constructor(
             if (needsInitialHistory) {
                 channelSyncEngine.reconstructFromChannelHistory()
             } else {
-                channelSyncEngine.syncIncremental()
+                val incResult = channelSyncEngine.syncIncremental()
+                if (incResult.isFailure && !channelSyncEngine.isLikelyOfflineError(incResult.exceptionOrNull())) {
+                    channelSyncEngine.reconstructFromChannelHistory()
+                }
             }
         }
     }

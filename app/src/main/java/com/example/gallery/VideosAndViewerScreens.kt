@@ -1388,10 +1388,11 @@ fun MediaViewerScreen(
         cloudImageMemoryCache.size
     ) {
         if (!hasAlignedInitialPage || pagerItems.isEmpty()) return@LaunchedEffect
+        val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(viewerContext, viewerTargetPx)
         val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
             currentPage = pagerState.currentPage,
             totalCount = pagerItems.size,
-            radius = 2
+            radius = preloadRadius
         )
         val desiredIds = desiredIndices.map { pagerItems[it].internalId }.toSet()
         val iter = activePreloadHandles.entries.iterator()

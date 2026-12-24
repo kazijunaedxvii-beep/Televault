@@ -152,6 +152,22 @@ fun DeviceMediaViewerScreen(
             }
             committedUniqueKey = desiredKey
             hasAligned = true
+        } else if (hasAligned && pagerItems.isNotEmpty()) {
+            val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
+            val neighbor = pagerItems.getOrNull(fallbackIdx)
+            if (neighbor != null) {
+                committedUniqueKey = neighbor.uniqueKey
+                if (pagerState.currentPage != fallbackIdx) {
+                    isProgrammaticScroll = true
+                    try {
+                        pagerState.scrollToPage(fallbackIdx)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
+                }
+            }
+        } else if (!hasAligned) {
+            hasAligned = true
         }
     }
 
@@ -250,10 +266,11 @@ fun DeviceMediaViewerScreen(
     LaunchedEffect(pagerState.currentPage, pagerItems, viewerTargetPx, hasAligned) {
         if (!hasAligned || pagerItems.isEmpty()) return@LaunchedEffect
         val current = pagerState.currentPage
+        val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, viewerTargetPx)
         val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
             currentPage = current,
             totalCount = pagerItems.size,
-            radius = 2
+            radius = preloadRadius
         )
         val desiredKeys = desiredIndices.map { pagerItems[it].uniqueKey }.toSet()
 
