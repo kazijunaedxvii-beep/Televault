@@ -1,0 +1,1302 @@
+package com.example.gallery
+
+import android.graphics.BlurMaskFilter
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import com.example.ui.theme.NeuDialog
+import com.example.ui.theme.NeuPillButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.addOutline
+import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.database.PendingUploadEntity
+import com.example.database.SyncStatus
+import com.example.database.TransferDirection
+import com.example.database.TransferRecordEntity
+import com.example.database.TransferStatus
+import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.neuPressed
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Exact colors and shadow specs matching the TeleVault Transfers mockups.
+ */
+object TransfersPalette {
+    // Dark theme
+    val DarkBackground = Color(0xFF1E2127)
+    val DarkText = Color(0xFFECEFF5)
+    val DarkSecondary = Color(0xFFA3ABBB)
+    val DarkAccent = Color(0xFF7AAEFF)
+    val DarkError = Color(0xFFFF8A80)
+    val DarkShadowDark = Color(0xFF14161A)
+    val DarkShadowLight = Color(0xFF252930)
+    val DarkTrack = Color(0xFF15181D)
+    val DarkPausedProgress = Color(0xFF6B7382)
+
+    // Light theme
+    val LightBackground = Color(0xFFE6EAF2)
+    val LightText = Color(0xFF14213D)
+    val LightSecondary = Color(0xFF475571)
+    val LightAccent = Color(0xFF1D5EAA)
+    val LightError = Color(0xFFB3261E)
+    val LightShadowDark = Color(0xFFC3CCD9)
+    val LightShadowLight = Color(0xFFFFFFFF)
+    val LightTrack = Color(0xFFD5DCE6)
+    val LightPausedProgress = Color(0xFF7D8798)
+}
+
+@Immutable
+private data class ResolvedTransfersTheme(
+    val isDark: Boolean,
+    val background: Color,
+    val text: Color,
+    val secondary: Color,
+    val accent: Color,
+    val error: Color,
+    val shadowDark: Color,
+    val shadowLight: Color,
+    val track: Color,
+    val pausedProgress: Color,
+    val darkOffset: Dp,
+    val darkBlur: Dp,
+    val lightOffset: Dp,
+    val lightBlur: Dp
+)
+
+private fun transfersTheme(isDark: Boolean): ResolvedTransfersTheme = if (isDark) {
+    ResolvedTransfersTheme(
+        isDark = true,
+        background = TransfersPalette.DarkBackground,
+        text = TransfersPalette.DarkText,
+        secondary = TransfersPalette.DarkSecondary,
+        accent = TransfersPalette.DarkAccent,
+        error = TransfersPalette.DarkError,
+        shadowDark = TransfersPalette.DarkShadowDark,
+        shadowLight = TransfersPalette.DarkShadowLight,
+        track = TransfersPalette.DarkTrack,
+        pausedProgress = TransfersPalette.DarkPausedProgress,
+        darkOffset = 4.dp,
+        darkBlur = 10.dp,
+        lightOffset = 2.dp,
+        lightBlur = 6.dp
+    )
+} else {
+    ResolvedTransfersTheme(
+        isDark = false,
+        background = TransfersPalette.LightBackground,
+        text = TransfersPalette.LightText,
+        secondary = TransfersPalette.LightSecondary,
+        accent = TransfersPalette.LightAccent,
+        error = TransfersPalette.LightError,
+        shadowDark = TransfersPalette.LightShadowDark,
+        shadowLight = TransfersPalette.LightShadowLight,
+        track = TransfersPalette.LightTrack,
+        pausedProgress = TransfersPalette.LightPausedProgress,
+        darkOffset = 5.dp,
+        darkBlur = 12.dp,
+        lightOffset = 5.dp,
+        lightBlur = 12.dp
+    )
+}
+
+enum class TransfersTab(val label: String) {
+    ALL("All"),
+    UPLOADS("Uploads"),
+    DOWNLOADS("Downloads")
+}
+
+enum class TransferRowState {
+    ACTIVE_UPLOAD,
+    ACTIVE_DOWNLOAD,
+    INITIALIZING,
+    PAUSED,
+    QUEUED,
+    FAILED
+}
+
+@Immutable
+data class TransferQueueItem(
+    val id: String,
+    val fileName: String,
+    val isUpload: Boolean,
+    val state: TransferRowState,
+    val totalBytes: Long,
+    val transferredBytes: Long,
+    val speedBytesPerSec: Long,
+    val errorMessage: String?,
+    val updatedAt: Long
+) {
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) {
+            (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+        } else 0f
+
+    val isInActiveSection: Boolean
+        get() = state == TransferRowState.ACTIVE_UPLOAD ||
+            state == TransferRowState.ACTIVE_DOWNLOAD ||
+            state == TransferRowState.INITIALIZING ||
+            state == TransferRowState.PAUSED
+}
+
+@Immutable
+data class TransfersSummary(
+    val totalPercent: Int,
+    val progressFraction: Float,
+    val totalFiles: Int,
+    val activeCount: Int,
+    val pausedCount: Int,
+    val queuedCount: Int,
+    val combinedSpeedBps: Long,
+    val downloadedBytes: Long,
+    val remainingBytes: Long,
+    val totalBytes: Long
+)
+
+object TransfersQueueMapper {
+    fun buildItems(
+        pendingUploads: List<PendingUploadEntity>,
+        transferRecords: List<TransferRecordEntity>
+    ): List<TransferQueueItem> {
+        val recordMap = transferRecords.associateBy { it.transferId }
+        val pendingIds = pendingUploads.map { "up_${it.uploadId}" }.toSet()
+        val items = mutableListOf<TransferQueueItem>()
+
+        for (pending in pendingUploads) {
+            val transferId = "up_${pending.uploadId}"
+            val rec = recordMap[transferId]
+            if (pending.status == SyncStatus.SYNCED.name ||
+                rec?.status == TransferStatus.COMPLETED.name ||
+                rec?.status == TransferStatus.CANCELLED.name
+            ) {
+                continue
+            }
+            val transferred = maxOf(pending.bytesUploaded, rec?.transferredBytes ?: 0L)
+                .coerceIn(0L, pending.fileSize.coerceAtLeast(pending.bytesUploaded))
+            val rowState = when {
+                pending.status == SyncStatus.FAILED.name || rec?.status == TransferStatus.FAILED.name -> TransferRowState.FAILED
+                rec?.status == TransferStatus.PAUSED.name -> TransferRowState.PAUSED
+                pending.status == SyncStatus.UPLOADING.name -> TransferRowState.ACTIVE_UPLOAD
+                else -> TransferRowState.QUEUED
+            }
+            items.add(
+                TransferQueueItem(
+                    id = transferId,
+                    fileName = pending.originalFilename,
+                    isUpload = true,
+                    state = rowState,
+                    totalBytes = pending.fileSize.coerceAtLeast(0L),
+                    transferredBytes = transferred,
+                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD) {
+                        (rec?.speedBytesPerSec ?: 0L).coerceAtLeast(0L)
+                    } else 0L,
+                    errorMessage = pending.lastError ?: rec?.errorMessage,
+                    updatedAt = maxOf(pending.createdAt, rec?.updatedAt ?: 0L)
+                )
+            )
+        }
+
+        for (rec in transferRecords) {
+            if (rec.direction == TransferDirection.UPLOAD.name && rec.transferId in pendingIds) {
+                continue
+            }
+            val rowState = when (rec.status) {
+                TransferStatus.ACTIVE.name -> if (rec.direction == TransferDirection.UPLOAD.name) {
+                    TransferRowState.ACTIVE_UPLOAD
+                } else {
+                    TransferRowState.ACTIVE_DOWNLOAD
+                }
+                TransferStatus.INITIALIZING.name -> TransferRowState.INITIALIZING
+                TransferStatus.PAUSED.name -> TransferRowState.PAUSED
+                TransferStatus.PENDING.name -> TransferRowState.QUEUED
+                TransferStatus.FAILED.name -> TransferRowState.FAILED
+                else -> continue // Exclude COMPLETED / CANCELLED from live queue view
+            }
+            items.add(
+                TransferQueueItem(
+                    id = rec.transferId,
+                    fileName = rec.fileName,
+                    isUpload = rec.direction == TransferDirection.UPLOAD.name,
+                    state = rowState,
+                    totalBytes = rec.totalBytes.coerceAtLeast(0L),
+                    transferredBytes = rec.transferredBytes.coerceIn(0L, rec.totalBytes.coerceAtLeast(rec.transferredBytes)),
+                    speedBytesPerSec = if (rowState == TransferRowState.ACTIVE_UPLOAD || rowState == TransferRowState.ACTIVE_DOWNLOAD) {
+                        rec.speedBytesPerSec.coerceAtLeast(0L)
+                    } else 0L,
+                    errorMessage = rec.errorMessage,
+                    updatedAt = rec.updatedAt
+                )
+            )
+        }
+
+        val rank = { s: TransferRowState ->
+            when (s) {
+                TransferRowState.ACTIVE_UPLOAD -> 0
+                TransferRowState.ACTIVE_DOWNLOAD -> 1
+                TransferRowState.INITIALIZING -> 2
+                TransferRowState.PAUSED -> 3
+                TransferRowState.QUEUED -> 4
+                TransferRowState.FAILED -> 5
+            }
+        }
+        return items.sortedWith(compareBy<TransferQueueItem> { rank(it.state) }.thenByDescending { it.updatedAt })
+    }
+
+    fun computeSummary(items: List<TransferQueueItem>): TransfersSummary {
+        var totalFiles = 0
+        var activeCount = 0
+        var pausedCount = 0
+        var queuedCount = 0
+        var totalBytes = 0L
+        var transferredBytes = 0L
+        var speedBps = 0L
+
+        for (item in items) {
+            when (item.state) {
+                TransferRowState.ACTIVE_UPLOAD, TransferRowState.ACTIVE_DOWNLOAD -> {
+                    totalFiles++
+                    activeCount++
+                    totalBytes += item.totalBytes
+                    transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
+                    speedBps += item.speedBytesPerSec
+                }
+                TransferRowState.INITIALIZING -> {
+                    totalFiles++
+                    activeCount++
+                    totalBytes += item.totalBytes
+                    transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
+                }
+                TransferRowState.PAUSED -> {
+                    totalFiles++
+                    pausedCount++
+                    totalBytes += item.totalBytes
+                    transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
+                }
+                TransferRowState.QUEUED -> {
+                    totalFiles++
+                    queuedCount++
+                    totalBytes += item.totalBytes
+                    transferredBytes += item.transferredBytes.coerceAtMost(item.totalBytes)
+                }
+                TransferRowState.FAILED -> Unit
+            }
+        }
+        val fraction = if (totalBytes > 0L) {
+            (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+        } else 0f
+        return TransfersSummary(
+            totalPercent = (fraction * 100f).roundToInt().coerceIn(0, 100),
+            progressFraction = fraction,
+            totalFiles = totalFiles,
+            activeCount = activeCount,
+            pausedCount = pausedCount,
+            queuedCount = queuedCount,
+            combinedSpeedBps = speedBps,
+            downloadedBytes = transferredBytes,
+            remainingBytes = (totalBytes - transferredBytes).coerceAtLeast(0L),
+            totalBytes = totalBytes
+        )
+    }
+
+    fun formatCompactBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe >= 1024L * 1024L * 1024L -> {
+                val gb = safe / (1024.0 * 1024.0 * 1024.0)
+                if (gb >= 10.0) "${gb.roundToInt()} GB" else String.format(Locale.US, "%.1f GB", gb)
+            }
+            safe >= 1024L * 1024L -> {
+                val mb = safe / (1024.0 * 1024.0)
+                "${mb.roundToInt().coerceAtLeast(1)} MB"
+            }
+            safe >= 1024L -> "${(safe / 1024.0).roundToInt().coerceAtLeast(1)} KB"
+            else -> "$safe B"
+        }
+    }
+
+    fun formatCompactPair(doneBytes: Long, totalBytes: Long): String {
+        if (totalBytes <= 0L) return formatCompactBytes(doneBytes)
+        val safeDone = doneBytes.coerceIn(0L, totalBytes)
+        return if (totalBytes >= 1024L * 1024L && totalBytes < 1024L * 1024L * 1024L) {
+            val doneMb = (safeDone / (1024.0 * 1024.0)).roundToInt()
+            val totalMb = (totalBytes / (1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)
+            "$doneMb of $totalMb MB"
+        } else {
+            "${formatCompactBytes(safeDone)} of ${formatCompactBytes(totalBytes)}"
+        }
+    }
+
+    fun formatSpeed(bps: Long): String {
+        val safe = bps.coerceAtLeast(0L)
+        return when {
+            safe >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f GB/s", safe / (1024.0 * 1024.0 * 1024.0))
+            safe >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", safe / (1024.0 * 1024.0))
+            safe >= 1024L -> "${(safe / 1024.0).roundToInt()} KB/s"
+            safe > 0L -> "$safe B/s"
+            else -> "0 B/s"
+        }
+    }
+
+    fun formatEta(remainingBytes: Long, speedBps: Long): String? {
+        if (remainingBytes <= 0L || speedBps <= 0L) return null
+        val secs = ((remainingBytes + speedBps - 1L) / speedBps).coerceAtLeast(1L)
+        return when {
+            secs < 60L -> "$secs sec left"
+            secs < 3600L -> "${((secs + 30L) / 60L).coerceAtLeast(1L)} min left"
+            else -> {
+                val hrs = secs / 3600L
+                val mins = (secs % 3600L) / 60L
+                if (mins > 0L) "${hrs}h ${mins}m left" else "$hrs hr left"
+            }
+        }
+    }
+
+    fun formatSummaryMeta(summary: TransfersSummary): String {
+        if (summary.activeCount == 0 && summary.pausedCount == 0 && summary.queuedCount == 0) {
+            return "No active transfers"
+        }
+        val parts = mutableListOf<String>()
+        if (summary.activeCount > 0) {
+            parts.add("${summary.activeCount} active")
+        } else if (summary.pausedCount > 0) {
+            parts.add("${summary.pausedCount} paused")
+        } else {
+            parts.add("${summary.queuedCount} queued")
+        }
+        if (summary.combinedSpeedBps > 0L) {
+            parts.add(formatSpeed(summary.combinedSpeedBps))
+            formatEta(summary.remainingBytes, summary.combinedSpeedBps)?.let { parts.add(it) }
+        }
+        return parts.joinToString(" · ")
+    }
+}
+
+private fun Modifier.transferNeuRaised(
+    shape: Shape,
+    theme: ResolvedTransfersTheme
+): Modifier = this.drawWithCache {
+    val outline = shape.createOutline(size, layoutDirection, this)
+    val path = androidx.compose.ui.graphics.Path().apply { addOutline(outline) }.asAndroidPath()
+    val darkOffsetPx = theme.darkOffset.toPx()
+    val darkBlurPx = theme.darkBlur.toPx().coerceAtLeast(0.5f)
+    val lightOffsetPx = theme.lightOffset.toPx()
+    val lightBlurPx = theme.lightBlur.toPx().coerceAtLeast(0.5f)
+
+    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = theme.shadowDark.toArgb()
+        style = AndroidPaint.Style.FILL
+        maskFilter = BlurMaskFilter(darkBlurPx, BlurMaskFilter.Blur.NORMAL)
+    }
+    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = theme.shadowLight.toArgb()
+        style = AndroidPaint.Style.FILL
+        maskFilter = BlurMaskFilter(lightBlurPx, BlurMaskFilter.Blur.NORMAL)
+    }
+    val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = theme.background.toArgb()
+        style = AndroidPaint.Style.FILL
+    }
+    val darkPath = AndroidPath(path).apply { offset(darkOffsetPx, darkOffsetPx) }
+    val lightPath = AndroidPath(path).apply { offset(-lightOffsetPx, -lightOffsetPx) }
+
+    onDrawWithContent {
+        drawIntoCanvas { canvas ->
+            val nc = canvas.nativeCanvas
+            nc.drawPath(lightPath, lightPaint)
+            nc.drawPath(darkPath, darkPaint)
+            nc.drawPath(path, fillPaint)
+        }
+        drawContent()
+    }
+}
+
+@Composable
+fun TransfersQueueScreen(
+    pendingUploads: List<PendingUploadEntity>,
+    transferRecords: List<TransferRecordEntity>,
+    isDarkTheme: Boolean,
+    onBack: () -> Unit,
+    onPauseTransfer: (String) -> Unit,
+    onResumeTransfer: (String) -> Unit,
+    onCancelTransfer: (String) -> Unit,
+    onRetryTransfer: (String) -> Unit,
+    onPauseAll: () -> Unit,
+    onResumeAll: () -> Unit,
+    onDeleteSelected: (List<String>) -> Unit = {},
+    onRedownloadSelected: (List<String>) -> Unit = {}
+) {
+    val theme = remember(isDarkTheme) { transfersTheme(isDarkTheme) }
+    var selectedTab by rememberSaveable { mutableStateOf(TransfersTab.ALL) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(setOf<String>()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val allItems = remember(pendingUploads, transferRecords) {
+        TransfersQueueMapper.buildItems(pendingUploads, transferRecords)
+    }
+    val filteredItems = remember(allItems, selectedTab) {
+        when (selectedTab) {
+            TransfersTab.ALL -> allItems
+            TransfersTab.UPLOADS -> allItems.filter { it.isUpload }
+            TransfersTab.DOWNLOADS -> allItems.filter { !it.isUpload }
+        }
+    }
+    val visibleIds = remember(filteredItems) { filteredItems.map { it.id }.toSet() }
+    val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }
+    val selectedDownloadIds = remember(allItems, selectedIds) {
+        allItems.filter { it.id in selectedIds && !it.isUpload }.map { it.id }
+    }
+
+    val exitSelection = {
+        selectionMode = false
+        selectedIds = emptySet()
+    }
+
+    BackHandler(enabled = selectionMode) {
+        exitSelection()
+    }
+
+    val summary = remember(filteredItems) {
+        TransfersQueueMapper.computeSummary(filteredItems)
+    }
+    val activeItems = remember(filteredItems) {
+        filteredItems.filter { it.isInActiveSection }
+    }
+    val waitingAndFailedItems = remember(filteredItems) {
+        filteredItems.filter { !it.isInActiveSection }
+    }
+
+    val hasActiveRunning = allItems.any {
+        it.state == TransferRowState.ACTIVE_UPLOAD ||
+            it.state == TransferRowState.ACTIVE_DOWNLOAD ||
+            it.state == TransferRowState.INITIALIZING
+    }
+    val hasPaused = allItems.any { it.state == TransferRowState.PAUSED }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(theme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("transfers_screen")
+    ) {
+        // 1. Header: back button, "Transfers" (or selection actions), select / pause-all button
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+        ) {
+            TransferSquareButton(
+                theme = theme,
+                contentDescription = if (selectionMode) "Cancel selection" else "Back",
+                onClick = { if (selectionMode) exitSelection() else onBack() },
+                modifier = Modifier.testTag("transfers_back_button")
+            ) {
+                Icon(
+                    imageVector = if (selectionMode) Icons.Rounded.Close else Icons.Rounded.ChevronLeft,
+                    contentDescription = null,
+                    tint = theme.text,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Text(
+                text = if (selectionMode) "${selectedIds.size} selected" else "Transfers",
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = if (selectionMode) 20.sp else 23.sp,
+                color = theme.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp)
+            )
+            if (selectionMode) {
+                TransferSquareButton(
+                    theme = theme,
+                    contentDescription = if (allVisibleSelected) "Deselect all" else "Select all",
+                    onClick = {
+                        selectedIds = if (allVisibleSelected) {
+                            selectedIds - visibleIds
+                        } else {
+                            selectedIds + visibleIds
+                        }
+                    },
+                    modifier = Modifier.testTag("transfers_select_all_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SelectAll,
+                        contentDescription = null,
+                        tint = if (allVisibleSelected) theme.accent else theme.text,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                TransferSquareButton(
+                    theme = theme,
+                    contentDescription = "Re-download selected files",
+                    enabled = selectedDownloadIds.isNotEmpty(),
+                    onClick = {
+                        if (selectedDownloadIds.isNotEmpty()) {
+                            onRedownloadSelected(selectedDownloadIds)
+                            exitSelection()
+                        }
+                    },
+                    modifier = Modifier.testTag("transfers_redownload_selected_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = if (selectedDownloadIds.isNotEmpty()) theme.accent else theme.secondary.copy(alpha = 0.45f),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                TransferSquareButton(
+                    theme = theme,
+                    contentDescription = "Delete selected files",
+                    enabled = selectedIds.isNotEmpty(),
+                    onClick = {
+                        if (selectedIds.isNotEmpty()) showDeleteConfirm = true
+                    },
+                    modifier = Modifier.testTag("transfers_delete_selected_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = if (selectedIds.isNotEmpty()) theme.error else theme.secondary.copy(alpha = 0.45f),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            } else {
+                if (filteredItems.isNotEmpty()) {
+                    TransferSquareButton(
+                        theme = theme,
+                        contentDescription = "Select transfers",
+                        onClick = { selectionMode = true },
+                        modifier = Modifier.testTag("transfers_select_mode_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Checklist,
+                            contentDescription = null,
+                            tint = theme.text,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                }
+                val showResumeAll = !hasActiveRunning && hasPaused
+                TransferSquareButton(
+                    theme = theme,
+                    contentDescription = if (showResumeAll) "Resume all transfers" else "Pause all transfers",
+                    enabled = hasActiveRunning || hasPaused,
+                    onClick = { if (showResumeAll) onResumeAll() else onPauseAll() },
+                    modifier = Modifier.testTag("transfers_pause_all_button")
+                ) {
+                    Icon(
+                        imageVector = if (showResumeAll) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = if (hasActiveRunning || hasPaused) theme.text else theme.secondary.copy(alpha = 0.55f),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag("transfers_lazy_list")
+        ) {
+            // 2. Summary card: total percent, active count, speed, time left, progress bar
+            item(key = "transfers_summary_card") {
+                TransfersSummaryCard(
+                    summary = summary,
+                    theme = theme
+                )
+            }
+
+            // 3. Segmented pill filter track: All / Uploads / Downloads
+            item(key = "transfers_tabs_row") {
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .neuPressed(
+                            shape = CircleShape,
+                            fillColor = theme.background,
+                            shadowOffset = 3.dp,
+                            blurRadius = 6.dp
+                        )
+                        .padding(4.dp)
+                        .testTag("transfers_tabs_row")
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        TransfersTab.entries.forEach { tab ->
+                            val selected = selectedTab == tab
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .background(if (selected) theme.accent else Color.Transparent)
+                                    .clickable(role = Role.Tab, onClick = { selectedTab = tab })
+                                    .testTag("transfers_tab_${tab.name.lowercase()}")
+                            ) {
+                                Text(
+                                    text = tab.label,
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    color = if (selected) Color.White else theme.secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+
+            // 4a. "Active" section
+            if (activeItems.isNotEmpty()) {
+                item(key = "section_active") {
+                    Text(
+                        text = "Active",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = theme.secondary,
+                        modifier = Modifier
+                            .padding(top = 2.dp, bottom = 2.dp)
+                            .testTag("transfers_section_active")
+                    )
+                }
+                items(activeItems, key = { "active_${it.id}" }) { item ->
+                    val isSelected = item.id in selectedIds
+                    TransferQueueRow(
+                        item = item,
+                        theme = theme,
+                        selectionMode = selectionMode,
+                        isSelected = isSelected,
+                        onRowClick = {
+                            if (selectionMode) {
+                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                            }
+                        },
+                        onRowLongClick = {
+                            if (!selectionMode) selectionMode = true
+                            selectedIds = selectedIds + item.id
+                        },
+                        onAction = {
+                            if (item.state == TransferRowState.PAUSED) {
+                                onResumeTransfer(item.id)
+                            } else {
+                                onPauseTransfer(item.id)
+                            }
+                        }
+                    )
+                }
+            }
+
+            // 4b. "Waiting and failed" section
+            if (waitingAndFailedItems.isNotEmpty()) {
+                item(key = "section_waiting_failed") {
+                    Text(
+                        text = "Waiting and failed",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = theme.secondary,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                    )
+                }
+                items(waitingAndFailedItems, key = { "wait_${it.id}" }) { item ->
+                    val isSelected = item.id in selectedIds
+                    TransferQueueRow(
+                        item = item,
+                        theme = theme,
+                        selectionMode = selectionMode,
+                        isSelected = isSelected,
+                        onRowClick = {
+                            if (selectionMode) {
+                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                            }
+                        },
+                        onRowLongClick = {
+                            if (!selectionMode) selectionMode = true
+                            selectedIds = selectedIds + item.id
+                        },
+                        onAction = {
+                            if (item.state == TransferRowState.FAILED) {
+                                onRetryTransfer(item.id)
+                            } else {
+                                onCancelTransfer(item.id)
+                            }
+                        }
+                    )
+                }
+            }
+
+            if (activeItems.isEmpty() && waitingAndFailedItems.isEmpty()) {
+                item(key = "transfers_empty") {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 56.dp, bottom = 32.dp, start = 16.dp, end = 16.dp)
+                            .testTag("transfers_empty_state")
+                    ) {
+                        val title = when (selectedTab) {
+                            TransfersTab.ALL -> "No transfers yet"
+                            TransfersTab.UPLOADS -> "No uploads yet"
+                            TransfersTab.DOWNLOADS -> "No downloads yet"
+                        }
+                        val subtitle = when (selectedTab) {
+                            TransfersTab.ALL -> "Uploads and downloads will show up here."
+                            TransfersTab.UPLOADS -> "Files you upload will show up here."
+                            TransfersTab.DOWNLOADS -> "Files you download will show up here."
+                        }
+                        Text(
+                            text = title,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = theme.text,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = subtitle,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 13.5.sp,
+                            color = theme.secondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDeleteConfirm) {
+        val count = selectedIds.size
+        NeuDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = "Delete $count ${if (count == 1) "transfer" else "transfers"}?"
+        ) {
+            Text(
+                text = "Selected transfer records and staged artifacts will be permanently removed from the queue.",
+                fontFamily = RobotoBoldFontFamily,
+                fontSize = 13.sp,
+                color = theme.secondary
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuPillButton(
+                    onClick = { showDeleteConfirm = false },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Cancel", fontFamily = RobotoBoldFontFamily, color = theme.text)
+                }
+                NeuPillButton(
+                    onClick = {
+                        val ids = selectedIds.toList()
+                        showDeleteConfirm = false
+                        exitSelection()
+                        onDeleteSelected(ids)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("transfers_delete_confirm_button")
+                ) {
+                    Text("Delete", fontFamily = RobotoBoldFontFamily, color = theme.error)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransfersSummaryCard(
+    summary: TransfersSummary,
+    theme: ResolvedTransfersTheme
+) {
+    val cardShape = RoundedCornerShape(26.dp)
+    val statusLabel = when {
+        summary.activeCount > 0 -> "Active"
+        summary.pausedCount > 0 -> "Paused"
+        summary.queuedCount > 0 -> "Queued"
+        else -> "Idle"
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .transferNeuRaised(cardShape, theme)
+            .padding(horizontal = 20.dp, vertical = 22.dp)
+            .testTag("transfers_summary_card")
+    ) {
+        // Centered neumorphic circular progress ring matching Transfers@2x.png
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(164.dp)
+                .transferNeuRaised(CircleShape, theme)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(144.dp)
+                    .neuPressed(
+                        shape = CircleShape,
+                        fillColor = theme.background,
+                        shadowOffset = 4.dp,
+                        blurRadius = 8.dp
+                    )
+            ) {
+                Canvas(modifier = Modifier.size(144.dp)) {
+                    val strokePx = 11.dp.toPx()
+                    val inset = strokePx / 2f + 3.dp.toPx()
+                    val arcSize = androidx.compose.ui.geometry.Size(
+                        size.width - inset * 2f,
+                        size.height - inset * 2f
+                    )
+                    val topLeft = androidx.compose.ui.geometry.Offset(inset, inset)
+                    val sweep = (summary.progressFraction.coerceIn(0f, 1f) * 360f)
+                    if (sweep > 0.5f) {
+                        drawArc(
+                            color = if (summary.activeCount > 0) theme.accent else theme.pausedProgress,
+                            startAngle = -90f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                    }
+                }
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .size(106.dp)
+                    .transferNeuRaised(CircleShape, theme)
+                    .padding(horizontal = 6.dp)
+            ) {
+                Text(
+                    text = "${summary.totalPercent}%",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 30.sp,
+                    color = theme.accent,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("transfers_summary_percent")
+                )
+                Text(
+                    text = statusLabel,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 12.5.sp,
+                    color = theme.secondary,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // 2x2 inset metric tiles
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                TransferCompactStatItem(
+                    label = "Total files",
+                    value = "${summary.totalFiles}",
+                    theme = theme,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("transfers_stat_total_files")
+                )
+                TransferCompactStatItem(
+                    label = "Total size",
+                    value = TransfersQueueMapper.formatCompactBytes(summary.totalBytes),
+                    theme = theme,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("transfers_stat_total_size")
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                TransferCompactStatItem(
+                    label = "Downloaded",
+                    value = TransfersQueueMapper.formatCompactBytes(summary.downloadedBytes),
+                    theme = theme,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("transfers_stat_downloaded")
+                )
+                TransferCompactStatItem(
+                    label = "Remaining",
+                    value = TransfersQueueMapper.formatCompactBytes(summary.remainingBytes),
+                    theme = theme,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("transfers_stat_remaining")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferCompactStatItem(
+    label: String,
+    value: String,
+    theme: ResolvedTransfersTheme,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier
+            .neuPressed(
+                shape = RoundedCornerShape(16.dp),
+                fillColor = theme.background,
+                shadowOffset = 3.dp,
+                blurRadius = 6.dp
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Normal,
+            fontSize = 11.5.sp,
+            color = theme.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 16.sp,
+            color = theme.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TransferQueueRow(
+    item: TransferQueueItem,
+    theme: ResolvedTransfersTheme,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onRowClick: () -> Unit = {},
+    onRowLongClick: () -> Unit = {},
+    onAction: () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    val showProgressBar = item.state == TransferRowState.ACTIVE_UPLOAD ||
+        item.state == TransferRowState.ACTIVE_DOWNLOAD ||
+        item.state == TransferRowState.PAUSED
+
+    val leadingIcon = when (item.state) {
+        TransferRowState.ACTIVE_UPLOAD -> Icons.Rounded.ArrowUpward
+        TransferRowState.ACTIVE_DOWNLOAD -> Icons.Rounded.ArrowDownward
+        TransferRowState.INITIALIZING -> Icons.Rounded.ArrowDownward
+        TransferRowState.PAUSED -> Icons.Rounded.Pause
+        TransferRowState.QUEUED -> Icons.Rounded.Schedule
+        TransferRowState.FAILED -> Icons.Rounded.Close
+    }
+    val leadingTint = when (item.state) {
+        TransferRowState.ACTIVE_UPLOAD,
+        TransferRowState.ACTIVE_DOWNLOAD,
+        TransferRowState.INITIALIZING -> theme.accent
+        TransferRowState.PAUSED,
+        TransferRowState.QUEUED -> theme.secondary
+        TransferRowState.FAILED -> theme.error
+    }
+
+    val statusText = when (item.state) {
+        TransferRowState.ACTIVE_UPLOAD, TransferRowState.ACTIVE_DOWNLOAD -> {
+            val pair = TransfersQueueMapper.formatCompactPair(item.transferredBytes, item.totalBytes)
+            if (item.speedBytesPerSec > 0L) "$pair · ${TransfersQueueMapper.formatSpeed(item.speedBytesPerSec)}" else pair
+        }
+        TransferRowState.INITIALIZING -> {
+            if (item.totalBytes > 0L) {
+                "Initializing · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}"
+            } else {
+                "Initializing..."
+            }
+        }
+        TransferRowState.PAUSED -> {
+            "Paused · ${TransfersQueueMapper.formatCompactPair(item.transferredBytes, item.totalBytes)}"
+        }
+        TransferRowState.QUEUED -> {
+            if (item.totalBytes > 0L) "Queued · ${TransfersQueueMapper.formatCompactBytes(item.totalBytes)}" else "Queued"
+        }
+        TransferRowState.FAILED -> {
+            val reason = item.errorMessage?.takeIf { it.isNotBlank() } ?: "No connection"
+            "Failed · $reason"
+        }
+    }
+    val statusColor = if (item.state == TransferRowState.FAILED) theme.error else theme.secondary
+
+    val actionIcon = when (item.state) {
+        TransferRowState.ACTIVE_UPLOAD,
+        TransferRowState.ACTIVE_DOWNLOAD,
+        TransferRowState.INITIALIZING -> Icons.Rounded.Pause
+        TransferRowState.PAUSED -> Icons.Rounded.PlayArrow
+        TransferRowState.QUEUED -> Icons.Rounded.Close
+        TransferRowState.FAILED -> Icons.Rounded.Refresh
+    }
+    val actionDescription = when (item.state) {
+        TransferRowState.ACTIVE_UPLOAD,
+        TransferRowState.ACTIVE_DOWNLOAD,
+        TransferRowState.INITIALIZING -> "Pause ${item.fileName}"
+        TransferRowState.PAUSED -> "Resume ${item.fileName}"
+        TransferRowState.QUEUED -> "Cancel ${item.fileName}"
+        TransferRowState.FAILED -> "Retry ${item.fileName}"
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp)
+            .then(
+                if (isSelected) {
+                    Modifier.neuPressed(
+                        shape = shape,
+                        fillColor = theme.background,
+                        shadowOffset = 3.dp,
+                        blurRadius = 6.dp
+                    )
+                } else {
+                    Modifier.transferNeuRaised(shape, theme)
+                }
+            )
+            .clip(shape)
+            .pointerInput(selectionMode, item.id) {
+                detectTapGestures(
+                    onTap = { if (selectionMode) onRowClick() },
+                    onLongPress = { onRowLongClick() }
+                )
+            }
+            .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)
+            .testTag("transfer_row_${item.id}")
+    ) {
+        if (selectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                contentDescription = if (isSelected) "Selected" else "Not selected",
+                tint = if (isSelected) theme.accent else theme.secondary,
+                modifier = Modifier
+                    .size(24.dp)
+                    .testTag("transfer_checkbox_${item.id}")
+            )
+            Spacer(Modifier.width(12.dp))
+        }
+        Icon(
+            imageVector = leadingIcon,
+            contentDescription = null,
+            tint = leadingTint,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(14.dp))
+        Column(
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = item.fileName,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = theme.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = statusText,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 12.5.sp,
+                color = statusColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (showProgressBar) {
+                Spacer(Modifier.height(3.dp))
+                TransferProgressBar(
+                    progress = item.progressFraction,
+                    fillColor = if (item.state == TransferRowState.PAUSED) theme.pausedProgress else theme.accent,
+                    trackColor = theme.track,
+                    modifier = Modifier.testTag("transfer_progress_${item.id}")
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        TransferSquareButton(
+            theme = theme,
+            contentDescription = actionDescription,
+            onClick = onAction,
+            modifier = Modifier.testTag("transfer_action_${item.id}")
+        ) {
+            Icon(
+                imageVector = actionIcon,
+                contentDescription = null,
+                tint = theme.text,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransferProgressBar(
+    progress: Float,
+    fillColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val clamped = progress.coerceIn(0f, 1f)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(trackColor)
+    ) {
+        if (clamped > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(clamped)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(fillColor)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransferSquareButton(
+    theme: ResolvedTransfersTheme,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .transferNeuRaised(CircleShape, theme)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription }
+    ) {
+        content()
+    }
+}

@@ -1,0 +1,1166 @@
+package com.example.viewer
+
+import android.app.Activity
+import android.app.WallpaperManager
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Log
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.annotation.ExperimentalCoilApi
+import coil.imageLoader
+import coil.request.Disposable
+import com.example.database.MediaBackupState
+import com.example.database.MediaItemEntity
+import com.example.database.PhotoAlbumEntity
+import com.example.gallery.UriRecoveryResult
+import com.example.gallery.ViewerImageCacheHelper
+import com.example.storage.DeleteMediaScope
+import com.example.storage.DownloadToGalleryOutcome
+import com.example.storage.EditedSaveMode
+import com.example.storage.MediaTransferKind
+import com.example.storage.MediaTransferState
+import com.example.storage.MediaTransferStatus
+import com.example.storage.PreparedSharePayload
+import com.example.storage.SavedEditResult
+import com.example.storage.TrashRestoreSnapshot
+import com.example.ui.theme.NeuDialog
+import com.example.ui.theme.NeuPillButton
+import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.TeleVaultTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private sealed interface CloudImageResolveState {
+    data object Loading : CloudImageResolveState
+    data class Ready(val source: Any) : CloudImageResolveState
+    data class Error(val message: String) : CloudImageResolveState
+}
+
+private sealed interface LocalUriResolveState {
+    data object Checking : LocalUriResolveState
+    data class Ready(val uriString: String) : LocalUriResolveState
+    data class Unavailable(val reason: String) : LocalUriResolveState
+}
+
+private fun checkBasicLocalUriReadable(context: android.content.Context, localUri: String?): String? {
+    val raw = localUri?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    return if (ViewerImageCacheHelper.isLocalUriReadableQuick(context, raw)) raw else null
+}
+
+private fun buildStablePhotoCacheKey(
+    item: MediaItemEntity,
+    resolvedUri: String? = item.localUri,
+    cloudUniqueId: String? = null
+): String {
+    val uniquePart = cloudUniqueId?.takeIf { it.isNotBlank() }
+        ?: item.cloudInternalId?.takeIf { it.isNotBlank() }
+        ?: item.deviceUniqueKey?.takeIf { it.isNotBlank() }
+        ?: item.telegramFileId?.let { "fid_$it" }
+        ?: item.id
+    val volPart = item.volumeName?.takeIf { it.isNotBlank() } ?: "default"
+    val uriSig = resolvedUri?.trim()?.takeIf { it.isNotBlank() }?.hashCode() ?: 0
+    val modSig = if (item.dateModifiedSec > 0L) item.dateModifiedSec else item.dateTaken
+    val contentSig = item.hash.takeIf { it.isNotBlank() }?.take(10) ?: "${item.size}_$modSig"
+    return "tv_photo_${uniquePart}_${volPart}_${uriSig}_$contentSig"
+}
+
+@OptIn(ExperimentalCoilApi::class)
+@Composable
+fun TeleVaultPhotoViewer(
+    photos: List<MediaItemEntity>,
+    initialMediaId: String,
+    transferStates: Map<String, MediaTransferState>,
+    albums: List<PhotoAlbumEntity>,
+    hasVaultPin: Boolean,
+    vaultBiometricEnabled: Boolean,
+    thumbnailFilesById: Map<String, File> = emptyMap(),
+    cloudUniqueIdsById: Map<String, String> = emptyMap(),
+    onBack: () -> Unit,
+    onActivePhotoChanged: (MediaItemEntity) -> Unit = {},
+    onVerifyOrRecoverLocalUri: (suspend (MediaItemEntity, Boolean) -> UriRecoveryResult)? = null,
+    onResolveCloudImageSource: suspend (MediaItemEntity) -> Any? = { null },
+    onResolveCloudImageSourceResult: (suspend (MediaItemEntity) -> Result<Any>)? = null,
+    onInvalidateCloudImageCache: (suspend (MediaItemEntity) -> Unit)? = null,
+    onToggleFavorite: (MediaItemEntity) -> Unit,
+    onBackup: (MediaItemEntity) -> Unit,
+    onDownloadToGallery: suspend (MediaItemEntity) -> DownloadToGalleryOutcome,
+    onCancelDownload: (MediaItemEntity) -> Unit,
+    onPrepareShare: suspend (MediaItemEntity, (Int) -> Unit) -> Result<PreparedSharePayload>,
+    onCancelShare: (MediaItemEntity) -> Unit,
+    onCleanupShareTemp: (File?) -> Unit,
+    onSaveRotated: suspend (MediaItemEntity, Int, EditedSaveMode) -> Result<SavedEditResult>,
+    onSaveCropped: suspend (MediaItemEntity, Bitmap, EditedSaveMode) -> Result<SavedEditResult>,
+    onUndoEdit: suspend (SavedEditResult, String) -> Result<Unit>,
+    onMoveToTrash: suspend (MediaItemEntity, DeleteMediaScope) -> Result<TrashRestoreSnapshot>,
+    onRestoreTrash: suspend (TrashRestoreSnapshot) -> Result<Unit>,
+    onRequestDeviceDelete: (Uri, () -> Unit) -> Unit,
+    onRename: (MediaItemEntity, String) -> Unit,
+    onAssignAlbum: (MediaItemEntity, String) -> Unit,
+    onCreateAlbumAndAssign: (String, MediaItemEntity) -> Unit,
+    onHideInVault: (MediaItemEntity) -> Unit,
+    onVerifyVaultPin: (String) -> Boolean,
+    onRefreshGallery: () -> Unit,
+    onNotifyUser: (String) -> Unit
+) {
+    val palette = TeleVaultTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val pagerPhotos = remember(photos) { photos.filter { !it.isVideo }.distinctBy { it.id } }
+    val initialIndex = remember(initialMediaId, pagerPhotos.size) {
+        pagerPhotos.indexOfFirst { it.id == initialMediaId }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex,
+        pageCount = { pagerPhotos.size.coerceAtLeast(1) }
+    )
+    var committedMediaId by remember(initialMediaId) {
+        mutableStateOf(initialMediaId.ifBlank { pagerPhotos.firstOrNull()?.id.orEmpty() })
+    }
+    var hasAlignedInitialPage by remember(initialMediaId) { mutableStateOf(false) }
+    var isProgrammaticScroll by remember(initialMediaId) { mutableStateOf(false) }
+
+    LaunchedEffect(pagerPhotos, initialMediaId) {
+        if (pagerPhotos.isEmpty()) return@LaunchedEffect
+        val desiredId = if (!hasAlignedInitialPage && initialMediaId.isNotBlank()) {
+            initialMediaId
+        } else {
+            committedMediaId.ifBlank { initialMediaId }
+        }
+        val targetIdx = pagerPhotos.indexOfFirst { it.id == desiredId }
+        if (targetIdx >= 0) {
+            if (pagerState.currentPage != targetIdx) {
+                isProgrammaticScroll = true
+                try {
+                    pagerState.scrollToPage(targetIdx)
+                } finally {
+                    isProgrammaticScroll = false
+                }
+            }
+            committedMediaId = desiredId
+            hasAlignedInitialPage = true
+        } else if (!hasAlignedInitialPage) {
+            hasAlignedInitialPage = true
+        }
+    }
+
+    var chromeVisible by remember { mutableStateOf(true) }
+    var autoHideTick by remember { mutableIntStateOf(0) }
+    var isZoomed by remember { mutableStateOf(false) }
+    var heroDragFraction by remember { mutableFloatStateOf(0f) }
+
+    // Sub-modes & Modals
+    var isInlineRotating by remember { mutableStateOf(false) }
+    var pendingRotationDeg by remember { mutableIntStateOf(0) }
+    val animatedRotationDeg by animateIntAsState(
+        targetValue = pendingRotationDeg,
+        animationSpec = tween(TeleVaultTheme.FadeDurationMs),
+        label = "inlinePhotoRotate"
+    )
+    var isCropMode by remember { mutableStateOf(false) }
+    var isProcessingCrop by remember { mutableStateOf(false) }
+    var pendingCropAction by remember { mutableStateOf<Triple<NormalizedCropRect, Int, Float>?>(null) }
+    var saveEditDialogKind by remember { mutableStateOf<String?>(null) } // "rotate" or "crop"
+
+    var isSlideshowActive by remember { mutableStateOf(false) }
+    var isSlideshowPaused by remember { mutableStateOf(false) }
+
+    var showInfoSheet by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var showAlbumSheet by remember { mutableStateOf(false) }
+    var showVaultVerifyDialog by remember { mutableStateOf(false) }
+    var shareTargetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var shareProgressPct by remember { mutableIntStateOf(0) }
+    var failedDownloadOutcome by remember { mutableStateOf<Pair<MediaItemEntity, DownloadToGalleryOutcome.Failure>?>(null) }
+
+    val activePhoto = pagerPhotos.firstOrNull { it.id == committedMediaId }
+        ?: pagerPhotos.getOrNull(pagerState.currentPage)
+    val localResolveStates = remember { mutableStateMapOf<String, LocalUriResolveState>() }
+    val cloudResolveStates = remember { mutableStateMapOf<String, CloudImageResolveState>() }
+    val retryNonceById = remember { mutableStateMapOf<String, Int>() }
+    val autoRecoverAttemptedUriById = remember { mutableStateMapOf<String, String>() }
+
+    DisposableEffect(initialMediaId) {
+        onDispose {
+            localResolveStates.clear()
+            cloudResolveStates.clear()
+            retryNonceById.clear()
+            autoRecoverAttemptedUriById.clear()
+        }
+    }
+
+    // Synchronize active item callback and sliding-window memory eviction on page settle
+    LaunchedEffect(pagerState.settledPage, pagerPhotos.size, hasAlignedInitialPage) {
+        if (!hasAlignedInitialPage || isProgrammaticScroll) return@LaunchedEffect
+        isZoomed = false
+        isInlineRotating = false
+        pendingRotationDeg = 0
+        val settledIdx = pagerState.settledPage
+        val current = pagerPhotos.getOrNull(settledIdx)
+        if (current != null) {
+            if (current.id != committedMediaId) {
+                committedMediaId = current.id
+            }
+            onActivePhotoChanged(current)
+        }
+        if (pagerPhotos.isNotEmpty()) {
+            val minKeep = (settledIdx - 2).coerceAtLeast(0)
+            val maxKeep = (settledIdx + 2).coerceAtMost(pagerPhotos.lastIndex)
+            val keepIds = (minKeep..maxKeep).map { pagerPhotos[it].id }.toSet()
+            val dm = context.resources.displayMetrics
+            val targetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
+            val staleIds = (localResolveStates.keys + cloudResolveStates.keys + retryNonceById.keys + autoRecoverAttemptedUriById.keys)
+                .filter { it !in keepIds }
+                .distinct()
+            for (staleId in staleIds) {
+                val resolvedLocal = (localResolveStates[staleId] as? LocalUriResolveState.Ready)?.uriString
+                localResolveStates.remove(staleId)
+                cloudResolveStates.remove(staleId)
+                autoRecoverAttemptedUriById.remove(staleId)
+                val staleNonce = retryNonceById.remove(staleId) ?: 0
+                pagerPhotos.firstOrNull { it.id == staleId }?.let { staleItem ->
+                    val staleBase = buildStablePhotoCacheKey(
+                        item = staleItem,
+                        resolvedUri = resolvedLocal ?: staleItem.localUri,
+                        cloudUniqueId = staleItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                    ) + if (staleNonce > 0) "_r$staleNonce" else ""
+                    ViewerImageCacheHelper.evictViewerKeysForBaseKey(context, staleBase, targetPx)
+                }
+            }
+        }
+    }
+
+    // Reset zoom immediately on page change so HorizontalPager never stays locked.
+    LaunchedEffect(pagerState.currentPage) {
+        isZoomed = false
+    }
+
+    val networkTier = remember(pagerState.currentPage, context) {
+        NetworkAdaptiveImagePolicy.detectNetworkTier(context)
+    }
+
+    // Fast debounced 1-page Coil prefetch with automatic cancellation on rapid consecutive swipes
+    LaunchedEffect(pagerState.currentPage, pagerPhotos.size, hasAlignedInitialPage, networkTier) {
+        if (!hasAlignedInitialPage || pagerPhotos.isEmpty()) return@LaunchedEffect
+        delay(40L)
+        val dm = context.resources.displayMetrics
+        val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
+        val prefetchPx = NetworkAdaptiveImagePolicy.resolveViewerTargetPx(
+            baseMaxPx = baseTargetPx,
+            tier = networkTier,
+            isZoomedOrFullRequested = false
+        )
+        val currentIdx = pagerState.currentPage
+        val handles = mutableListOf<Disposable>()
+        try {
+            for (idx in listOf(currentIdx + 1, currentIdx - 1)) {
+                currentCoroutineContext().ensureActive()
+                val adj = pagerPhotos.getOrNull(idx) ?: continue
+                val verifiedLocal = if (onVerifyOrRecoverLocalUri != null && !adj.localUri.isNullOrBlank()) {
+                    when (val recovery = onVerifyOrRecoverLocalUri(adj, false)) {
+                        is UriRecoveryResult.Valid -> recovery.uriString
+                        is UriRecoveryResult.Recovered -> recovery.uriString
+                        is UriRecoveryResult.Unavailable -> null
+                    }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        checkBasicLocalUriReadable(context, adj.localUri)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                val baseKey = buildStablePhotoCacheKey(
+                    item = adj,
+                    resolvedUri = verifiedLocal ?: adj.localUri,
+                    cloudUniqueId = adj.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                )
+                val adjUri = verifiedLocal?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (adjUri != null) {
+                    ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                        context = context,
+                        imageUri = adjUri,
+                        baseCacheKey = baseKey,
+                        targetPx = prefetchPx,
+                        disableDiskCache = true
+                    )?.let { handles.add(it) }
+                } else {
+                    val cloudSource = (cloudResolveStates[adj.id] as? CloudImageResolveState.Ready)?.source
+                    when (cloudSource) {
+                        is File -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                            context = context,
+                            imageFile = cloudSource,
+                            baseCacheKey = baseKey,
+                            targetPx = prefetchPx,
+                            disableDiskCache = true
+                        )?.let { handles.add(it) }
+                        is ByteArray -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                            context = context,
+                            imageBytes = cloudSource,
+                            baseCacheKey = baseKey,
+                            targetPx = prefetchPx,
+                            disableDiskCache = true
+                        )?.let { handles.add(it) }
+                        is Uri -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                            context = context,
+                            imageUri = cloudSource,
+                            baseCacheKey = baseKey,
+                            targetPx = prefetchPx,
+                            disableDiskCache = true
+                        )?.let { handles.add(it) }
+                    }
+                }
+            }
+        } finally {
+            handles.forEach { it.dispose() }
+        }
+    }
+
+    // Chrome auto-hide after 3s of inactivity
+    val modalBlockingHide = showInfoSheet || showDeleteDialog || showRenameDialog || showAlbumSheet ||
+        showVaultVerifyDialog || shareTargetItem != null || saveEditDialogKind != null || isInlineRotating || isCropMode
+    LaunchedEffect(chromeVisible, autoHideTick, modalBlockingHide, isZoomed, isSlideshowActive) {
+        if (chromeVisible && !modalBlockingHide && !isZoomed && !isSlideshowActive) {
+            delay(TeleVaultTheme.ChromeAutoHideDelayMs)
+            chromeVisible = false
+        }
+    }
+
+    // Slideshow timer + KeepScreenOn
+    DisposableEffect(isSlideshowActive, isSlideshowPaused) {
+        val activity = context as? Activity
+        if (isSlideshowActive && !isSlideshowPaused) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    LaunchedEffect(isSlideshowActive, isSlideshowPaused, pagerState.currentPage, pagerPhotos.size) {
+        if (isSlideshowActive && !isSlideshowPaused && pagerPhotos.size > 1) {
+            delay(3_000L)
+            val nextPage = (pagerState.currentPage + 1) % pagerPhotos.size
+            pagerState.animateScrollToPage(nextPage, animationSpec = tween(420))
+        }
+    }
+
+    BackHandler {
+        when {
+            isCropMode -> isCropMode = false
+            isInlineRotating -> {
+                isInlineRotating = false
+                pendingRotationDeg = 0
+            }
+            isSlideshowActive -> isSlideshowActive = false
+            else -> onBack()
+        }
+    }
+
+    fun launchShareSheet(item: MediaItemEntity, externalViewOnly: Boolean = false) {
+        scope.launch {
+            val isLocalReady = !item.localUri.isNullOrBlank()
+            if (!isLocalReady) {
+                shareTargetItem = item
+                shareProgressPct = 5
+            }
+            val result = onPrepareShare(item) { pct -> shareProgressPct = pct }
+            shareTargetItem = null
+            result.onSuccess { payload ->
+                val intent = if (externalViewOnly) {
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(payload.contentUri, payload.mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = payload.mimeType
+                        putExtra(Intent.EXTRA_STREAM, payload.contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                val chooser = Intent.createChooser(
+                    intent,
+                    if (externalViewOnly) "Open ${item.displayName} with" else "Share ${item.displayName}"
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { context.startActivity(chooser) }
+                    .onFailure { onNotifyUser("No app available to open this photo") }
+                onCleanupShareTemp(payload.tempCacheFile)
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    onNotifyUser(err.localizedMessage ?: "Failed to prepare photo")
+                }
+            }
+        }
+    }
+
+    fun startDownloadToGallery(item: MediaItemEntity) {
+        scope.launch {
+            when (val outcome = onDownloadToGallery(item)) {
+                is DownloadToGalleryOutcome.AlreadyOnDevice -> {
+                    onNotifyUser("Already on this device")
+                }
+                is DownloadToGalleryOutcome.SavedToGallery -> {
+                    val res = snackbarHostState.showSnackbar(
+                        message = "Saved to Gallery",
+                        actionLabel = "Open",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(outcome.uri, item.mimeType.ifBlank { "image/*" })
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { context.startActivity(viewIntent) }
+                            .onFailure { onNotifyUser("No gallery viewer found") }
+                    }
+                }
+                is DownloadToGalleryOutcome.Failure -> {
+                    failedDownloadOutcome = item to outcome
+                }
+            }
+        }
+    }
+
+    fun executeWallpaperSet(item: MediaItemEntity) {
+        scope.launch {
+            val payload = onPrepareShare(item) {}.getOrNull()
+            if (payload == null) {
+                onNotifyUser("Download photo first to set wallpaper")
+                return@launch
+            }
+            val wm = WallpaperManager.getInstance(context)
+            val intentLaunched = runCatching {
+                val cropIntent = wm.getCropAndSetWallpaperIntent(payload.contentUri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(cropIntent)
+                true
+            }.getOrDefault(false)
+
+            if (!intentLaunched) {
+                val appliedDirect = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(payload.contentUri)?.use { stream ->
+                            val bmp = BitmapFactory.decodeStream(stream)
+                            if (bmp != null) {
+                                wm.setBitmap(bmp)
+                                bmp.recycle()
+                                true
+                            } else false
+                        } ?: false
+                    }.getOrDefault(false)
+                }
+                onNotifyUser(if (appliedDirect) "Wallpaper updated" else "Unable to set wallpaper")
+            }
+            onCleanupShareTemp(payload.tempCacheFile)
+        }
+    }
+
+    fun commitRotateOrCrop(item: MediaItemEntity, mode: EditedSaveMode, kind: String) {
+        scope.launch {
+            val res = if (kind == "rotate") {
+                onSaveRotated(item, pendingRotationDeg, mode)
+            } else {
+                isProcessingCrop = true
+                val (rect, steps, straight) = pendingCropAction ?: Triple(NormalizedCropRect(), 0, 0f)
+                val bmp = PhotoViewerMetadataExtractor.cropAndTransformBitmap(
+                    context = context,
+                    localUriStr = item.localUri,
+                    cropRect = rect,
+                    rotation90Steps = steps,
+                    straightenDegrees = straight
+                )
+                if (bmp == null) {
+                    isProcessingCrop = false
+                    Result.failure(IllegalStateException("Unable to crop image"))
+                } else {
+                    onSaveCropped(item, bmp, mode).also {
+                        bmp.recycle()
+                        isProcessingCrop = false
+                    }
+                }
+            }
+
+            isInlineRotating = false
+            pendingRotationDeg = 0
+            isCropMode = false
+            pendingCropAction = null
+
+            res.onSuccess { saved ->
+                onRefreshGallery()
+                val action = snackbarHostState.showSnackbar(
+                    message = "Saved",
+                    actionLabel = if (saved.undoBackupFile != null) "Undo" else null,
+                    duration = SnackbarDuration.Long
+                )
+                if (action == SnackbarResult.ActionPerformed) {
+                    onUndoEdit(saved, item.id)
+                        .onSuccess { onRefreshGallery() }
+                        .onFailure { onNotifyUser(it.localizedMessage ?: "Undo failed") }
+                }
+            }.onFailure { err ->
+                onNotifyUser(err.localizedMessage ?: "Save failed")
+            }
+        }
+    }
+
+    val canvasAlpha = (1f - (heroDragFraction * 0.65f)).coerceIn(0.35f, 1f)
+    val viewerBackdrop = palette.viewerBlack
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(viewerBackdrop.copy(alpha = canvasAlpha))
+    ) {
+        if (pagerPhotos.isEmpty()) {
+            Text(
+                text = "No photos available",
+                color = palette.text,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        } else {
+            val singlePageFling = PagerDefaults.flingBehavior(
+                state = pagerState,
+                pagerSnapDistance = PagerSnapDistance.atMost(1)
+            )
+            HorizontalPager(
+                state = pagerState,
+                key = { idx -> pagerPhotos[idx].id },
+                beyondViewportPageCount = 1,
+                flingBehavior = singlePageFling,
+                userScrollEnabled = !isZoomed && !isInlineRotating && !isCropMode,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("photo_viewer_pager")
+            ) { pageIndex ->
+                val pageItem = pagerPhotos[pageIndex]
+                val retryNonce = retryNonceById[pageItem.id] ?: 0
+                val localState = localResolveStates[pageItem.id]
+                val cloudState = cloudResolveStates[pageItem.id]
+
+                LaunchedEffect(pageItem.id, pageItem.localUri, retryNonce) {
+                    val forceRetry = retryNonce > 0
+                    val hasLocalCandidate = !pageItem.localUri.isNullOrBlank()
+                    val resolvedLocalUri: String? = if (hasLocalCandidate) {
+                        val cachedLocal = localResolveStates[pageItem.id]
+                        if (!forceRetry && cachedLocal is LocalUriResolveState.Ready &&
+                            cachedLocal.uriString == pageItem.localUri
+                        ) {
+                            cachedLocal.uriString
+                        } else {
+                            localResolveStates[pageItem.id] = LocalUriResolveState.Checking
+                            try {
+                                val recovery = if (onVerifyOrRecoverLocalUri != null) {
+                                    onVerifyOrRecoverLocalUri(pageItem, forceRetry)
+                                } else {
+                                    val okUri = withContext(Dispatchers.IO) {
+                                        checkBasicLocalUriReadable(context, pageItem.localUri)
+                                    }
+                                    if (okUri != null) {
+                                        UriRecoveryResult.Valid(okUri)
+                                    } else {
+                                        UriRecoveryResult.Unavailable("Original image unavailable")
+                                    }
+                                }
+                                when (recovery) {
+                                    is UriRecoveryResult.Valid -> {
+                                        localResolveStates[pageItem.id] = LocalUriResolveState.Ready(recovery.uriString)
+                                        recovery.uriString
+                                    }
+                                    is UriRecoveryResult.Recovered -> {
+                                        localResolveStates[pageItem.id] = LocalUriResolveState.Ready(recovery.uriString)
+                                        recovery.uriString
+                                    }
+                                    is UriRecoveryResult.Unavailable -> {
+                                        localResolveStates[pageItem.id] = LocalUriResolveState.Unavailable(recovery.reason)
+                                        null
+                                    }
+                                }
+                            } catch (ce: CancellationException) {
+                                localResolveStates.remove(pageItem.id)
+                                throw ce
+                            } catch (t: Throwable) {
+                                Log.w("TeleVaultPhotoViewer", "Local URI verification failed for ${pageItem.id}: ${t.message}")
+                                localResolveStates[pageItem.id] = LocalUriResolveState.Unavailable("Original image unavailable")
+                                null
+                            }
+                        }
+                    } else {
+                        localResolveStates[pageItem.id] = LocalUriResolveState.Unavailable("Original image unavailable")
+                        null
+                    }
+
+                    if (resolvedLocalUri != null) return@LaunchedEffect
+                    if (pageItem.cloudInternalId.isNullOrBlank()) return@LaunchedEffect
+
+                    val existingCloud = cloudResolveStates[pageItem.id]
+                    if (!forceRetry && (existingCloud is CloudImageResolveState.Ready || existingCloud is CloudImageResolveState.Loading)) {
+                        return@LaunchedEffect
+                    }
+                    cloudResolveStates[pageItem.id] = CloudImageResolveState.Loading
+                    val resolveResult: Result<Any> = try {
+                        if (onResolveCloudImageSourceResult != null) {
+                            onResolveCloudImageSourceResult(pageItem)
+                        } else {
+                            val legacy = onResolveCloudImageSource(pageItem)
+                            if (legacy != null) Result.success(legacy)
+                            else Result.failure(IllegalStateException("Original image unavailable"))
+                        }
+                    } catch (ce: CancellationException) {
+                        cloudResolveStates.remove(pageItem.id)
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+
+                    resolveResult.fold(
+                        onSuccess = { fetched ->
+                            cloudResolveStates[pageItem.id] = CloudImageResolveState.Ready(fetched)
+                        },
+                        onFailure = { err ->
+                            Log.e(
+                                "TeleVaultPhotoViewer",
+                                "Failed resolving cloud photo ${pageItem.id} (${pageItem.displayName}): ${err.message}",
+                                err
+                            )
+                            cloudResolveStates[pageItem.id] = CloudImageResolveState.Error(
+                                err.localizedMessage?.takeIf {
+                                    it.isNotBlank() &&
+                                        !it.contains("FileNotFoundException", ignoreCase = true) &&
+                                        !it.contains("Telegram", ignoreCase = true)
+                                } ?: "Unavailable"
+                            )
+                        }
+                    )
+                }
+
+                val verifiedLocalUri = (localState as? LocalUriResolveState.Ready)?.uriString
+                val isCheckingLocal = !pageItem.localUri.isNullOrBlank() &&
+                    (localState == null || localState is LocalUriResolveState.Checking)
+                val resolvedSource: Any? = verifiedLocalUri
+                    ?: if (!isCheckingLocal) (cloudState as? CloudImageResolveState.Ready)?.source else null
+                val isResolvingCloud = !isCheckingLocal && verifiedLocalUri == null &&
+                    !pageItem.cloudInternalId.isNullOrBlank() &&
+                    (cloudState == null || cloudState is CloudImageResolveState.Loading)
+                val isAnyResolving = isCheckingLocal || isResolvingCloud
+
+                val externalErrorMsg = when {
+                    isAnyResolving || resolvedSource != null -> null
+                    !pageItem.cloudInternalId.isNullOrBlank() -> (cloudState as? CloudImageResolveState.Error)?.message
+                    localState is LocalUriResolveState.Unavailable -> localState.reason
+                    else -> "Original image unavailable"
+                }
+
+                val cloudThumbFile = pageItem.cloudInternalId?.let { thumbnailFilesById[it] }
+                val memThumbBitmap = remember(
+                    pageItem.id,
+                    pageItem.deviceUniqueKey,
+                    pageItem.dateModifiedSec,
+                    pageItem.size,
+                    pageItem.volumeName
+                ) {
+                    ViewerImageCacheHelper.resolveCachedThumbnailBitmapForItem(
+                        context = context,
+                        deviceUniqueKey = pageItem.deviceUniqueKey,
+                        sizeBytes = pageItem.size,
+                        dateModifiedSec = pageItem.dateModifiedSec,
+                        volumeName = pageItem.volumeName
+                    )
+                }
+                val diskThumbFile by produceState<File?>(
+                    initialValue = cloudThumbFile,
+                    pageItem.id,
+                    pageItem.deviceUniqueKey,
+                    pageItem.dateModifiedSec,
+                    pageItem.size,
+                    pageItem.volumeName,
+                    cloudThumbFile,
+                    memThumbBitmap != null
+                ) {
+                    if (cloudThumbFile != null || memThumbBitmap != null) {
+                        value = cloudThumbFile
+                        return@produceState
+                    }
+                    value = withContext(Dispatchers.IO) {
+                        ViewerImageCacheHelper.resolveCachedThumbnailFileForItem(
+                            context = context,
+                            deviceUniqueKey = pageItem.deviceUniqueKey,
+                            sizeBytes = pageItem.size,
+                            dateTakenMs = pageItem.dateTaken,
+                            cloudThumbFile = null,
+                            dateModifiedSec = pageItem.dateModifiedSec,
+                            volumeName = pageItem.volumeName
+                        )
+                    }
+                }
+                val resolvedThumbPreview: Any? = memThumbBitmap ?: diskThumbFile
+
+                val effectiveUriForKey = verifiedLocalUri ?: pageItem.localUri
+                val stableCacheKey = buildStablePhotoCacheKey(
+                    item = pageItem,
+                    resolvedUri = effectiveUriForKey,
+                    cloudUniqueId = pageItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                ) + if (retryNonce > 0) "_r$retryNonce" else ""
+
+                val viewerResetKey = "${pageItem.id}_${pageItem.dateModifiedSec}_${pageItem.size}_${effectiveUriForKey.orEmpty().hashCode()}_$retryNonce"
+                val isCurrentPage = pageIndex == pagerState.currentPage
+                key(pageItem.id) {
+                    SubsampledPhotoCanvas(
+                        imageData = resolvedSource,
+                        localUriForRegion = verifiedLocalUri,
+                        thumbnailPreviewFile = cloudThumbFile,
+                        thumbnailPreviewData = resolvedThumbPreview,
+                        cacheKey = stableCacheKey,
+                        contentDescription = pageItem.displayName,
+                        resetKey = viewerResetKey,
+                        isExternalLoading = isAnyResolving,
+                        externalErrorMessage = externalErrorMsg,
+                        isCurrentPage = isCurrentPage,
+                        networkTier = networkTier,
+                        onAutoRecover = {
+                            val currentUriKey = verifiedLocalUri ?: pageItem.localUri.orEmpty()
+                            if (autoRecoverAttemptedUriById[pageItem.id] != currentUriKey) {
+                                autoRecoverAttemptedUriById[pageItem.id] = currentUriKey
+                                localResolveStates.remove(pageItem.id)
+                                retryNonceById[pageItem.id] = retryNonce + 1
+                            }
+                        },
+                        onRetry = {
+                            scope.launch {
+                                runCatching { onInvalidateCloudImageCache?.invoke(pageItem) }
+                                val dm = context.resources.displayMetrics
+                                val targetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
+                                val fullKey = ViewerImageCacheHelper.buildViewerCacheKey(stableCacheKey, targetPx)
+                                ViewerImageCacheHelper.evictViewerMemoryKey(context, fullKey)
+                                ViewerImageCacheHelper.evictViewerMemoryKey(context, "${fullKey}_sw")
+                                runCatching {
+                                    context.imageLoader.diskCache?.remove(fullKey)
+                                    context.imageLoader.diskCache?.remove("${fullKey}_sw")
+                                }
+                                autoRecoverAttemptedUriById.remove(pageItem.id)
+                                localResolveStates.remove(pageItem.id)
+                                cloudResolveStates.remove(pageItem.id)
+                                retryNonceById[pageItem.id] = retryNonce + 1
+                            }
+                        },
+                        onOpenExternal = if (verifiedLocalUri != null || !pageItem.cloudInternalId.isNullOrBlank()) {
+                            { launchShareSheet(pageItem, externalViewOnly = true) }
+                        } else null,
+                        inlinePreviewRotationDeg = if (isCurrentPage && isInlineRotating) animatedRotationDeg.toFloat() else 0f,
+                        isRotationPreview = isCurrentPage && isInlineRotating,
+                        onTap = {
+                            if (isSlideshowActive) {
+                                isSlideshowPaused = !isSlideshowPaused
+                            } else if (!isInlineRotating) {
+                                chromeVisible = !chromeVisible
+                                autoHideTick++
+                            }
+                        },
+                        onSwipeDownDismiss = onBack,
+                        onSwipeUpInfo = {
+                            chromeVisible = true
+                            showInfoSheet = true
+                        },
+                        onHeroDragFractionChanged = { frac ->
+                            if (isCurrentPage) heroDragFraction = frac
+                        },
+                        onZoomChanged = { zoomed ->
+                            if (isCurrentPage) isZoomed = zoomed
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+
+        if (activePhoto != null && !isCropMode) {
+                val viewerAnimsEnabled = com.example.ui.theme.LocalAnimationsEnabled.current
+                val viewerEnterMs = if (viewerAnimsEnabled) com.example.ui.theme.TeleVaultMotion.MenuCloseMs else 0
+                val viewerExitMs = if (viewerAnimsEnabled) com.example.ui.theme.TeleVaultMotion.TabCrossfadeMs else 0
+                AnimatedVisibility(
+                    visible = (chromeVisible || isInlineRotating) && !isSlideshowActive,
+                    enter = fadeIn(tween(viewerEnterMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    exit = fadeOut(tween(viewerExitMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    modifier = Modifier.align(Alignment.TopCenter)
+                ) {
+                    val activeTransfer = transferStates[activePhoto.id]
+                    PhotoViewerTopChrome(
+                        item = activePhoto,
+                        positionIndex = pagerState.currentPage,
+                        totalCount = pagerPhotos.size,
+                        transferState = activeTransfer,
+                        onBack = onBack,
+                        onToggleFavorite = {
+                            autoHideTick++
+                            onToggleFavorite(activePhoto)
+                        },
+                        onCancelDownload = { onCancelDownload(activePhoto) },
+                        onOpenInfo = {
+                            autoHideTick++
+                            showInfoSheet = true
+                        },
+                        onToggleSlideshow = {
+                            isSlideshowActive = !isSlideshowActive
+                            isSlideshowPaused = false
+                            if (isSlideshowActive) chromeVisible = false
+                        },
+                        isSlideshowActive = isSlideshowActive,
+                        onRename = { showRenameDialog = true },
+                        onSetWallpaper = { executeWallpaperSet(activePhoto) },
+                        onOpenWith = { launchShareSheet(activePhoto, externalViewOnly = true) },
+                        onAddToAlbum = { showAlbumSheet = true },
+                        onHideInVault = { showVaultVerifyDialog = true },
+                        onDelete = { showDeleteDialog = true }
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = chromeVisible || isInlineRotating,
+                    enter = fadeIn(tween(viewerEnterMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    exit = fadeOut(tween(viewerExitMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                ) {
+                    if (!isSlideshowActive) {
+                        PhotoViewerBottomChrome(
+                            activeItem = activePhoto,
+                            isInlineRotating = isInlineRotating,
+                            inlineRotationDeg = pendingRotationDeg,
+                            onShare = {
+                                autoHideTick++
+                                launchShareSheet(activePhoto)
+                            },
+                            onDownload = {
+                                autoHideTick++
+                                startDownloadToGallery(activePhoto)
+                            },
+                            onBackup = {
+                                autoHideTick++
+                                if (activePhoto.parsedBackupState == MediaBackupState.BACKED_UP) {
+                                    onNotifyUser("Already backed up")
+                                } else {
+                                    onBackup(activePhoto)
+                                }
+                            },
+                            onRotate = {
+                                if (activePhoto.localUri.isNullOrBlank()) {
+                                    onNotifyUser("Download photo first to rotate")
+                                } else {
+                                    isInlineRotating = true
+                                    pendingRotationDeg = 90
+                                    chromeVisible = true
+                                }
+                            },
+                            onCrop = {
+                                if (activePhoto.localUri.isNullOrBlank()) {
+                                    onNotifyUser("Download photo first to crop")
+                                } else {
+                                    isCropMode = true
+                                }
+                            },
+                            onRotateStepCw = { pendingRotationDeg = (pendingRotationDeg + 90) },
+                            onCancelRotate = {
+                                isInlineRotating = false
+                                pendingRotationDeg = 0
+                            },
+                            onSaveRotate = {
+                                if (pendingRotationDeg % 360 == 0) {
+                                    isInlineRotating = false
+                                } else {
+                                    saveEditDialogKind = "rotate"
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // Floating Slideshow Status Pill
+                AnimatedVisibility(
+                    visible = isSlideshowActive,
+                    enter = fadeIn(tween(TeleVaultTheme.FadeDurationMs)),
+                    exit = fadeOut(tween(TeleVaultTheme.FadeDurationMs)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 14.dp)
+                ) {
+                    ViewerFlatChromeSurface(
+                        shape = RoundedCornerShape(TeleVaultTheme.PillCornerRadius),
+                        modifier = Modifier.clickable { isSlideshowActive = false }
+                    ) {
+                        Text(
+                            text = if (isSlideshowPaused) "Slideshow Paused • Tap photo to resume • Tap here to exit"
+                            else "Slideshow Playing • Tap to pause",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontSize = 11.sp,
+                            color = palette.textPrimary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            // Fullscreen Interactive Crop Overlay
+            if (isCropMode && activePhoto != null) {
+                PhotoCropEditorOverlay(
+                    localUriString = activePhoto.localUri,
+                    displayName = activePhoto.displayName,
+                    isProcessingSave = isProcessingCrop,
+                    onCancel = { isCropMode = false },
+                    onApplyCrop = { rect, steps, straight ->
+                        pendingCropAction = Triple(rect, steps, straight)
+                        saveEditDialogKind = "crop"
+                    }
+                )
+            }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 78.dp)
+            )
+        }
+
+    // ---- Modal Sheets & Dialogs ----
+    if (showInfoSheet && activePhoto != null) {
+        var exifInfo by remember(activePhoto.id, activePhoto.localUri) {
+            mutableStateOf(
+                PhotoExifInfo(
+                    widthPx = activePhoto.width,
+                    heightPx = activePhoto.height,
+                    dateTakenFormatted = PhotoViewerMetadataExtractor.formatDateTimeLabel(activePhoto.dateTaken)
+                        .takeIf { it.isNotBlank() }
+                )
+            )
+        }
+        LaunchedEffect(activePhoto.id, activePhoto.localUri) {
+            exifInfo = PhotoViewerMetadataExtractor.extractExif(
+                context = context,
+                localUriStr = activePhoto.localUri,
+                fallbackWidth = activePhoto.width,
+                fallbackHeight = activePhoto.height,
+                fallbackDateMs = activePhoto.dateTaken
+            )
+        }
+        PhotoInfoBottomSheet(
+            item = activePhoto,
+            exifInfo = exifInfo,
+            onDismiss = { showInfoSheet = false }
+        )
+    }
+
+    if (showDeleteDialog && activePhoto != null) {
+        PhotoDeleteOptionsDialog(
+            displayName = activePhoto.displayName,
+            hasLocalCopy = !activePhoto.localUri.isNullOrBlank(),
+            hasCloudCopy = activePhoto.cloudInternalId != null,
+            onSelectScope = { deleteScope ->
+                showDeleteDialog = false
+                val target = activePhoto
+                val localUri = target.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val performRoomTrash = {
+                    scope.launch {
+                        onMoveToTrash(target, deleteScope).onSuccess { restoreSnap ->
+                            onRefreshGallery()
+                            if (pagerPhotos.size <= 1) onBack()
+                            val res = snackbarHostState.showSnackbar(
+                                message = "Moved to Trash (30 days)",
+                                actionLabel = "Undo",
+                                duration = SnackbarDuration.Long
+                            )
+                            if (res == SnackbarResult.ActionPerformed) {
+                                onRestoreTrash(restoreSnap)
+                                onRefreshGallery()
+                            }
+                        }.onFailure { err ->
+                            onNotifyUser(err.localizedMessage ?: "Delete failed")
+                        }
+                    }
+                }
+                if ((deleteScope == DeleteMediaScope.DEVICE_ONLY || deleteScope == DeleteMediaScope.BOTH) &&
+                    localUri != null && localUri.scheme == "content"
+                ) {
+                    onRequestDeviceDelete(localUri) {
+                        performRoomTrash()
+                    }
+                } else {
+                    performRoomTrash()
+                }
+            },
+            onDismiss = { showDeleteDialog = false }
+        )
+    }
+
+    if (saveEditDialogKind != null && activePhoto != null) {
+        val kind = saveEditDialogKind!!
+        val canReplace = !activePhoto.localUri.isNullOrBlank() && activePhoto.localUri!!.startsWith("content://")
+        PhotoSaveEditModeDialog(
+            title = if (kind == "rotate") "Save Rotated Photo" else "Save Cropped Photo",
+            canReplaceOriginal = canReplace,
+            onSelectMode = { mode ->
+                saveEditDialogKind = null
+                commitRotateOrCrop(activePhoto, mode, kind)
+            },
+            onDismiss = { saveEditDialogKind = null }
+        )
+    }
+
+    if (showRenameDialog && activePhoto != null) {
+        PhotoRenameDialog(
+            currentName = activePhoto.displayName,
+            onConfirm = { newName ->
+                showRenameDialog = false
+                onRename(activePhoto, newName)
+            },
+            onDismiss = { showRenameDialog = false }
+        )
+    }
+
+    if (showAlbumSheet && activePhoto != null) {
+        PhotoAddToAlbumSheet(
+            albums = albums,
+            currentAlbumId = activePhoto.albumId,
+            onSelectAlbum = { albumId -> onAssignAlbum(activePhoto, albumId) },
+            onCreateAlbum = { name -> onCreateAlbumAndAssign(name, activePhoto) },
+            onDismiss = { showAlbumSheet = false }
+        )
+    }
+
+    if (showVaultVerifyDialog && activePhoto != null) {
+        PhotoVaultVerifyDialog(
+            hasVaultPin = hasVaultPin,
+            biometricEnabled = vaultBiometricEnabled,
+            onVerifyPin = onVerifyVaultPin,
+            onVerified = {
+                showVaultVerifyDialog = false
+                onHideInVault(activePhoto)
+                if (pagerPhotos.size <= 1) onBack()
+            },
+            onDismiss = { showVaultVerifyDialog = false }
+        )
+    }
+
+    shareTargetItem?.let { item ->
+        SharePrepareProgressDialog(
+            fileName = item.displayName,
+            progressPercent = shareProgressPct,
+            onCancel = {
+                onCancelShare(item)
+                shareTargetItem = null
+            }
+        )
+    }
+
+    failedDownloadOutcome?.let { (item, failure) ->
+        NeuDialog(
+            onDismissRequest = { failedDownloadOutcome = null },
+            title = when {
+                failure.isStorageFull -> "Storage Full"
+                failure.isNetworkError -> "Network Error"
+                else -> "Download Failed"
+            }
+        ) {
+            Text(
+                text = failure.message,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = palette.mutedText
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuPillButton(
+                    onClick = { failedDownloadOutcome = null },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.text
+                    )
+                }
+                NeuPillButton(
+                    onClick = {
+                        failedDownloadOutcome = null
+                        startDownloadToGallery(item)
+                    },
+                    isAccent = true,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Retry",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.onAccent
+                    )
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,2023 @@
+package com.example.audio
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.example.core.util.CloudHiddenFilter
+import com.example.core.util.HashUtils
+import com.example.database.CloudFileEntity
+import com.example.storage.CloudOperationsRepository
+import com.example.storage.StorageRepository
+import com.example.storage.VideoPlayTarget
+import com.example.viewer.TdLibVideoDataSource
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+@Immutable
+data class AudioPlaybackState(
+    val activeTrack: CloudFileEntity? = null,
+    val activeMusicTrack: MusicTrack? = null,
+    val queue: List<CloudFileEntity> = emptyList(),
+    val musicQueue: List<MusicTrack> = emptyList(),
+    val activeIndex: Int = -1,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isLoadingFile: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val activeMeta: AudioTrackMeta? = null,
+    val trackMetadataMap: Map<String, AudioTrackMeta> = emptyMap(),
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val playbackSpeed: Float = 1.0f,
+    val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
+    val sleepTimerRemainingMs: Long = 0L,
+    val offlineSavingIds: Set<String> = emptySet(),
+    val errorMessage: String? = null,
+    val statusBanner: String? = null,
+    val sortMode: LibrarySortMode = LibrarySortMode.RECENT,
+    val favoritesOnlyFilter: Boolean = false,
+    val isPickingAiSong: Boolean = false,
+    val aiPickReason: String? = null,
+    val aiOnlineModeEnabled: Boolean = false,
+    val recentAiPickIds: List<String> = emptyList(),
+    val equalizerState: EqualizerState = EqualizerState(),
+    val playlists: List<MusicPlaylist> = emptyList()
+) {
+    val hasActiveTrack: Boolean get() = activeMusicTrack != null || activeTrack != null
+    val canSkipNext: Boolean get() = musicQueue.size > 1 && activeIndex in musicQueue.indices
+    val canSkipPrevious: Boolean get() = musicQueue.isNotEmpty() && activeIndex in musicQueue.indices
+}
+
+@Singleton
+class AudioPlaybackController @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val storageRepository: StorageRepository,
+    private val cloudOperationsRepository: CloudOperationsRepository,
+    private val audioMetadataReader: AudioMetadataReader,
+    private val preferencesStore: MusicPlayerPreferencesStore,
+    private val transportBridge: MusicServiceTransportBridge,
+    private val equalizerController: AudioEqualizerController,
+    private val onlineAiRecommender: OnlineMusicAiRecommender
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _state = MutableStateFlow(AudioPlaybackState())
+    val state: StateFlow<AudioPlaybackState> = _state.asStateFlow()
+
+    private val musicOfflineDir by lazy {
+        File(context.filesDir, "music_offline").apply { mkdirs() }
+    }
+
+    private val controllerMutex = Mutex()
+    private var controller: MediaController? = null
+    private var loadJob: Job? = null
+    private var retryJob: Job? = null
+    private var positionTickerJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var recoveryJob: Job? = null
+    private var activeUnpinnedTrackRef: Pair<String, Int?>? = null
+
+    private var latestCloudTracks: List<CloudFileEntity> = emptyList()
+    private var latestSession: PersistedMusicSession = PersistedMusicSession()
+    private var lastStructuralSessionKey: Int? = null
+    private var restoredColdStartApplied = false
+    private var metadataRecoveryStarted = false
+    private var shuffleOrder: List<Int> = emptyList()
+    private var lastPersistedPositionTickMs: Long = 0L
+
+    @Volatile
+    private var desiredPlayWhenReady: Boolean = false
+    @Volatile
+    private var playRequestGeneration: Long = 0L
+    private var transientRetryAttemptedTrackId: String? = null
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val ctrl = controller
+            val activeId = _state.value.activeMusicTrack?.id
+            val ctrlItemId = ctrl?.currentMediaItem?.mediaId
+            if (_state.value.isLoadingFile && activeId != null && ctrlItemId != null && ctrlItemId != activeId) {
+                return
+            }
+            val pos = ctrl?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
+            val dur = ctrl?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
+            _state.update { current ->
+                current.copy(
+                    isPlaying = isPlaying,
+                    positionMs = pos,
+                    durationMs = dur
+                )
+            }
+            if (isPlaying) {
+                transientRetryAttemptedTrackId = null
+                startPositionTicker()
+            } else {
+                stopPositionTicker()
+                if (ctrl != null && ctrl.playbackState != Player.STATE_BUFFERING && ctrl.playbackState != Player.STATE_IDLE) {
+                    persistLastPositionAsync(_state.value.activeMusicTrack?.id, pos)
+                }
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Sync desired state only for external/system changes (e.g. audio focus loss, noisy disconnect, notification pause).
+            if (!_state.value.isLoadingFile &&
+                reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM
+            ) {
+                desiredPlayWhenReady = playWhenReady
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val ctrl = controller
+            val activeId = _state.value.activeMusicTrack?.id
+            val ctrlItemId = ctrl?.currentMediaItem?.mediaId
+            if (_state.value.isLoadingFile && activeId != null && ctrlItemId != null && ctrlItemId != activeId) {
+                return
+            }
+            val isBuffering = playbackState == Player.STATE_BUFFERING
+            _state.update { current ->
+                current.copy(
+                    isBuffering = isBuffering,
+                    durationMs = ctrl?.duration?.takeIf { it > 0L } ?: current.durationMs,
+                    positionMs = ctrl?.currentPosition?.coerceAtLeast(0L) ?: current.positionMs
+                )
+            }
+            if (playbackState == Player.STATE_ENDED &&
+                (activeId == null || ctrlItemId == null || ctrlItemId == activeId)
+            ) {
+                handleTrackCompleted()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val activeTrack = _state.value.activeMusicTrack
+            val decision = AudioPlaybackErrorHandler.classify(
+                errorCode = error.errorCode,
+                formatLabel = activeTrack?.formatLabel,
+                fallbackMessage = error.localizedMessage,
+                alreadyRetried = activeTrack != null && transientRetryAttemptedTrackId == activeTrack.id,
+                wantsPlayback = desiredPlayWhenReady
+            )
+
+            if (activeTrack != null && decision.shouldRetryOnce) {
+                transientRetryAttemptedTrackId = activeTrack.id
+                val retryPos = _state.value.positionMs.coerceAtLeast(0L)
+                _state.update {
+                    it.copy(
+                        isBuffering = true,
+                        errorMessage = null,
+                        statusBanner = decision.statusBanner ?: "Reconnecting audio stream..."
+                    )
+                }
+                retryJob?.cancel()
+                retryJob = scope.launch {
+                    delay(decision.retryDelayMs)
+                    if (isActive && desiredPlayWhenReady && _state.value.activeMusicTrack?.id == activeTrack.id) {
+                        playMusicTrack(activeTrack.id, initialSeekMs = retryPos)
+                    }
+                }
+                return
+            }
+
+            retryJob?.cancel()
+            retryJob = null
+            desiredPlayWhenReady = false
+            stopPositionTicker()
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    isLoadingFile = false,
+                    errorMessage = decision.userMessage
+                )
+            }
+        }
+    }
+
+    init {
+        transportBridge.onSkipNext = { seekToNext() }
+        transportBridge.onSkipPrevious = { seekToPrevious() }
+        transportBridge.canSkipQueue = { _state.value.musicQueue.size > 1 }
+        transportBridge.onAudioSessionIdChanged = { sessionId ->
+            scope.launch {
+                equalizerController.attachToSession(
+                    sessionId = sessionId,
+                    savedEnabled = latestSession.equalizerEnabled,
+                    savedPreset = latestSession.equalizerPreset
+                )
+            }
+        }
+        val activeSessionId = transportBridge.currentAudioSessionId
+        if (activeSessionId > 0) {
+            scope.launch {
+                equalizerController.attachToSession(
+                    sessionId = activeSessionId,
+                    savedEnabled = latestSession.equalizerEnabled,
+                    savedPreset = latestSession.equalizerPreset
+                )
+            }
+        }
+
+        scope.launch {
+            equalizerController.state.collect { eqState ->
+                _state.update { it.copy(equalizerState = eqState) }
+            }
+        }
+
+        scope.launch {
+            val cachedRoomMap = audioMetadataReader.loadAllCachedFromRoom()
+            if (cachedRoomMap.isNotEmpty()) {
+                _state.update { current ->
+                    val merged = cachedRoomMap.toMutableMap()
+                    current.trackMetadataMap.forEach { (id, live) ->
+                        val prev = merged[id]
+                        if (prev == null || (live.lastVerifiedMs >= prev.lastVerifiedMs)) {
+                            merged[id] = live
+                        }
+                    }
+                    current.copy(trackMetadataMap = merged)
+                }
+                rebuildLibraryAndState(applyColdStartRestore = false)
+            }
+        }
+
+        scope.launch {
+            preferencesStore.sessionFlow.collect { session ->
+                latestSession = session
+                val structuralKey = computeStructuralSessionKey(session)
+                if (structuralKey != lastStructuralSessionKey || !restoredColdStartApplied) {
+                    lastStructuralSessionKey = structuralKey
+                    rebuildLibraryAndState(applyColdStartRestore = !restoredColdStartApplied)
+                }
+                if (!metadataRecoveryStarted &&
+                    session.metadataRecoveryVersion < AudioMetadataReader.CURRENT_RECOVERY_VERSION &&
+                    (session.localTracks.isNotEmpty() || latestCloudTracks.isNotEmpty())
+                ) {
+                    triggerOneTimeMetadataRecovery(session.localTracks, latestCloudTracks)
+                }
+            }
+        }
+    }
+
+    private fun triggerOneTimeMetadataRecovery(
+        localTracks: List<PersistedLocalTrack>,
+        cloudTracks: List<CloudFileEntity>
+    ) {
+        if (metadataRecoveryStarted) return
+        metadataRecoveryStarted = true
+        recoveryJob?.cancel()
+        recoveryJob = scope.launch(Dispatchers.IO) {
+            val recoveredMap = LinkedHashMap<String, AudioTrackMeta>()
+            for (local in localTracks) {
+                if (!isActive) return@launch
+                val offlineFile = local.offlineFilePath?.takeIf { it.isNotBlank() }?.let(::File)
+                    ?.takeIf { it.exists() && it.length() > 0L }
+                val meta = when {
+                    offlineFile != null -> audioMetadataReader.readMetadataFromFile(
+                        trackId = local.id,
+                        file = offlineFile,
+                        displayFilename = local.displayFilename,
+                        fallbackDurationMs = local.durationMs,
+                        forceVerify = true
+                    )
+                    else -> {
+                        val parsedUri = runCatching { Uri.parse(local.uriString) }.getOrNull()
+                        if (parsedUri != null) {
+                            audioMetadataReader.readMetadataFromUri(
+                                trackId = local.id,
+                                uri = parsedUri,
+                                displayFilename = local.displayFilename,
+                                fallbackDurationMs = local.durationMs,
+                                forceVerify = true
+                            )
+                        } else null
+                    }
+                }
+                if (meta != null) {
+                    recoveredMap[local.id] = meta
+                }
+            }
+            for (cloud in cloudTracks) {
+                if (!isActive) return@launch
+                val meta = audioMetadataReader.readMetadata(cloud, forceVerify = true)
+                recoveredMap[cloud.internalId] = meta
+            }
+            if (recoveredMap.isNotEmpty()) {
+                _state.update { current ->
+                    current.copy(trackMetadataMap = current.trackMetadataMap + recoveredMap)
+                }
+                preferencesStore.updateSession { s ->
+                    s.copy(
+                        localTracks = s.localTracks.map { local ->
+                            val meta = recoveredMap[local.id] ?: return@map local
+                            local.copy(
+                                title = meta.title.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) } ?: local.title,
+                                artist = meta.artist ?: local.artist,
+                                albumArtist = meta.albumArtist ?: local.albumArtist,
+                                album = meta.album ?: local.album,
+                                trackNumber = meta.trackNumber ?: local.trackNumber,
+                                discNumber = meta.discNumber ?: local.discNumber,
+                                year = meta.year ?: local.year,
+                                genre = meta.genre ?: local.genre,
+                                durationMs = meta.durationMs.takeIf { it > 0L } ?: local.durationMs,
+                                artworkPath = meta.artworkPath ?: local.artworkPath
+                            )
+                        },
+                        metadataRecoveryVersion = AudioMetadataReader.CURRENT_RECOVERY_VERSION
+                    )
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    rebuildLibraryAndState(applyColdStartRestore = false)
+                }
+            } else {
+                preferencesStore.updateSession { s ->
+                    s.copy(metadataRecoveryVersion = AudioMetadataReader.CURRENT_RECOVERY_VERSION)
+                }
+            }
+        }
+    }
+
+    private fun computeStructuralSessionKey(session: PersistedMusicSession): Int {
+        var result = session.localTracks.hashCode()
+        result = 31 * result + session.queueOrder.hashCode()
+        result = 31 * result + session.excludedCloudIds.hashCode()
+        result = 31 * result + session.shuffleEnabled.hashCode()
+        result = 31 * result + session.repeatMode.hashCode()
+        result = 31 * result + session.playbackSpeed.hashCode()
+        result = 31 * result + session.sortMode.hashCode()
+        result = 31 * result + session.favoritesOnlyFilter.hashCode()
+        result = 31 * result + session.aiOnlineModeEnabled.hashCode()
+        result = 31 * result + session.recentAiPickIds.hashCode()
+        result = 31 * result + session.trackStats.hashCode()
+        return result
+    }
+
+    fun syncCloudAudioTracks(cloudAudioFiles: List<CloudFileEntity>) {
+        latestCloudTracks = cloudAudioFiles
+        rebuildLibraryAndState(applyColdStartRestore = !restoredColdStartApplied)
+        if (!metadataRecoveryStarted &&
+            latestSession.metadataRecoveryVersion < AudioMetadataReader.CURRENT_RECOVERY_VERSION &&
+            cloudAudioFiles.isNotEmpty()
+        ) {
+            triggerOneTimeMetadataRecovery(latestSession.localTracks, cloudAudioFiles)
+        }
+    }
+
+    private fun rebuildLibraryAndState(applyColdStartRestore: Boolean) {
+        val currentState = _state.value
+        val session = latestSession
+
+        val mergedQueue = MusicQueueEngine.mergeAndOrderTracks(
+            cloudTracks = latestCloudTracks,
+            localTracks = session.localTracks,
+            excludedCloudIds = session.excludedCloudIds,
+            queueOrder = session.queueOrder,
+            metadataMap = currentState.trackMetadataMap,
+            offlineSavingIds = currentState.offlineSavingIds,
+            trackStats = session.trackStats
+        )
+
+        val currentActiveId = currentState.activeMusicTrack?.id
+        val resolvedActiveTrack: MusicTrack?
+        val resolvedIndex: Int
+        var resolvedPosition = currentState.positionMs
+        var resolvedDuration = currentState.durationMs
+
+        if (currentActiveId != null) {
+            val idx = mergedQueue.indexOfFirst { it.id == currentActiveId }
+            val isExplicitlyExcluded = currentActiveId in session.excludedCloudIds
+            val isBoundToController = controller?.currentMediaItem?.mediaId == currentActiveId
+            val awaitingInitialCloudSync = !currentActiveId.startsWith("local_") && latestCloudTracks.isEmpty()
+            if (idx >= 0) {
+                resolvedActiveTrack = mergedQueue[idx]
+                resolvedIndex = idx
+                if (resolvedDuration <= 0L && resolvedActiveTrack.durationMs > 0L) {
+                    resolvedDuration = resolvedActiveTrack.durationMs
+                }
+            } else if (!isExplicitlyExcluded && (currentState.isPlaying || currentState.isLoadingFile || currentState.isBuffering || currentActiveId.startsWith("video_bg_") || isBoundToController || awaitingInitialCloudSync)) {
+                // Never clobber an active/paused loaded track due to a transient sync emission.
+                resolvedActiveTrack = currentState.activeMusicTrack
+                resolvedIndex = -1
+            } else {
+                resolvedActiveTrack = mergedQueue.firstOrNull()
+                resolvedIndex = if (resolvedActiveTrack != null) 0 else -1
+                resolvedPosition = 0L
+                resolvedDuration = resolvedActiveTrack?.durationMs ?: 0L
+            }
+        } else if (applyColdStartRestore && mergedQueue.isNotEmpty()) {
+            restoredColdStartApplied = true
+            val restoredIdx = session.lastTrackId?.let { lastId ->
+                mergedQueue.indexOfFirst { it.id == lastId }
+            }?.takeIf { it >= 0 } ?: 0
+            resolvedActiveTrack = mergedQueue[restoredIdx]
+            resolvedIndex = restoredIdx
+            resolvedDuration = resolvedActiveTrack.durationMs
+            val targetPos = if (session.lastTrackId == resolvedActiveTrack.id) session.lastPositionMs else 0L
+            resolvedPosition = if (resolvedDuration > 0L) targetPos.coerceIn(0L, resolvedDuration) else targetPos.coerceAtLeast(0L)
+        } else {
+            resolvedActiveTrack = mergedQueue.firstOrNull()
+            resolvedIndex = if (resolvedActiveTrack != null) 0 else -1
+            if (resolvedActiveTrack != null && resolvedDuration <= 0L) {
+                resolvedDuration = resolvedActiveTrack.durationMs
+            }
+        }
+
+        val resolvedMeta = resolvedActiveTrack?.let { track ->
+            currentState.trackMetadataMap[track.id] ?: AudioTrackMeta(
+                internalId = track.id,
+                title = track.title,
+                artist = track.artist,
+                album = track.album,
+                durationMs = resolvedDuration.takeIf { it > 0L } ?: track.durationMs,
+                artworkPath = track.artworkPath
+            )
+        }
+
+        if (session.shuffleEnabled && (shuffleOrder.size != mergedQueue.size)) {
+            shuffleOrder = MusicQueueEngine.buildShuffleOrder(mergedQueue.size, resolvedIndex)
+        }
+
+        _state.update { st ->
+            st.copy(
+                activeTrack = resolvedActiveTrack?.cloudFile,
+                activeMusicTrack = resolvedActiveTrack,
+                queue = mergedQueue.mapNotNull { it.cloudFile },
+                musicQueue = mergedQueue,
+                activeIndex = resolvedIndex,
+                positionMs = resolvedPosition,
+                durationMs = resolvedDuration,
+                activeMeta = resolvedMeta ?: st.activeMeta,
+                shuffleEnabled = session.shuffleEnabled,
+                repeatMode = session.repeatMode,
+                playbackSpeed = MusicQueueEngine.clampPlaybackSpeed(session.playbackSpeed),
+                sortMode = session.sortMode,
+                favoritesOnlyFilter = session.favoritesOnlyFilter,
+                aiOnlineModeEnabled = session.aiOnlineModeEnabled,
+                recentAiPickIds = session.recentAiPickIds,
+                aiPickReason = st.aiPickReason ?: session.lastAiPickReason,
+                playlists = session.playlists
+            )
+        }
+    }
+
+    fun prefetchMetadataForTracks(tracks: List<CloudFileEntity>) {
+        if (tracks.isEmpty()) return
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch(Dispatchers.IO) {
+            val initialMap = tracks.associate { track ->
+                track.internalId to audioMetadataReader.getCachedOrFallback(track)
+            }
+            _state.update { current ->
+                val merged = current.trackMetadataMap.toMutableMap()
+                for ((id, candidate) in initialMap) {
+                    val existing = merged[id]
+                    if (existing == null ||
+                        (existing.artworkPath == null && candidate.artworkPath != null) ||
+                        (existing.durationMs <= 0L && candidate.durationMs > 0L) ||
+                        (existing.extractionStatus !in AudioMetadataReader.VERIFIED_STATUSES &&
+                            candidate.extractionStatus in AudioMetadataReader.VERIFIED_STATUSES)
+                    ) {
+                        merged[id] = candidate
+                    }
+                }
+                current.copy(trackMetadataMap = merged)
+            }
+
+            // Batch updates to prevent recomposition storms on large (1,000+ track) libraries.
+            val pendingBatch = LinkedHashMap<String, AudioTrackMeta>()
+            var lastFlushMs = System.currentTimeMillis()
+            fun flushBatch() {
+                if (pendingBatch.isEmpty()) return
+                val snapshot = LinkedHashMap(pendingBatch)
+                pendingBatch.clear()
+                lastFlushMs = System.currentTimeMillis()
+                _state.update { current ->
+                    val updatedMap = current.trackMetadataMap.toMutableMap()
+                    var updatedActiveMeta = current.activeMeta
+                    for ((id, meta) in snapshot) {
+                        val existing = updatedMap[id]
+                        val mergedMeta = mergeAudioTrackMeta(existing, meta)
+                        updatedMap[id] = mergedMeta
+                        if (current.activeMusicTrack?.id == id) {
+                            updatedActiveMeta = mergedMeta
+                        }
+                    }
+                    current.copy(
+                        trackMetadataMap = updatedMap,
+                        activeMeta = updatedActiveMeta
+                    )
+                }
+            }
+
+            for (track in tracks) {
+                if (!isActive) break
+                val meta = audioMetadataReader.readMetadata(track)
+                pendingBatch[track.internalId] = meta
+                val now = System.currentTimeMillis()
+                if (pendingBatch.size >= 8 || now - lastFlushMs >= 120L) {
+                    flushBatch()
+                }
+            }
+            flushBatch()
+            withContext(Dispatchers.Main.immediate) {
+                rebuildLibraryAndState(applyColdStartRestore = false)
+            }
+        }
+    }
+
+    private fun mergeAudioTrackMeta(existing: AudioTrackMeta?, incoming: AudioTrackMeta): AudioTrackMeta {
+        if (existing == null) return incoming
+        return incoming.copy(
+            title = incoming.title.takeUnless {
+                AudioMetadataNormalizer.isInternalOrTechnicalCode(it) ||
+                    it.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true)
+            } ?: existing.title,
+            artist = incoming.artist ?: existing.artist,
+            albumArtist = incoming.albumArtist ?: existing.albumArtist,
+            album = incoming.album ?: existing.album,
+            trackNumber = incoming.trackNumber ?: existing.trackNumber,
+            discNumber = incoming.discNumber ?: existing.discNumber,
+            year = incoming.year ?: existing.year,
+            genre = incoming.genre ?: existing.genre,
+            durationMs = if (incoming.durationMs > 0L) incoming.durationMs else existing.durationMs,
+            artworkPath = incoming.artworkPath ?: existing.artworkPath,
+            sampleRateHz = if (incoming.sampleRateHz > 0) incoming.sampleRateHz else existing.sampleRateHz,
+            bitDepth = if (incoming.bitDepth > 0) incoming.bitDepth else existing.bitDepth,
+            channels = if (incoming.channels > 0) incoming.channels else existing.channels,
+            bitrateKbps = if (incoming.bitrateKbps > 0) incoming.bitrateKbps else existing.bitrateKbps
+        )
+    }
+
+    fun playTrack(track: CloudFileEntity, queue: List<CloudFileEntity> = listOf(track)) {
+        val requestGeneration = ++playRequestGeneration
+        scope.launch {
+            val incomingIds = queue.map { it.internalId }
+            val currentSession = preferencesStore.getSnapshot()
+            if (track.internalId in currentSession.excludedCloudIds || currentSession.queueOrder.isEmpty()) {
+                preferencesStore.updateSession { s ->
+                    val cleanedExcluded = s.excludedCloudIds - track.internalId
+                    val mergedOrder = (s.queueOrder + incomingIds + track.internalId).distinct()
+                    s.copy(
+                        excludedCloudIds = cleanedExcluded,
+                        queueOrder = mergedOrder
+                    )
+                }
+            }
+            if (playRequestGeneration != requestGeneration) return@launch
+            if (latestCloudTracks.none { it.internalId == track.internalId }) {
+                latestCloudTracks = (listOf(track) + latestCloudTracks).distinctBy { it.internalId }
+                rebuildLibraryAndState(applyColdStartRestore = false)
+            }
+            playMusicTrack(track.internalId, initialSeekMs = 0L)
+        }
+    }
+
+    fun playMusicTrack(
+        trackId: String,
+        initialSeekMs: Long = 0L,
+        fromNaturalCompletion: Boolean = false,
+        explicitSkip: Boolean = false
+    ) {
+        restoredColdStartApplied = true
+        val prevState = _state.value
+        val previousTrack = prevState.activeMusicTrack
+        if (previousTrack != null && previousTrack.id != trackId) {
+            recordTrackListenOutcomeInternal(
+                track = previousTrack,
+                positionMs = prevState.positionMs,
+                durationMs = prevState.durationMs.takeIf { it > 0L } ?: previousTrack.durationMs,
+                fromNaturalCompletion = fromNaturalCompletion,
+                explicitSkip = explicitSkip
+            )
+        }
+
+        val track = prevState.musicQueue.find { it.id == trackId } ?: return
+        val targetIndex = prevState.musicQueue.indexOfFirst { it.id == trackId }.coerceAtLeast(0)
+
+        if (prevState.shuffleEnabled && (shuffleOrder.size != prevState.musicQueue.size || targetIndex !in shuffleOrder)) {
+            shuffleOrder = MusicQueueEngine.buildShuffleOrder(prevState.musicQueue.size, targetIndex)
+        }
+
+        recordTrackPlayStartInternal(track.id)
+
+        val generation = ++playRequestGeneration
+        desiredPlayWhenReady = true
+        transientRetryAttemptedTrackId = null
+        retryJob?.cancel()
+        retryJob = null
+        loadJob?.cancel()
+        stopPositionTicker()
+        val prevUnpinned = activeUnpinnedTrackRef?.takeIf { it.first != track.id }
+        if (prevUnpinned != null) {
+            activeUnpinnedTrackRef = null
+            scope.launch(Dispatchers.IO) {
+                storageRepository.releaseTemporaryViewCache(
+                    internalId = prevUnpinned.first,
+                    explicitTdLibFileId = prevUnpinned.second,
+                    skipIfActiveAudio = false
+                )
+            }
+        }
+        storageRepository.setActiveAudioStreamId(track.cloudFile?.internalId)
+
+        val fallbackMeta = _state.value.trackMetadataMap[track.id] ?: AudioTrackMeta(
+            internalId = track.id,
+            title = track.displayTitle,
+            artist = track.artist,
+            album = track.album,
+            durationMs = track.durationMs,
+            artworkPath = track.artworkPath,
+            sampleRateHz = track.sampleRateHz,
+            bitDepth = track.bitDepth,
+            channels = track.channels,
+            bitrateKbps = track.bitrateKbps
+        )
+
+        _state.update {
+            it.copy(
+                activeTrack = track.cloudFile,
+                activeMusicTrack = track,
+                activeIndex = targetIndex,
+                isLoadingFile = true,
+                isBuffering = false,
+                positionMs = initialSeekMs.coerceAtLeast(0L),
+                durationMs = fallbackMeta.durationMs.takeIf { d -> d > 0L } ?: track.durationMs,
+                activeMeta = fallbackMeta,
+                errorMessage = null
+            )
+        }
+        persistLastPositionAsync(track.id, initialSeekMs.coerceAtLeast(0L))
+
+        loadJob = scope.launch {
+            fun isStillCurrentTarget(): Boolean {
+                val active = _state.value.activeMusicTrack ?: return false
+                return isActive && playRequestGeneration == generation && active.id == track.id
+            }
+
+            try {
+                val controllerDeferred = async { ensureConnectedController() }
+                val resolvedSource = withContext(Dispatchers.IO) {
+                    resolvePlayableSource(track)
+                }
+                if (!isStillCurrentTarget()) {
+                    return@launch
+                }
+
+                when (resolvedSource) {
+                    is ResolvedAudioSource.Error -> {
+                        desiredPlayWhenReady = false
+                        storageRepository.setActiveAudioStreamId(null)
+                        _state.update {
+                            it.copy(
+                                isLoadingFile = false,
+                                isPlaying = false,
+                                errorMessage = resolvedSource.message
+                            )
+                        }
+                        return@launch
+                    }
+                    is ResolvedAudioSource.Ready -> {
+                        val meta = resolvedSource.meta
+                        val artworkDeferred = async(Dispatchers.IO) {
+                            audioMetadataReader.extractNotificationArtworkBytes(meta.artworkPath)
+                        }
+                        val mediaController = controllerDeferred.await()
+                        val artworkBytes = artworkDeferred.await()
+                        if (!isStillCurrentTarget()) return@launch
+
+                        val isCloudStream = resolvedSource.uri.scheme == "televault-stream"
+                        transportBridge.onWakeModeChanged?.invoke(isCloudStream)
+
+                        val cleanTitle = AudioMetadataNormalizer.cleanDisplayTitle(meta.title, track.filename)
+                        val cleanArtist = AudioMetadataNormalizer.displayArtistOrDefault(
+                            meta.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                                ?: meta.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                                ?: track.artist
+                        )
+                        val metaBuilder = MediaMetadata.Builder()
+                            .setTitle(cleanTitle)
+                            .setDisplayTitle(cleanTitle)
+                            .setArtist(cleanArtist)
+                            .setSubtitle(cleanArtist)
+                        meta.album?.takeIf { it.isNotBlank() }?.let { metaBuilder.setAlbumTitle(it) }
+                        meta.albumArtist?.takeIf { it.isNotBlank() }?.let { metaBuilder.setAlbumArtist(it) }
+                        meta.trackNumber?.takeIf { it > 0 }?.let { metaBuilder.setTrackNumber(it) }
+                        meta.discNumber?.takeIf { it > 0 }?.let { metaBuilder.setDiscNumber(it) }
+                        meta.year?.takeIf { it in 1900..2100 }?.let { metaBuilder.setReleaseYear(it) }
+                        meta.genre?.takeIf { it.isNotBlank() }?.let { metaBuilder.setGenre(it) }
+                        if (artworkBytes != null) {
+                            metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+
+                        val mediaItem = MediaItem.Builder()
+                            .setMediaId(track.id)
+                            .setUri(resolvedSource.uri)
+                            .setMimeType(track.mimeType)
+                            .setMediaMetadata(metaBuilder.build())
+                            .build()
+
+                        val currentSpeed = _state.value.playbackSpeed
+                        // Use exact PlaybackParameters.DEFAULT at 1.0x so ExoPlayer avoids unnecessary resampling.
+                        mediaController.playbackParameters = if (currentSpeed == 1.0f) {
+                            PlaybackParameters.DEFAULT
+                        } else {
+                            PlaybackParameters(currentSpeed)
+                        }
+                        val shouldStartPlaying = desiredPlayWhenReady
+                        mediaController.setMediaItem(mediaItem, initialSeekMs.coerceAtLeast(0L))
+                        mediaController.playWhenReady = shouldStartPlaying
+                        mediaController.prepare()
+                        if (shouldStartPlaying) {
+                            mediaController.play()
+                        } else {
+                            mediaController.pause()
+                        }
+
+                        _state.update { current ->
+                            if (current.activeMusicTrack?.id != track.id) return@update current
+                            val normalizedMeta = meta.copy(
+                                title = cleanTitle,
+                                artist = AudioMetadataNormalizer.cleanDisplayArtist(meta.artist, track.filename)
+                            )
+                            val updatedMetaMap = current.trackMetadataMap + (track.id to normalizedMeta)
+                            current.copy(
+                                isLoadingFile = false,
+                                activeMeta = normalizedMeta,
+                                durationMs = mediaController.duration.takeIf { d -> d > 0L } ?: normalizedMeta.durationMs,
+                                trackMetadataMap = updatedMetaMap,
+                                errorMessage = null
+                            )
+                        }
+                        // Re-sync play/pause if the user toggled rapidly right before isLoadingFile cleared.
+                        val finalDesired = desiredPlayWhenReady
+                        if (mediaController.playWhenReady != finalDesired) {
+                            if (finalDesired) mediaController.play() else mediaController.pause()
+                        }
+                        if (track.cloudFile == null && (meta.durationMs > 0L || meta.artworkPath != null)) {
+                            updatePersistedLocalMeta(track.id, meta)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!isStillCurrentTarget()) return@launch
+                storageRepository.setActiveAudioStreamId(null)
+                _state.update {
+                    it.copy(
+                        isLoadingFile = false,
+                        isPlaying = false,
+                        errorMessage = t.localizedMessage ?: "Audio playback failed"
+                    )
+                }
+            }
+        }
+    }
+
+    private sealed interface ResolvedAudioSource {
+        data class Ready(val uri: Uri, val meta: AudioTrackMeta) : ResolvedAudioSource
+        data class Error(val message: String) : ResolvedAudioSource
+    }
+
+    private suspend fun resolvePlayableSource(track: MusicTrack): ResolvedAudioSource {
+        val offlineFile = track.offlineFilePath?.takeIf { it.isNotBlank() }?.let(::File)
+        if (offlineFile != null) {
+            if (offlineFile.exists() && offlineFile.length() > 0L) {
+                val meta = if (track.cloudFile != null) {
+                    audioMetadataReader.readMetadata(track.cloudFile, offlineFile)
+                } else {
+                    audioMetadataReader.readMetadataFromFile(track.id, offlineFile, track.filename, track.durationMs)
+                }
+                return ResolvedAudioSource.Ready(Uri.fromFile(offlineFile), meta)
+            } else if (track.cloudFile == null && track.contentUriString.isNullOrBlank()) {
+                return ResolvedAudioSource.Error("Offline audio file is missing or corrupted.")
+            }
+        }
+
+        val cloud = track.cloudFile
+        if (cloud != null) {
+            val targetResult = storageRepository.prepareAudioStreamTarget(cloud.internalId)
+            val playTarget = targetResult.getOrElse { err ->
+                return ResolvedAudioSource.Error(err.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Unable to stream audio from Telegram Cloud.")
+            }
+            return when (playTarget) {
+                is VideoPlayTarget.LocalFile -> {
+                    if (!playTarget.file.exists() || playTarget.file.length() <= 0L) {
+                        ResolvedAudioSource.Error("Audio file is empty or unreadable.")
+                    } else {
+                        if (playTarget.isTemporaryUnpinned) {
+                            activeUnpinnedTrackRef = cloud.internalId to cloud.telegramFileId
+                        }
+                        val meta = audioMetadataReader.readMetadata(cloud, playTarget.file)
+                        ResolvedAudioSource.Ready(Uri.fromFile(playTarget.file), meta)
+                    }
+                }
+                is VideoPlayTarget.CloudStream -> {
+                    activeUnpinnedTrackRef = cloud.internalId to playTarget.fileId
+                    val uri = TdLibVideoDataSource.buildCloudStreamUri(
+                        fileId = playTarget.fileId,
+                        internalId = cloud.internalId,
+                        fileSize = playTarget.fileSize
+                    )
+                    val meta = audioMetadataReader.getCachedOrFallback(cloud)
+                    ResolvedAudioSource.Ready(uri, meta)
+                }
+            }
+        }
+
+        val uriStr = track.contentUriString
+            ?: return ResolvedAudioSource.Error("Audio source is unavailable.")
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+            ?: return ResolvedAudioSource.Error("Invalid audio URI.")
+        val readable = runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length != 0L
+            } ?: false
+        }.getOrElse { err ->
+            val msg = if (err is SecurityException) {
+                "File permission was revoked. Re-add the song or remove it from the queue."
+            } else {
+                "Selected audio file is missing or unreadable."
+            }
+            return ResolvedAudioSource.Error(msg)
+        }
+        if (!readable) {
+            return ResolvedAudioSource.Error("Audio file is missing, empty, or inaccessible.")
+        }
+        val meta = audioMetadataReader.readMetadataFromUri(track.id, uri, track.filename, track.durationMs)
+        return ResolvedAudioSource.Ready(uri, meta)
+    }
+
+    /**
+     * Hands off audio playback of a video (local URI or `televault-stream://`) into
+     * `TeleVaultAudioService` (`MediaSessionService`) with background notification controls.
+     */
+    fun playVideoAudioStream(
+        mediaId: String,
+        title: String,
+        uri: Uri,
+        mimeType: String,
+        startPositionMs: Long,
+        speed: Float,
+        durationMs: Long
+    ) {
+        val generation = ++playRequestGeneration
+        desiredPlayWhenReady = true
+        transientRetryAttemptedTrackId = null
+        loadJob?.cancel()
+        val videoTrack = MusicTrack(
+            id = "video_bg_$mediaId",
+            sourceType = if (uri.scheme == "televault-stream") MusicSourceType.VAULT_CLOUD else MusicSourceType.DEVICE_URI,
+            title = title,
+            artist = "TeleVault Video Audio",
+            album = "Background Playback",
+            filename = title,
+            mimeType = mimeType.ifBlank { "video/mp4" },
+            formatLabel = "AUDIO",
+            fileSizeBytes = 0L,
+            durationMs = durationMs.coerceAtLeast(0L),
+            contentUriString = uri.toString()
+        )
+        _state.update { current ->
+            current.copy(
+                activeMusicTrack = videoTrack,
+                activeTrack = null,
+                isLoadingFile = true,
+                positionMs = startPositionMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+                playbackSpeed = speed,
+                errorMessage = null,
+                statusBanner = "Playing audio in background"
+            )
+        }
+        loadJob = scope.launch {
+            fun isStillCurrentVideo(): Boolean {
+                return isActive && playRequestGeneration == generation && _state.value.activeMusicTrack?.id == videoTrack.id
+            }
+            try {
+                val mediaController = ensureConnectedController()
+                if (!isStillCurrentVideo()) return@launch
+                val mediaMeta = MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist("TeleVault Video Audio")
+                    .setAlbumTitle("Background Playback")
+                    .build()
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId(videoTrack.id)
+                    .setUri(uri)
+                    .setMimeType(videoTrack.mimeType)
+                    .setMediaMetadata(mediaMeta)
+                    .build()
+                val clampedSpeed = speed.coerceIn(0.25f, 3f)
+                mediaController.playbackParameters = if (clampedSpeed == 1.0f) {
+                    PlaybackParameters.DEFAULT
+                } else {
+                    PlaybackParameters(clampedSpeed)
+                }
+                val shouldStart = desiredPlayWhenReady
+                mediaController.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
+                mediaController.playWhenReady = shouldStart
+                mediaController.prepare()
+                if (shouldStart) {
+                    mediaController.play()
+                } else {
+                    mediaController.pause()
+                }
+                _state.update { current ->
+                    current.copy(
+                        isLoadingFile = false,
+                        durationMs = mediaController.duration.takeIf { it > 0L } ?: durationMs.coerceAtLeast(0L),
+                        errorMessage = null
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!isStillCurrentVideo()) return@launch
+                desiredPlayWhenReady = false
+                _state.update {
+                    it.copy(
+                        isLoadingFile = false,
+                        isPlaying = false,
+                        errorMessage = t.localizedMessage ?: "Background audio playback failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val current = _state.value
+        val track = current.activeMusicTrack ?: current.musicQueue.firstOrNull() ?: return
+        if (current.isLoadingFile) {
+            // Respect rapid play/pause taps while the selected track is still resolving/buffering.
+            desiredPlayWhenReady = !desiredPlayWhenReady
+            return
+        }
+        val ctrl = controller
+        if (ctrl == null || !ctrl.isConnected || ctrl.mediaItemCount == 0 || ctrl.currentMediaItem?.mediaId != track.id) {
+            playMusicTrack(track.id, initialSeekMs = current.positionMs)
+            return
+        }
+        if (ctrl.isPlaying || ctrl.playWhenReady) {
+            desiredPlayWhenReady = false
+            ctrl.pause()
+        } else {
+            desiredPlayWhenReady = true
+            if (ctrl.playbackState == Player.STATE_IDLE) {
+                if (current.errorMessage != null) {
+                    playMusicTrack(track.id, initialSeekMs = current.positionMs)
+                    return
+                }
+                ctrl.prepare()
+            } else if (ctrl.playbackState == Player.STATE_ENDED) {
+                ctrl.seekTo(0L)
+            }
+            ctrl.play()
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val dur = _state.value.durationMs
+        val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        val ctrl = controller
+        if (ctrl != null && ctrl.mediaItemCount > 0) {
+            ctrl.seekTo(clamped)
+        }
+        _state.update { it.copy(positionMs = clamped) }
+        persistLastPositionAsync(_state.value.activeMusicTrack?.id, clamped)
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val current = _state.value
+        val basePos = controller?.takeIf { it.mediaItemCount > 0 }?.currentPosition ?: current.positionMs
+        val dur = controller?.duration?.takeIf { it > 0L } ?: current.durationMs
+        val target = MusicQueueEngine.clampSeekDelta(basePos, deltaMs, dur)
+        seekTo(target)
+    }
+
+    fun seekToNext() {
+        val cur = _state.value
+        if (cur.musicQueue.isEmpty()) return
+        val nextIdx = MusicQueueEngine.computeNextIndex(
+            currentIndex = cur.activeIndex,
+            queueSize = cur.musicQueue.size,
+            shuffleEnabled = cur.shuffleEnabled,
+            repeatMode = cur.repeatMode,
+            fromTrackCompletion = false,
+            shuffleOrder = shuffleOrder
+        ) ?: return
+        playMusicTrack(
+            trackId = cur.musicQueue[nextIdx].id,
+            initialSeekMs = 0L,
+            fromNaturalCompletion = false,
+            explicitSkip = true
+        )
+    }
+
+    fun seekToPrevious() {
+        val cur = _state.value
+        if (cur.musicQueue.isEmpty()) return
+        val livePos = controller?.takeIf { it.mediaItemCount > 0 }?.currentPosition ?: cur.positionMs
+        when (
+            val action = MusicQueueEngine.computePreviousAction(
+                currentPositionMs = livePos,
+                currentIndex = cur.activeIndex,
+                queueSize = cur.musicQueue.size,
+                shuffleEnabled = cur.shuffleEnabled,
+                repeatMode = cur.repeatMode,
+                shuffleOrder = shuffleOrder
+            )
+        ) {
+            is PreviousTrackAction.NoOp -> Unit
+            is PreviousTrackAction.RestartCurrent -> {
+                seekTo(0L)
+            }
+            is PreviousTrackAction.JumpToIndex -> {
+                playMusicTrack(cur.musicQueue[action.index].id, initialSeekMs = 0L)
+            }
+        }
+    }
+
+    private fun handleTrackCompleted() {
+        val cur = _state.value
+        val ctrl = controller
+        if (cur.musicQueue.isEmpty()) return
+        val nextIdx = MusicQueueEngine.computeNextIndex(
+            currentIndex = cur.activeIndex,
+            queueSize = cur.musicQueue.size,
+            shuffleEnabled = cur.shuffleEnabled,
+            repeatMode = cur.repeatMode,
+            fromTrackCompletion = true,
+            shuffleOrder = shuffleOrder
+        )
+        if (nextIdx == null) {
+            cur.activeMusicTrack?.let { finished ->
+                recordTrackListenOutcomeInternal(
+                    track = finished,
+                    positionMs = cur.durationMs.takeIf { it > 0L } ?: cur.positionMs,
+                    durationMs = cur.durationMs.takeIf { it > 0L } ?: finished.durationMs,
+                    fromNaturalCompletion = true,
+                    explicitSkip = false
+                )
+            }
+            desiredPlayWhenReady = false
+            ctrl?.seekTo(0L)
+            ctrl?.pause()
+            _state.update { it.copy(isPlaying = false, positionMs = 0L) }
+            persistLastPositionAsync(cur.activeMusicTrack?.id, 0L)
+        } else if (cur.repeatMode == RepeatMode.ONE && nextIdx == cur.activeIndex && ctrl != null) {
+            cur.activeMusicTrack?.let { finished ->
+                recordTrackListenOutcomeInternal(
+                    track = finished,
+                    positionMs = cur.durationMs.takeIf { it > 0L } ?: cur.positionMs,
+                    durationMs = cur.durationMs.takeIf { it > 0L } ?: finished.durationMs,
+                    fromNaturalCompletion = true,
+                    explicitSkip = false
+                )
+                recordTrackPlayStartInternal(finished.id)
+            }
+            ctrl.seekTo(0L)
+            ctrl.play()
+        } else {
+            playMusicTrack(
+                trackId = cur.musicQueue[nextIdx].id,
+                initialSeekMs = 0L,
+                fromNaturalCompletion = true,
+                explicitSkip = false
+            )
+        }
+    }
+
+    fun toggleShuffle() {
+        val newShuffle = !_state.value.shuffleEnabled
+        val queueSize = _state.value.musicQueue.size
+        val activeIndex = _state.value.activeIndex
+        shuffleOrder = if (newShuffle && queueSize > 0) {
+            MusicQueueEngine.buildShuffleOrder(queueSize, activeIndex)
+        } else {
+            emptyList()
+        }
+        _state.update { it.copy(shuffleEnabled = newShuffle) }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(shuffleEnabled = newShuffle) }
+        }
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = _state.value.repeatMode.next()
+        _state.update { it.copy(repeatMode = nextMode) }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(repeatMode = nextMode) }
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = MusicQueueEngine.clampPlaybackSpeed(speed)
+        controller?.playbackParameters = if (clamped == 1.0f) {
+            PlaybackParameters.DEFAULT
+        } else {
+            PlaybackParameters(clamped)
+        }
+        _state.update { it.copy(playbackSpeed = clamped) }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(playbackSpeed = clamped) }
+        }
+    }
+
+    fun setSleepTimer(option: SleepTimerOption) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        if (option == SleepTimerOption.OFF) {
+            _state.update { it.copy(sleepTimerOption = SleepTimerOption.OFF, sleepTimerRemainingMs = 0L) }
+            return
+        }
+        val totalMs = option.durationMs
+        _state.update {
+            it.copy(
+                sleepTimerOption = option,
+                sleepTimerRemainingMs = totalMs,
+                statusBanner = "Sleep timer set for ${option.label}"
+            )
+        }
+        sleepTimerJob = scope.launch {
+            var remaining = totalMs
+            while (isActive && remaining > 0L) {
+                delay(1_000L)
+                remaining = (remaining - 1_000L).coerceAtLeast(0L)
+                _state.update { it.copy(sleepTimerRemainingMs = remaining) }
+            }
+            if (isActive && remaining <= 0L) {
+                controller?.pause()
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        sleepTimerOption = SleepTimerOption.OFF,
+                        sleepTimerRemainingMs = 0L,
+                        statusBanner = "Sleep timer ended — playback paused"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearStatusBanner() {
+        _state.update { it.copy(statusBanner = null) }
+    }
+
+    fun setQueueAndPlay(orderedTrackIds: List<String>, startTrackId: String) {
+        val requestGeneration = ++playRequestGeneration
+        scope.launch {
+            if (orderedTrackIds.isNotEmpty()) {
+                val distinctOrder = orderedTrackIds.distinct()
+                preferencesStore.updateSession { s ->
+                    val remaining = s.queueOrder.filterNot { it in distinctOrder }
+                    s.copy(queueOrder = distinctOrder + remaining)
+                }
+                rebuildLibraryAndState(applyColdStartRestore = false)
+            }
+            if (playRequestGeneration != requestGeneration) return@launch
+            playMusicTrack(startTrackId, initialSeekMs = 0L)
+        }
+    }
+
+    fun setLibrarySortMode(mode: LibrarySortMode) {
+        _state.update { it.copy(sortMode = mode) }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(sortMode = mode) }
+        }
+    }
+
+    fun toggleFavoritesOnlyFilter() {
+        val next = !_state.value.favoritesOnlyFilter
+        _state.update { it.copy(favoritesOnlyFilter = next) }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(favoritesOnlyFilter = next) }
+        }
+    }
+
+    fun createPlaylist(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val newPlaylist = MusicPlaylist(
+            id = "pl_${UUID.randomUUID()}",
+            name = trimmed,
+            trackIds = emptyList(),
+            createdAtMs = System.currentTimeMillis()
+        )
+        _state.update { it.copy(playlists = it.playlists + newPlaylist, statusBanner = "Created \"$trimmed\"") }
+        scope.launch {
+            preferencesStore.updateSession { session ->
+                session.copy(playlists = session.playlists + newPlaylist)
+            }
+        }
+    }
+
+    fun renamePlaylist(playlistId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        _state.update { st ->
+            st.copy(playlists = st.playlists.map { if (it.id == playlistId) it.copy(name = trimmed) else it })
+        }
+        scope.launch {
+            preferencesStore.updateSession { session ->
+                session.copy(playlists = session.playlists.map { if (it.id == playlistId) it.copy(name = trimmed) else it })
+            }
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        _state.update { st ->
+            st.copy(playlists = st.playlists.filterNot { it.id == playlistId })
+        }
+        scope.launch {
+            preferencesStore.updateSession { session ->
+                session.copy(playlists = session.playlists.filterNot { it.id == playlistId })
+            }
+        }
+    }
+
+    fun addTrackToPlaylist(playlistId: String, trackId: String) {
+        var targetName = ""
+        _state.update { st ->
+            st.copy(
+                playlists = st.playlists.map { pl ->
+                    if (pl.id == playlistId) {
+                        targetName = pl.name
+                        if (trackId in pl.trackIds) pl else pl.copy(trackIds = pl.trackIds + trackId)
+                    } else pl
+                },
+                statusBanner = if (targetName.isNotBlank()) "Added to $targetName" else st.statusBanner
+            )
+        }
+        scope.launch {
+            preferencesStore.updateSession { session ->
+                session.copy(
+                    playlists = session.playlists.map { pl ->
+                        if (pl.id == playlistId && trackId !in pl.trackIds) pl.copy(trackIds = pl.trackIds + trackId) else pl
+                    }
+                )
+            }
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        _state.update { st ->
+            st.copy(
+                playlists = st.playlists.map { pl ->
+                    if (pl.id == playlistId) pl.copy(trackIds = pl.trackIds.filterNot { it == trackId }) else pl
+                }
+            )
+        }
+        scope.launch {
+            preferencesStore.updateSession { session ->
+                session.copy(
+                    playlists = session.playlists.map { pl ->
+                        if (pl.id == playlistId) pl.copy(trackIds = pl.trackIds.filterNot { it == trackId }) else pl
+                    }
+                )
+            }
+        }
+    }
+
+    fun scanMediaLibrary() {
+        val currentCloud = latestCloudTracks
+        _state.update { it.copy(statusBanner = "Scanning music library...") }
+        prefetchMetadataForTracks(currentCloud)
+        scope.launch {
+            delay(450L)
+            val count = _state.value.musicQueue.size
+            _state.update { it.copy(statusBanner = "Found $count song${if (count == 1) "" else "s"}") }
+        }
+    }
+
+    fun setAiOnlineModeEnabled(enabled: Boolean) {
+        _state.update {
+            it.copy(
+                aiOnlineModeEnabled = enabled,
+                statusBanner = if (enabled) "AI Pick online Gemini mode enabled" else "AI Pick set to offline mode"
+            )
+        }
+        scope.launch {
+            preferencesStore.updateSession { it.copy(aiOnlineModeEnabled = enabled) }
+        }
+    }
+
+    fun dismissAiPickReason() {
+        _state.update { it.copy(aiPickReason = null) }
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        equalizerController.setEnabled(enabled)
+        scope.launch {
+            preferencesStore.updateSession { it.copy(equalizerEnabled = enabled) }
+        }
+    }
+
+    fun selectEqualizerPreset(presetName: String) {
+        equalizerController.selectPreset(presetName)
+        scope.launch {
+            preferencesStore.updateSession { it.copy(equalizerPreset = presetName) }
+        }
+    }
+
+    fun setEqualizerBandLevel(bandIndex: Int, levelMb: Int) {
+        equalizerController.setBandLevel(bandIndex, levelMb)
+        scope.launch {
+            preferencesStore.updateSession { it.copy(equalizerPreset = "Custom") }
+        }
+    }
+
+    fun pickAiRecommendedSong() {
+        val cur = _state.value
+        if (cur.isPickingAiSong) return
+        if (cur.musicQueue.isEmpty()) {
+            _state.update { it.copy(statusBanner = "Add songs to use AI Pick For Me") }
+            return
+        }
+        _state.update { it.copy(isPickingAiSong = true, errorMessage = null) }
+
+        scope.launch {
+            val nowMs = System.currentTimeMillis()
+            val timeBucket = MusicRecommendationEngine.currentTimeBucket(nowMs)
+            val snapshot = preferencesStore.getSnapshot()
+            val queue = _state.value.musicQueue
+            val currentTrackId = _state.value.activeMusicTrack?.id
+            val scored = MusicRecommendationEngine.scoreCandidates(
+                tracks = queue,
+                statsMap = snapshot.trackStats,
+                recentPickIds = snapshot.recentAiPickIds,
+                currentTrackId = currentTrackId,
+                nowMs = nowMs,
+                timeBucket = timeBucket
+            )
+            // Keep brief polish delay for offline mode so the picking animation feels intentional
+            val startMs = nowMs
+            val pickResult: AiTrackRecommendation? = if (snapshot.aiOnlineModeEnabled && scored.size > 1) {
+                val favorites = queue.filter { it.isFavorite }
+                val recentlySkipped = queue.filter {
+                    val st = snapshot.trackStats[it.id]
+                    st != null && st.skipCount > 0 && st.lastSkippedAtMs > 0L
+                }.sortedByDescending { snapshot.trackStats[it.id]?.lastSkippedAtMs ?: 0L }
+
+                val onlineRes = onlineAiRecommender.pickOnline(
+                    candidates = scored,
+                    favorites = favorites,
+                    recentlySkipped = recentlySkipped,
+                    timeBucket = timeBucket
+                )
+                onlineRes.getOrElse { err ->
+                    val fallbackOffline = MusicRecommendationEngine.pickOffline(
+                        tracks = queue,
+                        statsMap = snapshot.trackStats,
+                        recentPickIds = snapshot.recentAiPickIds,
+                        currentTrackId = currentTrackId,
+                        nowMs = nowMs,
+                        timeBucket = timeBucket
+                    )
+                    _state.update {
+                        it.copy(statusBanner = "Online AI unavailable (${err.localizedMessage ?: "error"}) — used offline taste pick")
+                    }
+                    fallbackOffline
+                }
+            } else {
+                MusicRecommendationEngine.pickOffline(
+                    tracks = queue,
+                    statsMap = snapshot.trackStats,
+                    recentPickIds = snapshot.recentAiPickIds,
+                    currentTrackId = currentTrackId,
+                    nowMs = nowMs,
+                    timeBucket = timeBucket
+                )
+            }
+
+            val elapsed = System.currentTimeMillis() - startMs
+            if (elapsed < 420L) {
+                delay(420L - elapsed)
+            }
+
+            if (pickResult == null) {
+                _state.update { it.copy(isPickingAiSong = false, statusBanner = "No other songs available to pick") }
+                return@launch
+            }
+
+            val updatedPicks = MusicRecommendationEngine.appendRecentAiPick(
+                existingPicks = snapshot.recentAiPickIds,
+                pickedId = pickResult.trackId
+            )
+            preferencesStore.updateSession { s ->
+                s.copy(
+                    recentAiPickIds = updatedPicks,
+                    lastAiPickReason = pickResult.reason
+                )
+            }
+            _state.update {
+                it.copy(
+                    isPickingAiSong = false,
+                    aiPickReason = pickResult.reason,
+                    recentAiPickIds = updatedPicks
+                )
+            }
+            playMusicTrack(
+                trackId = pickResult.trackId,
+                initialSeekMs = 0L,
+                fromNaturalCompletion = false,
+                explicitSkip = false
+            )
+        }
+    }
+
+    private fun recordTrackPlayStartInternal(trackId: String) {
+        val nowMs = System.currentTimeMillis()
+        scope.launch {
+            preferencesStore.updateSession { s ->
+                s.copy(
+                    trackStats = MusicRecommendationEngine.recordPlayStart(
+                        statsMap = s.trackStats,
+                        trackId = trackId,
+                        nowMs = nowMs
+                    )
+                )
+            }
+        }
+    }
+
+    private fun recordTrackListenOutcomeInternal(
+        track: MusicTrack,
+        positionMs: Long,
+        durationMs: Long,
+        fromNaturalCompletion: Boolean,
+        explicitSkip: Boolean
+    ) {
+        val fraction = when {
+            fromNaturalCompletion -> 1.0f
+            durationMs > 0L -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+        val wasSkipped = !fromNaturalCompletion && explicitSkip && fraction < 0.35f
+        val nowMs = System.currentTimeMillis()
+        scope.launch {
+            preferencesStore.updateSession { s ->
+                s.copy(
+                    trackStats = MusicRecommendationEngine.recordListenOutcome(
+                        statsMap = s.trackStats,
+                        trackId = track.id,
+                        listenFraction = fraction,
+                        wasSkipped = wasSkipped,
+                        nowMs = nowMs
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun addLocalSongs(uris: List<Uri>): Result<Int> = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext Result.success(0)
+        val newlyAdded = mutableListOf<PersistedLocalTrack>()
+        var skippedCount = 0
+
+        for (uri in uris) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val metaFromResolver = runCatching {
+                HashUtils.resolveFileMetadata(context.contentResolver, uri)
+            }.getOrNull()
+            val canOpen = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+
+            if (metaFromResolver == null || !canOpen) {
+                skippedCount++
+                continue
+            }
+
+            val id = "local_${shaShort(uri.toString())}"
+            val extracted = audioMetadataReader.readMetadataFromUri(
+                trackId = id,
+                uri = uri,
+                displayFilename = metaFromResolver.name
+            )
+            newlyAdded += PersistedLocalTrack(
+                id = id,
+                uriString = uri.toString(),
+                displayFilename = metaFromResolver.name,
+                title = extracted.title,
+                artist = extracted.artist,
+                albumArtist = extracted.albumArtist,
+                album = extracted.album,
+                trackNumber = extracted.trackNumber,
+                discNumber = extracted.discNumber,
+                year = extracted.year,
+                genre = extracted.genre,
+                mimeType = CloudHiddenFilter.inferMimeType(metaFromResolver.mimeType, metaFromResolver.name),
+                fileSizeBytes = metaFromResolver.size.coerceAtLeast(0L),
+                durationMs = extracted.durationMs,
+                artworkPath = extracted.artworkPath,
+                isFavorite = false,
+                addedAtMs = System.currentTimeMillis()
+            )
+        }
+
+        if (newlyAdded.isEmpty()) {
+            val msg = if (skippedCount > 0) {
+                "Permission denied or unreadable audio file(s)."
+            } else {
+                "No supported audio files selected."
+            }
+            _state.update { it.copy(statusBanner = msg) }
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        preferencesStore.updateSession { current ->
+            val existingById = current.localTracks.associateBy { it.id }
+            val combinedLocal = current.localTracks.toMutableList()
+            val addedIds = mutableListOf<String>()
+            for (item in newlyAdded) {
+                if (!existingById.containsKey(item.id)) {
+                    combinedLocal.add(item)
+                    addedIds.add(item.id)
+                }
+            }
+            val baseOrder = if (current.queueOrder.isNotEmpty()) {
+                current.queueOrder
+            } else {
+                latestCloudTracks.filterNot { it.internalId in current.excludedCloudIds }.map { it.internalId }
+            }
+            val updatedOrder = (baseOrder + newlyAdded.map { it.id }).distinct()
+            current.copy(
+                localTracks = combinedLocal,
+                queueOrder = updatedOrder
+            )
+        }
+
+        val banner = buildString {
+            append("Added ${newlyAdded.size} song(s) to queue")
+            if (skippedCount > 0) append(" ($skippedCount inaccessible skipped)")
+        }
+        _state.update { it.copy(statusBanner = banner) }
+        Result.success(newlyAdded.size)
+    }
+
+    fun toggleFavorite(trackId: String) {
+        val track = _state.value.musicQueue.find { it.id == trackId } ?: return
+        scope.launch {
+            if (track.cloudFile != null) {
+                cloudOperationsRepository.toggleFavorite(track.id)
+                    .onSuccess { fav ->
+                        _state.update {
+                            it.copy(statusBanner = if (fav) "Added to favourites" else "Removed from favourites")
+                        }
+                    }
+                    .onFailure { err ->
+                        _state.update { it.copy(statusBanner = err.message ?: "Could not update favourite") }
+                    }
+            } else {
+                var newFav = false
+                preferencesStore.updateSession { s ->
+                    s.copy(
+                        localTracks = s.localTracks.map { local ->
+                            if (local.id == trackId) {
+                                newFav = !local.isFavorite
+                                local.copy(isFavorite = newFav)
+                            } else local
+                        }
+                    )
+                }
+                _state.update {
+                    it.copy(statusBanner = if (newFav) "Added to favourites" else "Removed from favourites")
+                }
+            }
+        }
+    }
+
+    fun toggleKeepOffline(trackId: String) {
+        val track = _state.value.musicQueue.find { it.id == trackId } ?: return
+        if (trackId in _state.value.offlineSavingIds) return
+        scope.launch {
+            if (track.cloudFile != null) {
+                _state.update { it.copy(offlineSavingIds = it.offlineSavingIds + trackId) }
+                val res = storageRepository.toggleOfflinePin(trackId)
+                _state.update { it.copy(offlineSavingIds = it.offlineSavingIds - trackId) }
+                res.onSuccess { nowPinned ->
+                    _state.update {
+                        it.copy(statusBanner = if (nowPinned) "Saved offline for playback" else "Removed offline copy")
+                    }
+                }.onFailure { err ->
+                    _state.update {
+                        it.copy(statusBanner = err.message ?: "Failed to save offline copy")
+                    }
+                }
+            } else {
+                if (track.isOffline && !track.offlineFilePath.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(track.offlineFilePath).delete() }
+                    }
+                    preferencesStore.updateSession { s ->
+                        s.copy(
+                            localTracks = s.localTracks.map {
+                                if (it.id == trackId) it.copy(offlineFilePath = null) else it
+                            }
+                        )
+                    }
+                    _state.update { it.copy(statusBanner = "Removed offline copy") }
+                } else {
+                    _state.update { it.copy(offlineSavingIds = it.offlineSavingIds + trackId) }
+                    val copyResult = copyLocalTrackOffline(track)
+                    _state.update { it.copy(offlineSavingIds = it.offlineSavingIds - trackId) }
+                    copyResult.onSuccess { destFile ->
+                        preferencesStore.updateSession { s ->
+                            s.copy(
+                                localTracks = s.localTracks.map {
+                                    if (it.id == trackId) {
+                                        it.copy(
+                                            offlineFilePath = destFile.absolutePath,
+                                            fileSizeBytes = destFile.length()
+                                        )
+                                    } else it
+                                }
+                            )
+                        }
+                        _state.update { it.copy(statusBanner = "Saved offline (${HashUtils.formatBytes(destFile.length())})") }
+                    }.onFailure { err ->
+                        _state.update {
+                            it.copy(statusBanner = err.message ?: "Could not save song offline")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun copyLocalTrackOffline(track: MusicTrack): Result<File> = withContext(Dispatchers.IO) {
+        val uriStr = track.contentUriString
+            ?: return@withContext Result.failure(IllegalStateException("Missing audio source URI"))
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalArgumentException("Invalid audio URI"))
+        val safeName = HashUtils.sanitizeFilename(track.filename)
+        val destFile = File(musicOfflineDir, "${track.id}_$safeName")
+        val tempFile = File(musicOfflineDir, "${destFile.name}.${UUID.randomUUID().toString().take(6)}.part")
+        return@withContext runCatching {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Audio file is unavailable or permission was revoked")
+            input.use { stream ->
+                FileOutputStream(tempFile).use { out ->
+                    stream.copyTo(out)
+                }
+            }
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                tempFile.delete()
+                throw IllegalStateException("Audio file appears empty or corrupted")
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+            destFile
+        }.onFailure {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    fun removeTrackFromPlayerOnly(trackId: String) {
+        val cur = _state.value
+        val target = cur.musicQueue.find { it.id == trackId } ?: return
+        val wasActive = cur.activeMusicTrack?.id == trackId
+        val nextTrackAfterDelete = if (wasActive && cur.musicQueue.size > 1) {
+            val curIdx = cur.musicQueue.indexOfFirst { it.id == trackId }
+            cur.musicQueue.getOrNull(curIdx + 1) ?: cur.musicQueue.firstOrNull { it.id != trackId }
+        } else null
+
+        if (wasActive && nextTrackAfterDelete == null) {
+            stopPlayback(clearSelection = true)
+        }
+
+        scope.launch {
+            if (target.cloudFile == null && !target.offlineFilePath.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
+                    runCatching { File(target.offlineFilePath).delete() }
+                }
+            }
+            preferencesStore.updateSession { s ->
+                val remainingLocal = s.localTracks.filterNot { it.id == trackId }
+                val updatedExcluded = if (target.cloudFile != null) s.excludedCloudIds + trackId else s.excludedCloudIds
+                val updatedOrder = s.queueOrder.filterNot { it == trackId }
+                val updatedLast = if (s.lastTrackId == trackId) nextTrackAfterDelete?.id else s.lastTrackId
+                val updatedPos = if (s.lastTrackId == trackId) 0L else s.lastPositionMs
+                s.copy(
+                    localTracks = remainingLocal,
+                    excludedCloudIds = updatedExcluded,
+                    queueOrder = updatedOrder,
+                    lastTrackId = updatedLast,
+                    lastPositionMs = updatedPos
+                )
+            }
+            _state.update { it.copy(statusBanner = "Removed \"${target.title}\" from Music Player") }
+            if (wasActive && nextTrackAfterDelete != null) {
+                playMusicTrack(nextTrackAfterDelete.id, initialSeekMs = 0L)
+            }
+        }
+    }
+
+    fun stopPlayback(clearSelection: Boolean = false) {
+        playRequestGeneration++
+        desiredPlayWhenReady = false
+        transientRetryAttemptedTrackId = null
+        retryJob?.cancel()
+        retryJob = null
+        loadJob?.cancel()
+        stopPositionTicker()
+        sleepTimerJob?.cancel()
+        storageRepository.setActiveAudioStreamId(null)
+        val unpinnedToRelease = activeUnpinnedTrackRef
+        activeUnpinnedTrackRef = null
+        controller?.run {
+            stop()
+            clearMediaItems()
+        }
+        if (unpinnedToRelease != null) {
+            scope.launch(Dispatchers.IO) {
+                storageRepository.releaseTemporaryViewCache(
+                    internalId = unpinnedToRelease.first,
+                    explicitTdLibFileId = unpinnedToRelease.second,
+                    skipIfActiveAudio = false
+                )
+            }
+        }
+        _state.update { current ->
+            if (clearSelection) {
+                current.copy(
+                    activeTrack = null,
+                    activeMusicTrack = null,
+                    activeIndex = -1,
+                    isPlaying = false,
+                    isBuffering = false,
+                    isLoadingFile = false,
+                    positionMs = 0L,
+                    durationMs = 0L,
+                    activeMeta = null,
+                    errorMessage = null
+                )
+            } else {
+                current.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    isLoadingFile = false
+                )
+            }
+        }
+    }
+
+    private fun updatePersistedLocalMeta(trackId: String, meta: AudioTrackMeta) {
+        scope.launch {
+            preferencesStore.updateSession { s ->
+                s.copy(
+                    localTracks = s.localTracks.map { local ->
+                        if (local.id == trackId) {
+                            local.copy(
+                                title = meta.title.takeUnless {
+                                    it.isBlank() || AudioMetadataNormalizer.isInternalOrTechnicalCode(it)
+                                } ?: local.title,
+                                artist = meta.artist ?: local.artist,
+                                albumArtist = meta.albumArtist ?: local.albumArtist,
+                                album = meta.album ?: local.album,
+                                trackNumber = meta.trackNumber ?: local.trackNumber,
+                                discNumber = meta.discNumber ?: local.discNumber,
+                                year = meta.year ?: local.year,
+                                genre = meta.genre ?: local.genre,
+                                durationMs = meta.durationMs.takeIf { it > 0L } ?: local.durationMs,
+                                artworkPath = meta.artworkPath ?: local.artworkPath
+                            )
+                        } else local
+                    }
+                )
+            }
+        }
+    }
+
+    private fun persistLastPositionAsync(trackId: String?, positionMs: Long) {
+        scope.launch {
+            preferencesStore.updateSession { s ->
+                s.copy(
+                    lastTrackId = trackId,
+                    lastPositionMs = positionMs.coerceAtLeast(0L)
+                )
+            }
+        }
+    }
+
+    fun prewarmController() {
+        if (controller?.isConnected == true) return
+        scope.launch {
+            runCatching { ensureConnectedController() }
+        }
+    }
+
+    private suspend fun ensureConnectedController(): MediaController = controllerMutex.withLock {
+        controller?.let { existing ->
+            if (existing.isConnected) return@withLock existing
+            // Cleanly release disconnected stale controller before rebuilding.
+            runCatching {
+                existing.removeListener(playerListener)
+                existing.release()
+            }
+            controller = null
+        }
+        val token = SessionToken(
+            context,
+            ComponentName(context, TeleVaultAudioService::class.java)
+        )
+        val built = suspendCancellableCoroutine<MediaController> { cont ->
+            val future = MediaController.Builder(context, token)
+                .setListener(object : MediaController.Listener {
+                    override fun onDisconnected(mc: MediaController) {
+                        scope.launch {
+                            if (controller === mc) {
+                                runCatching { mc.removeListener(playerListener) }
+                                controller = null
+                                desiredPlayWhenReady = false
+                                stopPositionTicker()
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = false,
+                                        isLoadingFile = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                })
+                .buildAsync()
+            future.addListener(
+                {
+                    try {
+                        cont.resume(future.get())
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                },
+                ContextCompat.getMainExecutor(context)
+            )
+            cont.invokeOnCancellation {
+                future.cancel(true)
+            }
+        }
+        built.addListener(playerListener)
+        controller = built
+        built
+    }
+
+    private fun startPositionTicker() {
+        if (positionTickerJob?.isActive == true) return
+        positionTickerJob = scope.launch {
+            while (isActive) {
+                val ctrl = controller
+                val activeId = _state.value.activeMusicTrack?.id
+                if (ctrl != null && ctrl.isPlaying && (activeId == null || ctrl.currentMediaItem?.mediaId == activeId)) {
+                    val pos = ctrl.currentPosition.coerceAtLeast(0L)
+                    val dur = ctrl.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    _state.update { current ->
+                        current.copy(
+                            positionMs = pos,
+                            durationMs = dur
+                        )
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastPersistedPositionTickMs >= 2_500L) {
+                        lastPersistedPositionTickMs = now
+                        persistLastPositionAsync(activeId, pos)
+                    }
+                }
+                delay(350L)
+            }
+        }
+    }
+
+    private fun stopPositionTicker() {
+        positionTickerJob?.cancel()
+        positionTickerJob = null
+    }
+
+    private fun shaShort(raw: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return bytes.take(10).joinToString("") { "%02x".format(it) }
+    }
+}
+
+data class PlaybackErrorDecision(
+    val shouldRetryOnce: Boolean,
+    val retryDelayMs: Long = 0L,
+    val statusBanner: String? = null,
+    val userMessage: String
+)
+
+/**
+ * Centralized, bounded playback error classifier preventing endless retry loops,
+ * overlapping retries, and app crashes on corrupt or unavailable audio sources.
+ */
+object AudioPlaybackErrorHandler {
+    private const val TRANSIENT_RETRY_DELAY_MS = 650L
+
+    fun classify(
+        errorCode: Int,
+        formatLabel: String?,
+        fallbackMessage: String?,
+        alreadyRetried: Boolean,
+        wantsPlayback: Boolean
+    ): PlaybackErrorDecision {
+        val fmt = formatLabel?.takeIf { it.isNotBlank() } ?: "this"
+        return when (errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> {
+                if (wantsPlayback && !alreadyRetried) {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = true,
+                        retryDelayMs = TRANSIENT_RETRY_DELAY_MS,
+                        statusBanner = "Reconnecting audio stream...",
+                        userMessage = "Network interrupted while streaming audio."
+                    )
+                } else {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = false,
+                        userMessage = "Network interrupted while streaming audio."
+                    )
+                }
+            }
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "This device cannot decode $fmt audio natively."
+            )
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "Device audio output does not support this $fmt stream format."
+            )
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "Audio file could not be found on storage."
+            )
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "Permission to read this audio file was revoked."
+            )
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "Audio stream server returned an error."
+            )
+            else -> PlaybackErrorDecision(
+                shouldRetryOnce = false,
+                userMessage = "Playback error: ${fallbackMessage?.takeIf { it.isNotBlank() } ?: "Unsupported or inaccessible $fmt file"}"
+            )
+        }
+    }
+}
+

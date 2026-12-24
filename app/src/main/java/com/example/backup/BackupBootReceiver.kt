@@ -1,0 +1,69 @@
+package com.example.backup
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import com.example.core.prefs.AppSettingsRepository
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * Reschedules WorkManager periodic backup and content URI observers after device reboot
+ * or app package update so Auto Backup remains active without opening the app.
+ */
+class BackupBootReceiver : BroadcastReceiver() {
+
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface BootReceiverEntryPoint {
+        fun settingsRepository(): AppSettingsRepository
+        fun backupScheduler(): BackupScheduler
+    }
+
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != ACTION_QUICKBOOT_POWERON
+        ) {
+            return
+        }
+
+        val pendingResult = goAsync()
+        val appContext = context.applicationContext
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val entryPoint = EntryPointAccessors.fromApplication(
+                    appContext,
+                    BootReceiverEntryPoint::class.java
+                )
+                val settings = entryPoint.settingsRepository().getSnapshot()
+                val scheduler = entryPoint.backupScheduler()
+                val anyAuto = (settings.autoBackupEnabled || settings.autoVideoBackupEnabled) && !settings.backupPaused
+                val hasFolders = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
+                if (anyAuto && hasFolders && settings.selectedChannelId != null) {
+                    scheduler.schedulePeriodicBackup(enabled = true, wifiOnly = settings.wifiOnlyBackup)
+                    scheduler.scheduleTreeContentTriggers(
+                        folderUris = settings.backupFolderUris,
+                        wifiOnly = settings.wifiOnlyBackup,
+                        includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
+                    )
+                    scheduler.triggerBackupScanNow(wifiOnly = settings.wifiOnlyBackup, forceScan = false)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    companion object {
+        private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
+    }
+}

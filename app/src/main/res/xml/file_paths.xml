@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="vault_cache" path="vault_cache/" />
+    <files-path name="vault_offline" path="vault_offline/" />
+    <files-path name="music_offline" path="music_offline/" />
+    <files-path name="shared_imports" path="shared_imports/" />
+    <files-path name="tdlib_files" path="tdlib/" />
+    <cache-path name="shared_temp" path="." />
+</paths>

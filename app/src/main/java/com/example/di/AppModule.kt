@@ -1,0 +1,96 @@
+package com.example.di
+
+import android.content.Context
+import androidx.room.Room
+import com.example.database.AudioMetadataDao
+import com.example.database.BackupFolderDao
+import com.example.database.BackupHistoryDao
+import com.example.database.BackupTrackedFileDao
+import com.example.database.CloudDatabase
+import com.example.database.CloudFileDao
+import com.example.database.CloudFileFingerprintDao
+import com.example.database.FileVersionDao
+import com.example.database.MediaItemDao
+import com.example.database.PendingUploadDao
+import com.example.database.PhotoAlbumDao
+import com.example.database.TransferRecordDao
+import com.example.database.VirtualFolderDao
+import com.example.telegram.RealTdLibClient
+import com.example.telegram.TdLibGateway
+import dagger.Binds
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
+
+@Module
+@InstallIn(SingletonComponent::class)
+object DatabaseModule {
+
+    @Provides
+    @Singleton
+    fun provideCloudDatabase(@ApplicationContext context: Context): CloudDatabase {
+        return Room.databaseBuilder(
+            context,
+            CloudDatabase::class.java,
+            "televault_cloud.db"
+        )
+            .addMigrations(
+                CloudDatabase.MIGRATION_3_4,
+                CloudDatabase.MIGRATION_4_5,
+                CloudDatabase.MIGRATION_5_6,
+                CloudDatabase.MIGRATION_6_7,
+                CloudDatabase.MIGRATION_7_8,
+                CloudDatabase.MIGRATION_8_9
+            )
+            .fallbackToDestructiveMigration()
+            .build()
+    }
+
+    @Provides
+    fun provideCloudFileDao(db: CloudDatabase): CloudFileDao = db.cloudFileDao()
+
+    @Provides
+    fun provideVirtualFolderDao(db: CloudDatabase): VirtualFolderDao = db.virtualFolderDao()
+
+    @Provides
+    fun providePhotoAlbumDao(db: CloudDatabase): PhotoAlbumDao = db.photoAlbumDao()
+
+    @Provides
+    fun providePendingUploadDao(db: CloudDatabase): PendingUploadDao = db.pendingUploadDao()
+
+    @Provides
+    fun provideFileVersionDao(db: CloudDatabase): FileVersionDao = db.fileVersionDao()
+
+    @Provides
+    fun provideTransferRecordDao(db: CloudDatabase): TransferRecordDao = db.transferRecordDao()
+
+    @Provides
+    fun provideBackupFolderDao(db: CloudDatabase): BackupFolderDao = db.backupFolderDao()
+
+    @Provides
+    fun provideBackupTrackedFileDao(db: CloudDatabase): BackupTrackedFileDao = db.backupTrackedFileDao()
+
+    @Provides
+    fun provideBackupHistoryDao(db: CloudDatabase): BackupHistoryDao = db.backupHistoryDao()
+
+    @Provides
+    fun provideMediaItemDao(db: CloudDatabase): MediaItemDao = db.mediaItemDao()
+
+    @Provides
+    fun provideAudioMetadataDao(db: CloudDatabase): AudioMetadataDao = db.audioMetadataDao()
+
+    @Provides
+    fun provideCloudFileFingerprintDao(db: CloudDatabase): CloudFileFingerprintDao = db.cloudFileFingerprintDao()
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+abstract class TelegramBindingModule {
+
+    @Binds
+    @Singleton
+    abstract fun bindTdLibGateway(impl: RealTdLibClient): TdLibGateway
+}

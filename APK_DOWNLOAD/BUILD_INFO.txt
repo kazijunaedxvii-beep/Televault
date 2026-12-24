@@ -1,0 +1,8 @@
+App: TeleVault
+Package: com.aistudio.televault.kjqmwx
+Version: 1.4.0 (versionCode 5)
+Build Type: debug
+Build ID: TV-1.4.0-b5-20261221041556
+Timestamp (UTC): 2026-12-21T04:15:56Z
+APK Size (bytes): 38938748
+SHA-256: 0a73b47cbc392e4c19c8ade5483048248164de9f2da18cf109dd8290bfabb503

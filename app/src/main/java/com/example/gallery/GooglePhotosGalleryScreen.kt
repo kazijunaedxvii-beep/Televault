@@ -1,0 +1,3822 @@
+package com.example.gallery
+
+import android.app.Activity
+import android.app.RecoverableSecurityException
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Deselect
+import androidx.compose.material.icons.filled.PhotoAlbum
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import java.io.File
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.cachedIn
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemContentType
+import androidx.paging.compose.itemKey
+import coil.compose.AsyncImage
+import coil.imageLoader
+import coil.memory.MemoryCache
+import coil.request.Disposable
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
+import com.example.core.util.HashUtils
+import com.example.core.util.MediaIdentityUtils
+import com.example.core.util.VerifiedMediaPathCache
+import com.example.core.util.pressScale
+import com.example.core.util.rememberVerifiedMediaFile
+import com.example.database.BackupFileStatus
+import com.example.database.BackupTrackedFileEntity
+import com.example.database.CloudFileEntity
+import com.example.database.PendingUploadEntity
+import com.example.database.PhotoAlbumEntity
+import com.example.database.SyncStatus
+import com.example.sync.GallerySyncPhase
+import com.example.sync.SyncProgressState
+import com.example.ui.theme.CoverThumb
+import com.example.ui.theme.NeuCard
+import com.example.ui.theme.NeuChip
+import com.example.ui.theme.NeuCircleButton
+import com.example.ui.theme.NeuDialog
+import com.example.ui.theme.NeuIconWell
+import com.example.ui.theme.NeuPillButton
+import com.example.ui.theme.NeuTextField
+import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.TeleVaultMotion
+import com.example.ui.theme.TeleVaultTheme
+import com.example.ui.theme.neuPressed
+import com.example.ui.theme.neuRaised
+import com.example.ui.theme.rememberEntranceSession
+import com.example.ui.theme.teleVaultEnter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+enum class GallerySubTab(val label: String) {
+    PHOTOS("Gallery"),
+    ALBUMS("Albums"),
+    SEARCH("Search")
+}
+
+private enum class GallerySearchFilter(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos")
+}
+
+private val SelectedTileShape = RoundedCornerShape(10.dp)
+
+fun computeGalleryColumnCount(availableWidth: Dp): Int {
+    return when {
+        availableWidth < 480.dp -> 3
+        availableWidth < 680.dp -> 4
+        availableWidth < 960.dp -> 5
+        else -> 6
+    }
+}
+
+@Composable
+fun GooglePhotosGalleryScreen(
+    deviceMediaItems: List<DeviceMediaItem>,
+    deviceAlbums: List<DeviceMediaAlbum>,
+    permissionState: GalleryPermissionState,
+    isLoadingMedia: Boolean,
+    cloudAlbums: List<PhotoAlbumEntity> = emptyList(),
+    cloudFiles: List<CloudFileEntity> = emptyList(),
+    pendingUploads: List<PendingUploadEntity> = emptyList(),
+    trackedBackupFiles: List<BackupTrackedFileEntity> = emptyList(),
+    unifiedGalleryItems: List<UnifiedGalleryItem> = remember(deviceMediaItems, cloudFiles) {
+        UnifiedGalleryMerger.merge(
+            deviceItems = deviceMediaItems,
+            cloudFiles = cloudFiles,
+            trackedFiles = emptyList()
+        )
+    },
+    unifiedGalleryTimeline: UnifiedGalleryTimelineData? = null,
+    galleryBackupOverlays: Map<String, GalleryTileBackupOverlay>? = null,
+    uploadProgressFlow: StateFlow<Map<String, Float>>? = null,
+    syncState: SyncProgressState = SyncProgressState(),
+    autoBackupEnabled: Boolean = false,
+    backupPaused: Boolean = false,
+    initialSubTab: GallerySubTab = GallerySubTab.PHOTOS,
+    onRefreshGallery: () -> Unit,
+    onOpenDeviceViewer: (item: DeviceMediaItem, bucketNameFilter: String?) -> Unit,
+    onOpenCloudViewer: (String) -> Unit = {},
+    onRequestCloudThumb: (CloudFileEntity) -> Unit = {},
+    onCancelLookaheadCloudThumbs: () -> Unit = {},
+    onOpenCloudAlbum: (String) -> Unit = {},
+    onCreateCloudAlbum: (String) -> Unit = {},
+    onDeleteCloudAlbum: (String) -> Unit = {},
+    onUploadSelectedUris: (List<Uri>) -> Unit,
+    onShareDeviceItems: (List<DeviceMediaItem>) -> Unit,
+    onShareUnifiedItems: (List<UnifiedGalleryItem>) -> Unit = { items ->
+        onShareDeviceItems(items.mapNotNull { it.deviceItem })
+    },
+    onDownloadSelectedItems: (List<UnifiedGalleryItem>) -> Unit = {},
+    onDeleteCloudFiles: (List<String>) -> Unit = {},
+    onOptimisticallyDeleteDeviceItems: (List<String>) -> Unit = {},
+    onRollbackDeletedDeviceItems: (List<String>) -> Unit = {},
+    onSelectionModeChanged: (Boolean) -> Unit = {},
+    onOpenBackupDashboard: () -> Unit = {},
+    onOpenUploadMenu: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onSyncCloudNow: () -> Unit = {},
+    newItemKeys: Set<String> = syncState.newItemKeys,
+    onRetrySync: () -> Unit = onSyncCloudNow,
+    onNotifyUser: (String) -> Unit = {},
+    onBackToHome: (() -> Unit)? = null,
+    embeddedInHomeShell: Boolean = false,
+    profileInitials: String = "TV",
+    profilePhotoPath: String? = null,
+    onMenuClick: (() -> Unit)? = null,
+    onAvatarClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var activeSubTab by rememberSaveable(initialSubTab) { mutableStateOf(initialSubTab) }
+    var activeBackupFilter by rememberSaveable { mutableStateOf(GalleryBackupFilter.ALL) }
+    var selectedBucketFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedKeysState = remember { mutableStateOf(setOf<String>()) }
+    var selectedKeys by selectedKeysState
+    var showLegacyDeleteDialog by remember { mutableStateOf(false) }
+    var showBackedUpScopeDialog by remember { mutableStateOf(false) }
+    var pendingCloudDeleteIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingBackedUpCloudIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingLocalDeleteItems by remember { mutableStateOf<List<DeviceMediaItem>>(emptyList()) }
+    var pendingLocalDeleteKeys by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showCreateAlbumDialog by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchFilter by rememberSaveable { mutableStateOf(GallerySearchFilter.ALL) }
+
+    val selectionModeState = remember { derivedStateOf { selectedKeysState.value.isNotEmpty() } }
+    val selectionMode by selectionModeState
+    val newItemKeysState = rememberUpdatedState(newItemKeys)
+
+    androidx.compose.runtime.LaunchedEffect(selectionMode) {
+        onSelectionModeChanged(selectionMode)
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onSelectionModeChanged(false) }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        onRefreshGallery()
+    }
+
+    val deleteSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val localKeys = pendingLocalDeleteKeys
+        val cloudIds = pendingCloudDeleteIds
+        pendingLocalDeleteKeys = emptyList()
+        pendingLocalDeleteItems = emptyList()
+        pendingCloudDeleteIds = emptyList()
+        pendingBackedUpCloudIds = emptyList()
+
+        if (result.resultCode == Activity.RESULT_OK) {
+            if (localKeys.isNotEmpty()) {
+                onOptimisticallyDeleteDeviceItems(localKeys)
+            }
+            if (cloudIds.isNotEmpty()) {
+                onDeleteCloudFiles(cloudIds)
+            }
+            if (cloudIds.isEmpty()) {
+                onNotifyUser("Deleted selected device item(s)")
+            }
+            selectedKeys = emptySet()
+            onRefreshGallery()
+        } else {
+            if (localKeys.isNotEmpty()) {
+                onRollbackDeletedDeviceItems(localKeys)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (deviceMediaItems.isEmpty() || permissionState == GalleryPermissionState.DENIED) {
+            onRefreshGallery()
+        }
+    }
+
+    BackHandler(enabled = selectionMode || selectedBucketFilter != null || activeSubTab != GallerySubTab.PHOTOS || onBackToHome != null) {
+        when {
+            selectionMode -> selectedKeys = emptySet()
+            selectedBucketFilter != null -> selectedBucketFilter = null
+            activeSubTab != GallerySubTab.PHOTOS -> activeSubTab = GallerySubTab.PHOTOS
+            onBackToHome != null -> onBackToHome()
+        }
+    }
+
+    val resolvedAllItems = remember(unifiedGalleryTimeline, unifiedGalleryItems) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.allItems
+        } else {
+            unifiedGalleryItems
+        }
+    }
+
+    val pendingStatusSnapshot = remember(galleryBackupOverlays, pendingUploads) {
+        if (galleryBackupOverlays != null) emptyList()
+        else pendingUploads.map { p ->
+            PendingUploadEntity(
+                uploadId = p.uploadId,
+                sourceUri = p.sourceUri,
+                stagedFilePath = "",
+                originalFilename = p.originalFilename,
+                mimeType = p.mimeType,
+                fileSize = p.fileSize,
+                sha256Hash = p.sha256Hash,
+                status = p.status,
+                bytesUploaded = 0L,
+                createdAt = 0L,
+                replaceExistingFileId = p.replaceExistingFileId
+            )
+        }
+    }
+
+    val trackedStatusSnapshot = remember(galleryBackupOverlays, trackedBackupFiles) {
+        if (galleryBackupOverlays != null) emptyList()
+        else trackedBackupFiles.filter {
+            it.status == BackupFileStatus.UPLOADING.name ||
+                it.status == BackupFileStatus.FAILED.name
+        }.map { it.copy(lastError = null, updatedAt = 0L) }
+    }
+
+    val fallbackOverlays = remember(galleryBackupOverlays, resolvedAllItems, pendingStatusSnapshot, trackedStatusSnapshot) {
+        if (galleryBackupOverlays != null) emptyMap()
+        else UnifiedGalleryBackupOverlayResolver.resolveUploadOverlays(
+            items = resolvedAllItems,
+            pendingUploads = pendingStatusSnapshot,
+            trackedFiles = trackedStatusSnapshot
+        )
+    }
+
+    val effectiveBackupOverlays = galleryBackupOverlays ?: fallbackOverlays
+    val backupOverlaysState = rememberUpdatedState(effectiveBackupOverlays)
+    val uploadProgressSource = remember(uploadProgressFlow) { GalleryProgressFlowHolder(uploadProgressFlow) }
+
+    val onOpenDeviceViewerRef = rememberUpdatedState(onOpenDeviceViewer)
+    val onOpenCloudViewerRef = rememberUpdatedState(onOpenCloudViewer)
+    val onRequestCloudThumbRef = rememberUpdatedState(onRequestCloudThumb)
+    val onCancelLookaheadRef = rememberUpdatedState(onCancelLookaheadCloudThumbs)
+    val activeBucketRef = rememberUpdatedState(if (activeSubTab == GallerySubTab.ALBUMS) selectedBucketFilter else null)
+
+    val stableRequestCloudThumb: (CloudFileEntity) -> Unit = remember {
+        { cloud -> onRequestCloudThumbRef.value(cloud) }
+    }
+    val stableCancelLookaheadCloudThumbs: () -> Unit = remember {
+        { onCancelLookaheadRef.value() }
+    }
+    val stableOnTileClick: (UnifiedGalleryItem) -> Unit = remember {
+        { item ->
+            val currentKeys = selectedKeysState.value
+            if (currentKeys.isNotEmpty()) {
+                selectedKeysState.value = if (item.stableKey in currentKeys) {
+                    currentKeys - item.stableKey
+                } else {
+                    currentKeys + item.stableKey
+                }
+            } else if (item.deviceItem != null) {
+                onOpenDeviceViewerRef.value(item.deviceItem, activeBucketRef.value)
+            } else if (item.cloudFile != null) {
+                onOpenCloudViewerRef.value(item.cloudFile.internalId)
+            }
+        }
+    }
+    val stableOnTileLongClick: (UnifiedGalleryItem) -> Unit = remember {
+        { item ->
+            selectedKeysState.value = selectedKeysState.value + item.stableKey
+        }
+    }
+    val stableOnToggleSectionKeys: (List<String>, Boolean) -> Unit = remember {
+        { keys, shouldSelect ->
+            selectedKeysState.value = if (shouldSelect) {
+                selectedKeysState.value + keys
+            } else {
+                selectedKeysState.value - keys.toSet()
+            }
+        }
+    }
+
+    val filteredTimelineItems = remember(unifiedGalleryTimeline, resolvedAllItems, activeBackupFilter) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || resolvedAllItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.itemsFor(activeBackupFilter)
+        } else {
+            UnifiedGalleryMerger.filterItems(resolvedAllItems, activeBackupFilter)
+        }
+    }
+
+    val filteredTimelineEntries = remember(unifiedGalleryTimeline, activeBackupFilter) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.entriesFor(activeBackupFilter)
+        } else {
+            null
+        }
+    }
+
+    val filteredTimelineIndex = remember(unifiedGalleryTimeline, activeBackupFilter) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.timelineIndexFor(activeBackupFilter)
+        } else {
+            null
+        }
+    }
+
+    val filteredTimelineVersion = remember(unifiedGalleryTimeline, activeBackupFilter) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.contentVersion xor activeBackupFilter.ordinal.toLong()
+        } else {
+            null
+        }
+    }
+
+    val activeAlbumItems = remember(resolvedAllItems, selectedBucketFilter) {
+        val bucket = selectedBucketFilter ?: return@remember emptyList()
+        resolvedAllItems.filter { PhotoRepository.matchesAlbumBucket(it, bucket) }
+    }
+
+    val visibleGalleryItems = when {
+        activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null -> activeAlbumItems
+        else -> filteredTimelineItems
+    }
+
+    val itemsByKey = remember(resolvedAllItems, selectionMode) {
+        if (!selectionMode) emptyMap()
+        else resolvedAllItems.associateBy { it.stableKey }
+    }
+
+    val selectedItems = remember(selectedKeys, itemsByKey) {
+        if (selectedKeys.isEmpty() || itemsByKey.isEmpty()) emptyList()
+        else selectedKeys.mapNotNull { itemsByKey[it] }
+    }
+
+    // Clear keys that are no longer present (e.g., deleted or synced out)
+    LaunchedEffect(resolvedAllItems, selectionMode) {
+        if (selectionMode && selectedKeys.isNotEmpty()) {
+            val presentKeys = resolvedAllItems.mapTo(HashSet(resolvedAllItems.size)) { it.stableKey }
+            val stillPresent = selectedKeys.filterTo(mutableSetOf()) { it in presentKeys }
+            if (stillPresent.size != selectedKeys.size) {
+                selectedKeys = stillPresent
+            }
+        }
+    }
+
+    fun launchDeviceAndCloudDelete(
+        localTargets: List<DeviceMediaItem>,
+        cloudIds: List<String>
+    ) {
+        pendingLocalDeleteItems = localTargets
+        pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
+        pendingCloudDeleteIds = cloudIds
+
+        if (localTargets.isEmpty()) {
+            if (cloudIds.isNotEmpty()) {
+                onDeleteCloudFiles(cloudIds)
+            }
+            pendingCloudDeleteIds = emptyList()
+            pendingLocalDeleteItems = emptyList()
+            pendingLocalDeleteKeys = emptyList()
+            selectedKeys = emptySet()
+            return
+        }
+
+        val uris = localTargets.map { it.contentUri() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
+                deleteSenderLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                )
+            }.onFailure { err ->
+                pendingCloudDeleteIds = emptyList()
+                pendingLocalDeleteItems = emptyList()
+                pendingLocalDeleteKeys = emptyList()
+                onNotifyUser(err.localizedMessage ?: "Unable to request media deletion")
+            }
+        } else {
+            showLegacyDeleteDialog = true
+        }
+    }
+
+    fun triggerDeleteForSelected() {
+        val targets = selectedItems
+        if (targets.isEmpty()) return
+        val localTargets = targets.mapNotNull { it.deviceItem }
+        val backedUpCloudIds = targets.mapNotNull {
+            if (it.deviceItem != null && it.isBackedUp) it.cloudFile?.internalId else null
+        }
+        val cloudOnlyIds = targets.mapNotNull { if (it.deviceItem == null) it.cloudFile?.internalId else null }
+
+        if (localTargets.isEmpty()) {
+            if (cloudOnlyIds.isNotEmpty()) {
+                pendingLocalDeleteItems = emptyList()
+                pendingLocalDeleteKeys = emptyList()
+                pendingCloudDeleteIds = cloudOnlyIds
+                showLegacyDeleteDialog = true
+            }
+            return
+        }
+
+        if (backedUpCloudIds.isNotEmpty()) {
+            pendingLocalDeleteItems = localTargets
+            pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
+            pendingCloudDeleteIds = cloudOnlyIds
+            pendingBackedUpCloudIds = backedUpCloudIds
+            showBackedUpScopeDialog = true
+            return
+        }
+
+        launchDeviceAndCloudDelete(localTargets = localTargets, cloudIds = cloudOnlyIds)
+    }
+
+    fun performLegacyOrCloudDelete() {
+        val localTargets = pendingLocalDeleteItems.ifEmpty { selectedItems.mapNotNull { it.deviceItem } }
+        val cloudIds = pendingCloudDeleteIds
+        if (localTargets.isEmpty()) {
+            if (cloudIds.isNotEmpty()) {
+                onDeleteCloudFiles(cloudIds)
+            }
+            pendingCloudDeleteIds = emptyList()
+            pendingLocalDeleteItems = emptyList()
+            pendingLocalDeleteKeys = emptyList()
+            selectedKeys = emptySet()
+            return
+        }
+        scope.launch {
+            val deletedKeys = mutableListOf<String>()
+            var recoverableSender: android.content.IntentSender? = null
+            withContext(Dispatchers.IO) {
+                for (item in localTargets) {
+                    try {
+                        val rows = context.contentResolver.delete(item.contentUri(), null, null)
+                        if (rows > 0) deletedKeys.add(item.uniqueKey)
+                    } catch (sec: SecurityException) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                            recoverableSender = sec.userAction.actionIntent.intentSender
+                            break
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            val sender = recoverableSender
+            if (sender != null) {
+                pendingLocalDeleteKeys = localTargets.map { it.uniqueKey }
+                pendingCloudDeleteIds = cloudIds
+                deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            } else {
+                if (deletedKeys.isNotEmpty()) {
+                    onOptimisticallyDeleteDeviceItems(deletedKeys)
+                }
+                if (cloudIds.isNotEmpty()) {
+                    onDeleteCloudFiles(cloudIds)
+                }
+                pendingCloudDeleteIds = emptyList()
+                pendingLocalDeleteItems = emptyList()
+                pendingLocalDeleteKeys = emptyList()
+                pendingBackedUpCloudIds = emptyList()
+                selectedKeys = emptySet()
+                onRefreshGallery()
+                if (deletedKeys.isNotEmpty()) {
+                    onNotifyUser("Deleted ${deletedKeys.size} device item(s)")
+                } else if (cloudIds.isEmpty()) {
+                    onNotifyUser("Could not delete selected items")
+                }
+            }
+        }
+    }
+
+    val activeUploadCount = remember(pendingUploads) {
+        pendingUploads.count {
+            it.status == SyncStatus.PENDING.name || it.status == SyncStatus.UPLOADING.name
+        }
+    }
+    val failedUploadCount = remember(pendingUploads) {
+        pendingUploads.count { it.status == SyncStatus.FAILED.name }
+    }
+    val backedUpCount = remember(unifiedGalleryTimeline, resolvedAllItems) {
+        if (unifiedGalleryTimeline != null &&
+            (unifiedGalleryTimeline.allItems.isNotEmpty() || resolvedAllItems.isEmpty())
+        ) {
+            unifiedGalleryTimeline.backedUpCount
+        } else {
+            resolvedAllItems.count { it.isBackedUp }
+        }
+    }
+
+    val backupStatusText = remember(activeUploadCount, failedUploadCount, syncState.isSyncing, autoBackupEnabled, backupPaused, backedUpCount) {
+        when {
+            activeUploadCount > 0 -> "Backing up $activeUploadCount"
+            syncState.isSyncing -> "Syncing cloud..."
+            backupPaused -> "Backup paused"
+            failedUploadCount > 0 -> "Backup incomplete"
+            autoBackupEnabled || backedUpCount > 0 -> "Backup complete"
+            else -> "Backup ready"
+        }
+    }
+
+    val effectiveBottomPadding = when {
+        selectionMode -> 144.dp
+        embeddedInHomeShell -> 132.dp
+        else -> 112.dp
+    }
+
+    Box(modifier = modifier.fillMaxSize().background(colors.background)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (embeddedInHomeShell) Modifier else Modifier.statusBarsPadding())
+        ) {
+            if (embeddedInHomeShell) {
+                val headerTitle = when {
+                    activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null ->
+                        selectedBucketFilter.orEmpty()
+                    activeSubTab == GallerySubTab.ALBUMS -> "Albums"
+                    activeSubTab == GallerySubTab.SEARCH -> "Search Gallery"
+                    else -> "Gallery"
+                }
+                com.example.ui.theme.NeuHeader(
+                    title = headerTitle,
+                    showLogo = selectedBucketFilter == null,
+                    isSubScreen = selectedBucketFilter != null,
+                    onMenuOrBackClick = {
+                        if (selectedBucketFilter != null) {
+                            selectedBucketFilter = null
+                        } else {
+                            onMenuClick?.invoke() ?: onBackToHome?.invoke()
+                        }
+                    },
+                    onSearchClick = {
+                        selectedKeys = emptySet()
+                        selectedBucketFilter = null
+                        activeSubTab = if (activeSubTab == GallerySubTab.SEARCH) {
+                            GallerySubTab.PHOTOS
+                        } else {
+                            GallerySubTab.SEARCH
+                        }
+                    },
+                    isSearchActive = activeSubTab == GallerySubTab.SEARCH,
+                    avatarInitials = profileInitials,
+                    avatarPhotoPath = profilePhotoPath,
+                    onAvatarClick = onAvatarClick ?: onOpenSettings
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .teleVaultEnter(
+                            entranceKey = "photos_tabs_row",
+                            offsetY = TeleVaultMotion.PhotosFilterRiseDp,
+                            durationMs = TeleVaultMotion.ItemEnterMs
+                        )
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                ) {
+                    GalleryFlatTabPill(
+                        label = GallerySubTab.PHOTOS.label,
+                        selected = activeSubTab == GallerySubTab.PHOTOS,
+                        leadingIcon = Icons.Outlined.PhotoLibrary,
+                        onClick = {
+                            selectedKeys = emptySet()
+                            selectedBucketFilter = null
+                            activeSubTab = GallerySubTab.PHOTOS
+                        },
+                        modifier = Modifier.testTag("gallery_nav_photos")
+                    )
+                    GalleryFlatTabPill(
+                        label = GallerySubTab.ALBUMS.label,
+                        selected = activeSubTab == GallerySubTab.ALBUMS,
+                        leadingIcon = Icons.Outlined.PhotoAlbum,
+                        onClick = {
+                            selectedKeys = emptySet()
+                            if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
+                                selectedBucketFilter = null
+                            }
+                            activeSubTab = GallerySubTab.ALBUMS
+                        },
+                        modifier = Modifier.testTag("gallery_nav_albums")
+                    )
+                    GalleryFlatTabPill(
+                        label = backupStatusText,
+                        selected = activeUploadCount > 0 || syncState.isSyncing,
+                        leadingIcon = if (activeUploadCount > 0 || syncState.isSyncing) {
+                            Icons.Outlined.CloudUpload
+                        } else {
+                            Icons.Outlined.CloudDone
+                        },
+                        onClick = {
+                            onSyncCloudNow()
+                            onOpenBackupDashboard()
+                        },
+                        modifier = Modifier.testTag("gallery_backup_status_pill")
+                    )
+                }
+            } else if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                ) {
+                    NeuCircleButton(
+                        onClick = { selectedBucketFilter = null },
+                        contentDescription = "Back to Albums",
+                        size = 48.dp,
+                        modifier = Modifier.testTag("album_folder_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = null,
+                            tint = colors.text,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = selectedBucketFilter ?: "Album",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 19.sp,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${activeAlbumItems.size} item(s)",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = colors.mutedText
+                        )
+                    }
+                    NeuCircleButton(
+                        onClick = onOpenUploadMenu,
+                        contentDescription = "Upload to TeleVault",
+                        size = 48.dp
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = colors.text,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            } else {
+                GooglePhotosTopHeader(
+                    backupStatusText = backupStatusText,
+                    isBackingUp = activeUploadCount > 0 || syncState.isSyncing,
+                    showBackToCloud = onBackToHome != null,
+                    onBackToCloud = { onBackToHome?.invoke() },
+                    onBackupPillClick = {
+                        onSyncCloudNow()
+                        onOpenBackupDashboard()
+                    },
+                    onAddClick = onOpenUploadMenu,
+                    onSettingsClick = onOpenSettings,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                )
+            }
+
+            if (permissionState == GalleryPermissionState.PARTIAL_GRANTED) {
+                GalleryPermissionNoticeBanner(
+                    text = "Limited access • Showing selected device media & cloud backups",
+                    actionLabel = "Manage",
+                    onActionClick = {
+                        permissionLauncher.launch(GalleryPermissionHelper.requiredGalleryPermissions())
+                    },
+                    testTag = "gallery_partial_access_banner"
+                )
+            } else if (permissionState == GalleryPermissionState.DENIED &&
+                resolvedAllItems.isNotEmpty() &&
+                activeSubTab == GallerySubTab.PHOTOS
+            ) {
+                GalleryPermissionNoticeBanner(
+                    text = "Showing cloud backups • Allow access to include local device photos",
+                    actionLabel = "Allow",
+                    onActionClick = {
+                        permissionLauncher.launch(GalleryPermissionHelper.requiredGalleryPermissions())
+                    },
+                    testTag = "gallery_denied_cloud_only_banner"
+                )
+            }
+
+            // 3-option Gallery Filter (All | Backed Up | Not Backed Up)
+            if (activeSubTab == GallerySubTab.PHOTOS &&
+                (permissionState != GalleryPermissionState.DENIED || resolvedAllItems.isNotEmpty())
+            ) {
+                GalleryBackupFilterBar(
+                    activeFilter = activeBackupFilter,
+                    allCount = resolvedAllItems.size,
+                    backedUpCount = backedUpCount,
+                    notBackedUpCount = (resolvedAllItems.size - backedUpCount).coerceAtLeast(0),
+                    onSelectFilter = { activeBackupFilter = it },
+                    modifier = Modifier
+                        .teleVaultEnter(
+                            entranceKey = "photos_filter_bar",
+                            offsetY = TeleVaultMotion.PhotosFilterRiseDp,
+                            durationMs = TeleVaultMotion.ItemEnterMs,
+                            delayMs = 40
+                        )
+                        .padding(horizontal = 20.dp, vertical = 2.dp)
+                )
+
+                GallerySyncStatusStrip(
+                    syncState = syncState,
+                    onRetrySync = onRetrySync,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            when {
+                permissionState == GalleryPermissionState.DENIED &&
+                    resolvedAllItems.isEmpty() &&
+                    activeSubTab != GallerySubTab.SEARCH -> {
+                    GalleryPermissionRequiredView(
+                        onRequestPermission = {
+                            permissionLauncher.launch(GalleryPermissionHelper.requiredGalleryPermissions())
+                        },
+                        onOpenSettings = {
+                            GalleryPermissionHelper.openAppSettings(context)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(bottom = effectiveBottomPadding)
+                    )
+                }
+                activeSubTab == GallerySubTab.PHOTOS -> {
+                    val (emptyTitle, emptySubtitle) = when (activeBackupFilter) {
+                        GalleryBackupFilter.ALL -> "No Photos or Videos Found" to
+                            "Photos and videos from your device and TeleVault cloud backups appear here automatically."
+                        GalleryBackupFilter.BACKED_UP -> "No Backed-Up Photos or Videos" to
+                            "Items confirmed in Telegram cloud storage will appear here with a cloud indicator."
+                        GalleryBackupFilter.NOT_BACKED_UP -> "All Local Media Is Backed Up" to
+                            "Every photo and video on this device has a confirmed cloud backup."
+                    }
+                    UnifiedGalleryTimelineGrid(
+                        items = filteredTimelineItems,
+                        precomputedEntries = filteredTimelineEntries,
+                        precomputedTimelineIndex = filteredTimelineIndex,
+                        timelineVersionToken = filteredTimelineVersion,
+                        backupOverlaysState = backupOverlaysState,
+                        uploadProgressSource = uploadProgressSource,
+                        isLoading = isLoadingMedia,
+                        selectedKeysState = selectedKeysState,
+                        selectionModeState = selectionModeState,
+                        newItemKeysState = newItemKeysState,
+                        gridScopeKey = "photos_${activeBackupFilter.name}",
+                        bottomPadding = effectiveBottomPadding,
+                        emptyTitle = emptyTitle,
+                        emptySubtitle = emptySubtitle,
+                        onRequestCloudThumb = stableRequestCloudThumb,
+                        onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
+                        onItemClick = stableOnTileClick,
+                        onItemLongClick = stableOnTileLongClick,
+                        onToggleSectionKeys = stableOnToggleSectionKeys,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                }
+                activeSubTab == GallerySubTab.ALBUMS -> {
+                    if (selectedBucketFilter != null) {
+                        UnifiedGalleryTimelineGrid(
+                            items = activeAlbumItems,
+                            precomputedEntries = null,
+                            backupOverlaysState = backupOverlaysState,
+                            uploadProgressSource = uploadProgressSource,
+                            isLoading = false,
+                            selectedKeysState = selectedKeysState,
+                            selectionModeState = selectionModeState,
+                            newItemKeysState = newItemKeysState,
+                            gridScopeKey = "album_${selectedBucketFilter.orEmpty()}",
+                            bottomPadding = effectiveBottomPadding,
+                            emptyTitle = "Folder is Empty",
+                            emptySubtitle = "No photos or videos remain in $selectedBucketFilter.",
+                            onRequestCloudThumb = stableRequestCloudThumb,
+                            onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
+                            onItemClick = stableOnTileClick,
+                            onItemLongClick = stableOnTileLongClick,
+                            onToggleSectionKeys = stableOnToggleSectionKeys,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    } else {
+                        GalleryAlbumsContent(
+                            deviceAlbums = deviceAlbums,
+                            cloudAlbums = cloudAlbums,
+                            cloudFiles = cloudFiles,
+                            bottomPadding = effectiveBottomPadding,
+                            onOpenDeviceAlbum = { bucketName ->
+                                selectedKeys = emptySet()
+                                selectedBucketFilter = bucketName
+                            },
+                            onOpenCloudAlbum = onOpenCloudAlbum,
+                            onCreateCloudAlbum = { showCreateAlbumDialog = true },
+                            onDeleteCloudAlbum = onDeleteCloudAlbum,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
+                }
+                activeSubTab == GallerySubTab.SEARCH -> {
+                    GallerySearchContent(
+                        unifiedItems = resolvedAllItems,
+                        deviceAlbums = deviceAlbums,
+                        cloudFiles = cloudFiles,
+                        backupOverlays = effectiveBackupOverlays,
+                        uploadProgressFlow = uploadProgressFlow,
+                        permissionState = permissionState,
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        filter = searchFilter,
+                        onFilterChange = { searchFilter = it },
+                        bottomPadding = effectiveBottomPadding,
+                        onRequestPermission = {
+                            permissionLauncher.launch(GalleryPermissionHelper.requiredGalleryPermissions())
+                        },
+                        onRequestCloudThumb = onRequestCloudThumb,
+                        onOpenUnifiedItem = { item ->
+                            if (item.deviceItem != null) {
+                                onOpenDeviceViewer(item.deviceItem, null)
+                            } else if (item.cloudFile != null) {
+                                onOpenCloudViewer(item.cloudFile.internalId)
+                            }
+                        },
+                        onOpenDeviceAlbum = { bucketName ->
+                            activeSubTab = GallerySubTab.ALBUMS
+                            selectedBucketFilter = bucketName
+                        },
+                        onOpenCloudFile = onOpenCloudViewer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        if (selectionMode) {
+            val allVisibleSelected = remember(visibleGalleryItems, selectedKeys) {
+                visibleGalleryItems.isNotEmpty() &&
+                    visibleGalleryItems.all { it.stableKey in selectedKeys }
+            }
+            val unbackedLocalUris = remember(selectedItems) {
+                selectedItems.mapNotNull { item ->
+                    if (!item.isBackedUp) item.deviceItem?.contentUri() else null
+                }
+            }
+            val hasDownloadableCloudSelection = remember(selectedItems) {
+                selectedItems.any { it.deviceItem == null && it.cloudFile != null }
+            }
+            GallerySelectionBottomBar(
+                selectedCount = selectedKeys.size,
+                allSelected = allVisibleSelected,
+                hasDownloadableSelection = hasDownloadableCloudSelection,
+                hasUnbackedSelection = unbackedLocalUris.isNotEmpty(),
+                onClear = { selectedKeys = emptySet() },
+                onToggleSelectAll = {
+                    selectedKeys = if (allVisibleSelected) {
+                        emptySet()
+                    } else {
+                        visibleGalleryItems.map { it.stableKey }.toSet()
+                    }
+                },
+                onDownloadSelected = {
+                    if (selectedItems.isNotEmpty()) {
+                        onDownloadSelectedItems(selectedItems)
+                    }
+                    selectedKeys = emptySet()
+                },
+                onUploadSelected = {
+                    if (unbackedLocalUris.isNotEmpty()) {
+                        onUploadSelectedUris(unbackedLocalUris)
+                    } else {
+                        onNotifyUser("Selected items are already backed up to TeleVault")
+                    }
+                    selectedKeys = emptySet()
+                },
+                onShareSelected = {
+                    if (selectedItems.isNotEmpty()) {
+                        onShareUnifiedItems(selectedItems)
+                    }
+                    selectedKeys = emptySet()
+                },
+                onDeleteSelected = { triggerDeleteForSelected() },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
+        } else if (!embeddedInHomeShell) {
+            GalleryBottomNavigationBar(
+                activeSubTab = activeSubTab,
+                onSelectSubTab = { tab ->
+                    if (tab != activeSubTab) {
+                        selectedKeys = emptySet()
+                    }
+                    if (tab != GallerySubTab.ALBUMS) {
+                        selectedBucketFilter = null
+                    } else if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
+                        selectedBucketFilter = null
+                    }
+                    activeSubTab = tab
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
+            )
+        }
+    }
+
+    if (showBackedUpScopeDialog) {
+        val localItems = pendingLocalDeleteItems
+        val baseCloudOnly = pendingCloudDeleteIds
+        val backedCloud = pendingBackedUpCloudIds
+        NeuDialog(
+            onDismissRequest = {
+                showBackedUpScopeDialog = false
+                pendingLocalDeleteItems = emptyList()
+                pendingLocalDeleteKeys = emptyList()
+                pendingCloudDeleteIds = emptyList()
+                pendingBackedUpCloudIds = emptyList()
+            },
+            title = "Delete Backed-Up Media?"
+        ) {
+            Text(
+                text = "${backedCloud.size} selected item(s) are backed up to Telegram. Choose whether to delete them everywhere or only remove device copies.",
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = colors.mutedText
+            )
+            Spacer(Modifier.height(16.dp))
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuPillButton(
+                    onClick = {
+                        showBackedUpScopeDialog = false
+                        pendingBackedUpCloudIds = emptyList()
+                        launchDeviceAndCloudDelete(
+                            localTargets = localItems,
+                            cloudIds = (baseCloudOnly + backedCloud).distinct()
+                        )
+                    },
+                    isAccent = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gallery_delete_both_button")
+                ) {
+                    Text(
+                        text = "Delete from device & cloud",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onAccent
+                    )
+                }
+                NeuPillButton(
+                    onClick = {
+                        showBackedUpScopeDialog = false
+                        pendingBackedUpCloudIds = emptyList()
+                        launchDeviceAndCloudDelete(
+                            localTargets = localItems,
+                            cloudIds = baseCloudOnly
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gallery_delete_device_only_button")
+                ) {
+                    Text(
+                        text = "Delete device copy only",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.text
+                    )
+                }
+                NeuPillButton(
+                    onClick = {
+                        showBackedUpScopeDialog = false
+                        pendingLocalDeleteItems = emptyList()
+                        pendingLocalDeleteKeys = emptyList()
+                        pendingCloudDeleteIds = emptyList()
+                        pendingBackedUpCloudIds = emptyList()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.mutedText
+                    )
+                }
+            }
+        }
+    }
+
+    if (showLegacyDeleteDialog) {
+        val localCount = pendingLocalDeleteItems.size.takeIf { it > 0 }
+            ?: selectedItems.count { it.deviceItem != null }
+        val cloudOnlyCount = pendingCloudDeleteIds.size
+        val dialogTitle = when {
+            localCount > 0 && cloudOnlyCount > 0 -> "Delete $localCount device & $cloudOnlyCount cloud item(s)?"
+            cloudOnlyCount > 0 -> "Move $cloudOnlyCount cloud item(s) to Recycle Bin?"
+            else -> "Delete $localCount item(s)?"
+        }
+        val dialogMessage = when {
+            localCount > 0 && cloudOnlyCount > 0 ->
+                "Device items are deleted from this phone. Cloud items move to TeleVault's Recycle Bin."
+            cloudOnlyCount > 0 ->
+                "Selected cloud items will move to TeleVault's Recycle Bin."
+            else ->
+                "This removes the selected media from your device gallery."
+        }
+        NeuDialog(
+            onDismissRequest = {
+                showLegacyDeleteDialog = false
+                pendingCloudDeleteIds = emptyList()
+                pendingLocalDeleteItems = emptyList()
+                pendingLocalDeleteKeys = emptyList()
+            },
+            title = dialogTitle
+        ) {
+            Text(
+                text = dialogMessage,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = colors.mutedText
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuPillButton(
+                    onClick = {
+                        showLegacyDeleteDialog = false
+                        pendingCloudDeleteIds = emptyList()
+                        pendingLocalDeleteItems = emptyList()
+                        pendingLocalDeleteKeys = emptyList()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.text
+                    )
+                }
+                NeuPillButton(
+                    onClick = {
+                        showLegacyDeleteDialog = false
+                        performLegacyOrCloudDelete()
+                    },
+                    isAccent = true,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = if (localCount == 0 && cloudOnlyCount > 0) "Move to Trash" else "Delete",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onAccent
+                    )
+                }
+            }
+        }
+    }
+
+    if (showCreateAlbumDialog) {
+        var albumName by remember { mutableStateOf("") }
+        NeuDialog(
+            onDismissRequest = { showCreateAlbumDialog = false },
+            title = "New Cloud Album"
+        ) {
+            NeuTextField(
+                value = albumName,
+                onValueChange = { albumName = it },
+                placeholder = "Album name"
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuPillButton(
+                    onClick = { showCreateAlbumDialog = false },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.text
+                    )
+                }
+                NeuPillButton(
+                    onClick = {
+                        val trimmed = albumName.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onCreateCloudAlbum(trimmed)
+                            showCreateAlbumDialog = false
+                        }
+                    },
+                    isAccent = true,
+                    enabled = albumName.isNotBlank(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Create",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onAccent
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryPermissionNoticeBanner(
+    text: String,
+    actionLabel: String,
+    onActionClick: () -> Unit,
+    testTag: String
+) {
+    val colors = TeleVaultTheme.colors
+    NeuCard(
+        cornerRadius = TeleVaultTheme.Radii.Card,
+        contentPadding = PaddingValues(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 6.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = text,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = colors.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            NeuPillButton(
+                onClick = onActionClick,
+                isAccent = true,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("gallery_manage_access_button")
+            ) {
+                Text(
+                    text = actionLabel,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    color = colors.onAccent
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryFlatTabPill(
+    label: String,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val containerColor = if (selected) {
+        colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.13f)
+    } else {
+        Color.Transparent
+    }
+    val contentColor = if (selected) colors.accent else colors.mutedText
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(containerColor)
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = label,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryBackupFilterBar(
+    activeFilter: GalleryBackupFilter,
+    allCount: Int,
+    backedUpCount: Int,
+    notBackedUpCount: Int,
+    onSelectFilter: (GalleryBackupFilter) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .testTag("gallery_backup_filter_bar")
+    ) {
+        GalleryBackupFilter.entries.forEach { option ->
+            val selected = option == activeFilter
+            val count = when (option) {
+                GalleryBackupFilter.ALL -> allCount
+                GalleryBackupFilter.BACKED_UP -> backedUpCount
+                GalleryBackupFilter.NOT_BACKED_UP -> notBackedUpCount
+            }
+            GalleryFlatTabPill(
+                label = if (count > 0) "${option.label} ($count)" else option.label,
+                selected = selected,
+                leadingIcon = if (option == GalleryBackupFilter.BACKED_UP) Icons.Rounded.Check else null,
+                onClick = { onSelectFilter(option) },
+                modifier = Modifier.testTag("gallery_filter_${option.name.lowercase()}")
+            )
+        }
+    }
+}
+
+@Composable
+private fun GooglePhotosTopHeader(
+    backupStatusText: String,
+    isBackingUp: Boolean,
+    showBackToCloud: Boolean,
+    onBackToCloud: () -> Unit,
+    onBackupPillClick: () -> Unit,
+    onAddClick: () -> Unit,
+    onSettingsClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        if (showBackToCloud) {
+            NeuCircleButton(
+                onClick = onBackToCloud,
+                contentDescription = "Back to TeleVault Cloud",
+                size = 48.dp,
+                modifier = Modifier.testTag("gallery_back_to_cloud")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = null,
+                    tint = colors.text,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        NeuPillButton(
+            onClick = onBackupPillClick,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .testTag("gallery_backup_status_pill")
+        ) {
+            Icon(
+                imageVector = if (isBackingUp) Icons.Outlined.CloudUpload else Icons.Outlined.CloudDone,
+                contentDescription = backupStatusText,
+                tint = if (isBackingUp) colors.accent else colors.text,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = backupStatusText,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        NeuCircleButton(
+            onClick = onAddClick,
+            contentDescription = "Upload to TeleVault",
+            size = 48.dp,
+            modifier = Modifier.testTag("gallery_add_upload_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = null,
+                tint = colors.text,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+
+        NeuCircleButton(
+            onClick = onSettingsClick,
+            contentDescription = "Settings",
+            size = 48.dp,
+            modifier = Modifier.testTag("gallery_settings_button")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Settings,
+                contentDescription = null,
+                tint = colors.text,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun GallerySelectionBottomBar(
+    selectedCount: Int,
+    allSelected: Boolean,
+    hasDownloadableSelection: Boolean,
+    hasUnbackedSelection: Boolean,
+    onClear: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+    onDownloadSelected: () -> Unit,
+    onUploadSelected: () -> Unit,
+    onShareSelected: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    NeuCard(
+        cornerRadius = TeleVaultTheme.Radii.Card,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("gallery_selection_bottom_bar")
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                androidx.compose.material3.IconButton(
+                    onClick = onClear,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("gallery_selection_clear")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear selection",
+                        tint = colors.text,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Text(
+                    text = "$selectedCount selected",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                androidx.compose.material3.IconButton(
+                    onClick = onToggleSelectAll,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("gallery_select_all_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (allSelected) Icons.Default.Deselect else Icons.Default.SelectAll,
+                        contentDescription = if (allSelected) "Deselect all" else "Select all",
+                        tint = colors.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                GalleryBottomActionButton(
+                    icon = Icons.Outlined.CloudDownload,
+                    label = "Download",
+                    tint = if (hasDownloadableSelection) colors.accent else colors.text,
+                    onClick = onDownloadSelected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gallery_download_selected")
+                )
+                GalleryBottomActionButton(
+                    icon = if (hasUnbackedSelection) Icons.Outlined.CloudUpload else Icons.Outlined.CloudDone,
+                    label = "Backup",
+                    tint = if (hasUnbackedSelection) colors.accent else colors.mutedText,
+                    onClick = onUploadSelected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gallery_upload_selected")
+                )
+                GalleryBottomActionButton(
+                    icon = Icons.Outlined.Share,
+                    label = "Share",
+                    tint = colors.text,
+                    onClick = onShareSelected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gallery_share_selected")
+                )
+                GalleryBottomActionButton(
+                    icon = Icons.Outlined.Delete,
+                    label = "Delete",
+                    tint = colors.errorTint,
+                    onClick = onDeleteSelected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gallery_delete_selected")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryBottomActionButton(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Stable
+private class GalleryProgressFlowHolder(val flow: StateFlow<Map<String, Float>>?)
+
+@Composable
+private fun UnifiedGalleryTimelineGrid(
+    items: List<UnifiedGalleryItem>,
+    precomputedEntries: List<UnifiedGalleryGridEntry>? = null,
+    precomputedTimelineIndex: GalleryTimelineIndex? = null,
+    timelineVersionToken: Long? = null,
+    backupOverlaysState: State<Map<String, GalleryTileBackupOverlay>>,
+    uploadProgressSource: GalleryProgressFlowHolder,
+    isLoading: Boolean,
+    selectedKeysState: State<Set<String>>,
+    selectionModeState: State<Boolean>,
+    newItemKeysState: State<Set<String>> = remember { mutableStateOf(emptySet()) },
+    gridScopeKey: String = "default",
+    bottomPadding: Dp,
+    emptyTitle: String,
+    emptySubtitle: String,
+    onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onCancelLookaheadCloudThumbs: () -> Unit = {},
+    onItemClick: (UnifiedGalleryItem) -> Unit,
+    onItemLongClick: (UnifiedGalleryItem) -> Unit,
+    onToggleSectionKeys: (List<String>, Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val context = LocalContext.current
+    val gridState = rememberSaveable(gridScopeKey, saver = LazyGridState.Saver) {
+        LazyGridState()
+    }
+    val clickHandler by rememberUpdatedState(onItemClick)
+    val longClickHandler by rememberUpdatedState(onItemLongClick)
+    val requestCloudThumbHandler by rememberUpdatedState(onRequestCloudThumb)
+    val cancelLookaheadHandler by rememberUpdatedState(onCancelLookaheadCloudThumbs)
+    val toggleSectionKeysHandler by rememberUpdatedState(onToggleSectionKeys)
+    val stableClick: (UnifiedGalleryItem) -> Unit = remember { { clickHandler(it) } }
+    val stableLongClick: (UnifiedGalleryItem) -> Unit = remember { { longClickHandler(it) } }
+    val stableCloudThumb: (CloudFileEntity) -> Unit = remember { { requestCloudThumbHandler(it) } }
+
+    var asyncFallbackEntries by remember(items, precomputedEntries) {
+        mutableStateOf<List<UnifiedGalleryGridEntry>?>(
+            precomputedEntries ?: if (items.size <= 80) {
+                UnifiedGalleryMerger.buildFlattenedGridEntries(
+                    UnifiedGalleryMerger.groupByMonthYear(items)
+                )
+            } else {
+                null
+            }
+        )
+    }
+
+    LaunchedEffect(items, precomputedEntries) {
+        if (precomputedEntries != null) {
+            asyncFallbackEntries = precomputedEntries
+        } else if (items.size > 80) {
+            val computed = withContext(Dispatchers.Default) {
+                UnifiedGalleryMerger.buildFlattenedGridEntries(
+                    UnifiedGalleryMerger.groupByMonthYear(items)
+                )
+            }
+            asyncFallbackEntries = computed
+        }
+    }
+
+    val gridEntries = precomputedEntries ?: asyncFallbackEntries
+
+    if ((isLoading && items.isEmpty()) || (items.isNotEmpty() && gridEntries == null)) {
+        GallerySkeletonGrid(
+            bottomPadding = bottomPadding,
+            modifier = modifier
+        )
+        return
+    }
+
+    if (items.isEmpty() || gridEntries.isNullOrEmpty()) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = modifier.padding(horizontal = 20.dp, vertical = 24.dp)
+        ) {
+            NeuCard(
+                cornerRadius = TeleVaultTheme.Radii.Card,
+                contentPadding = PaddingValues(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    NeuIconWell(size = 56.dp) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    Text(
+                        text = emptyTitle,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = colors.text,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = emptySubtitle,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = colors.mutedText,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val pagerScope = rememberCoroutineScope()
+    var asyncTimelineIndex by remember(precomputedTimelineIndex, gridEntries) {
+        mutableStateOf<GalleryTimelineIndex?>(
+            precomputedTimelineIndex ?: if (gridEntries.size <= 200) {
+                UnifiedGalleryPagerFactory.buildTimelineIndex(gridEntries)
+            } else {
+                null
+            }
+        )
+    }
+    LaunchedEffect(precomputedTimelineIndex, gridEntries) {
+        if (precomputedTimelineIndex != null) {
+            asyncTimelineIndex = precomputedTimelineIndex
+        } else if (gridEntries.size > 200) {
+            asyncTimelineIndex = withContext(Dispatchers.Default) {
+                UnifiedGalleryPagerFactory.buildTimelineIndex(gridEntries)
+            }
+        }
+    }
+    val timelineIndex = precomputedTimelineIndex ?: asyncTimelineIndex ?: GalleryTimelineIndex(totalEntries = gridEntries.size)
+
+    val pagerController = remember(gridScopeKey) {
+        UnifiedGalleryPagerFactory.StableGridPagerController(
+            initialEntries = gridEntries,
+            initialVersionToken = timelineVersionToken
+        )
+    }
+    LaunchedEffect(gridEntries, timelineVersionToken, pagerController) {
+        pagerController.updateEntries(gridEntries, versionToken = timelineVersionToken)
+    }
+    val pagedEntriesFlow = remember(pagerController, pagerScope) {
+        pagerController.pager.flow.cachedIn(pagerScope)
+    }
+    val lazyPagingItems = pagedEntriesFlow.collectAsLazyPagingItems()
+
+    BoxWithConstraints(modifier = modifier) {
+        val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
+        val density = LocalDensity.current
+        val tilePx = remember(maxWidth, columnCount, density) {
+            val colWidthPx = with(density) { (maxWidth / columnCount).toPx() }
+            (((colWidthPx.roundToInt() / 32) * 32).coerceIn(192, 352))
+        }
+
+        val isFastScrollingState = remember { mutableStateOf(false) }
+
+        // Velocity-adaptive, direction-aware viewport thumbnail coordinator:
+        // - Measures real smoothed scroll speed (items/sec) & direction reversals.
+        // - Immediately cancels stale opposite-direction / offscreen prefetches during fast flings.
+        // - Scales lookahead buffer dynamically from IDLE (generous) down to FAST_FLING (paused offscreen).
+        // - Uses Paging 3's peek() + pure cache keys so zero disk stats or map mutations happen on UI thread.
+        LaunchedEffect(gridState, lazyPagingItems, timelineIndex.totalEntries, tilePx) {
+            val velocityTracker = GalleryScrollVelocityTracker()
+            val activePrefetches = LinkedHashMap<String, Disposable>()
+            try {
+                snapshotFlow {
+                    Triple(
+                        gridState.isScrollInProgress,
+                        gridState.firstVisibleItemIndex,
+                        gridState.layoutInfo.visibleItemsInfo.size
+                    )
+                }.collect { (isScrolling, firstIdx, visibleCount) ->
+                    val sample = velocityTracker.record(
+                        firstVisibleIndex = firstIdx,
+                        isScrolling = isScrolling,
+                        timestampMs = System.nanoTime() / 1_000_000L
+                    )
+                    val fastNow = sample.tier == ScrollVelocityTier.FAST_FLING
+                    if (isFastScrollingState.value != fastNow) {
+                        isFastScrollingState.value = fastNow
+                    }
+
+                    if (sample.directionReversed || fastNow) {
+                        // Cancel stale distant prefetches immediately so landing viewport wins all bandwidth.
+                        activePrefetches.values.forEach { it.dispose() }
+                        activePrefetches.clear()
+                        cancelLookaheadHandler()
+                        if (fastNow) {
+                            delay(95L)
+                            return@collect
+                        }
+                    } else if (sample.tier == ScrollVelocityTier.MEDIUM) {
+                        delay(28L)
+                    } else if (isScrolling) {
+                        delay(12L)
+                    }
+
+                    val totalSize = lazyPagingItems.itemCount
+                    if (totalSize <= 0) return@collect
+
+                    val safeVisible = visibleCount.coerceAtLeast(columnCount * 3)
+                    val plan = computeAdaptiveLookaheadPlan(
+                        totalSize = totalSize,
+                        firstVisibleIndex = firstIdx,
+                        visibleCount = safeVisible,
+                        columnCount = columnCount,
+                        scrollingUp = sample.scrollingUp,
+                        velocityTier = sample.tier
+                    )
+                    if (plan.shouldDeferOffscreenDecodes) return@collect
+
+                    val targetIndices = plan.orderedAll()
+                    val imageLoader = context.imageLoader
+                    val memoryCache = imageLoader.memoryCache
+                    val desiredKeys = HashSet<String>(targetIndices.size)
+                    var enqueuedNow = 0
+                    val maxPerPass = plan.maxEnqueuePerPass
+
+                    for (idx in targetIndices) {
+                        if (idx !in 0 until totalSize) continue
+                        val tileEntry = lazyPagingItems.peek(idx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
+                        val dev = tileEntry.item.deviceItem
+                        if (dev != null) {
+                            val cacheKey = DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
+                                uniqueKey = dev.uniqueKey,
+                                contentUriString = dev.contentUriString,
+                                dateModifiedSec = dev.dateModifiedSec,
+                                sizeBytes = dev.sizeBytes,
+                                volumeName = dev.volumeName,
+                                widthPx = tilePx,
+                                heightPx = tilePx
+                            )
+                            desiredKeys.add(cacheKey)
+                            if (memoryCache?.get(MemoryCache.Key(cacheKey)) != null) continue
+                            if (activePrefetches.containsKey(cacheKey)) continue
+                            if (enqueuedNow >= maxPerPass) continue
+                            val data = DeviceMediaThumbnailRequest(
+                                uniqueKey = dev.uniqueKey,
+                                mediaStoreId = dev.mediaStoreId,
+                                contentUriString = dev.contentUriString,
+                                isVideo = dev.isVideo,
+                                dateModifiedSec = dev.dateModifiedSec,
+                                sizeBytes = dev.sizeBytes,
+                                volumeName = dev.volumeName,
+                                widthPx = tilePx,
+                                heightPx = tilePx
+                            )
+                            val req = ImageRequest.Builder(context)
+                                .data(data)
+                                .size(tilePx, tilePx)
+                                .precision(Precision.INEXACT)
+                                .allowRgb565(true)
+                                .memoryCacheKey(cacheKey)
+                                .diskCacheKey(cacheKey)
+                                .scale(Scale.FILL)
+                                .crossfade(false)
+                                .build()
+                            activePrefetches[cacheKey] = imageLoader.enqueue(req)
+                            enqueuedNow++
+                        } else if (!plan.shouldThrottleCloudFetches) {
+                            val cloud = tileEntry.item.cloudFile
+                            if (cloud != null && enqueuedNow < maxPerPass) {
+                                val knownValid = VerifiedMediaPathCache.peekIfKnownValid(cloud.thumbnailLocalPath)
+                                if (knownValid != true) {
+                                    stableCloudThumb(cloud)
+                                    enqueuedNow++
+                                }
+                            }
+                        }
+                    }
+
+                    // Drop and cancel any prefetch no longer in the active directional window.
+                    if (activePrefetches.size > 20) {
+                        val iter = activePrefetches.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            if (entry.key !in desiredKeys) {
+                                entry.value.dispose()
+                                iter.remove()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                activePrefetches.values.forEach { it.dispose() }
+                activePrefetches.clear()
+            }
+        }
+
+        val gridSession = rememberEntranceSession(gridScopeKey)
+        val tileCoords = remember(gridEntries, columnCount) {
+            val map = HashMap<String, Pair<Int, Int>>(16)
+            var r = 0
+            var c = 0
+            var mediaSeen = 0
+            for (e in gridEntries) {
+                if (mediaSeen >= 16) break
+                if (e is UnifiedGalleryGridEntry.MonthHeader) {
+                    if (c > 0) {
+                        r++
+                        c = 0
+                    }
+                    r++
+                } else if (e is UnifiedGalleryGridEntry.MediaTile) {
+                    map[e.gridKey] = r to c
+                    mediaSeen++
+                    c++
+                    if (c >= columnCount) {
+                        c = 0
+                        r++
+                    }
+                }
+            }
+            map
+        }
+
+        val resolveMonthLabel = remember(timelineIndex) {
+            { idx: Int -> timelineIndex.resolveLabelForGridIndex(idx) }
+        }
+        val placeholderTileBg = colors.surfaceMuted
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columnCount),
+            state = gridState,
+            contentPadding = PaddingValues(start = 0.dp, end = 0.dp, top = 2.dp, bottom = bottomPadding),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("device_gallery_grid")
+        ) {
+            items(
+                count = lazyPagingItems.itemCount,
+                key = lazyPagingItems.itemKey { entry -> entry.gridKey },
+                span = { idx ->
+                    when (lazyPagingItems.peek(idx)) {
+                        is UnifiedGalleryGridEntry.MonthHeader -> GridItemSpan(columnCount)
+                        else -> GridItemSpan(1)
+                    }
+                },
+                contentType = lazyPagingItems.itemContentType { entry ->
+                    when (entry) {
+                        is UnifiedGalleryGridEntry.MonthHeader -> "gallery_month_header"
+                        is UnifiedGalleryGridEntry.MediaTile -> if (entry.item.isVideo) "gallery_video_tile" else "gallery_image_tile"
+                    }
+                }
+            ) { idx ->
+                when (val entry = lazyPagingItems[idx]) {
+                    null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .background(placeholderTileBg)
+                        )
+                    }
+                    is UnifiedGalleryGridEntry.MonthHeader -> {
+                        val inSelectionMode by remember {
+                            derivedStateOf { selectionModeState.value }
+                        }
+                        val allSectionSelected by remember(entry.sectionKey, entry.itemKeys) {
+                            derivedStateOf {
+                                if (!selectionModeState.value || entry.itemKeys.isEmpty()) false
+                                else {
+                                    val selected = selectedKeysState.value
+                                    entry.itemKeys.all { it in selected }
+                                }
+                            }
+                        }
+                        GalleryMonthDividerRow(
+                            label = entry.label,
+                            itemCount = entry.itemCount,
+                            selectionMode = inSelectionMode,
+                            allSelected = allSectionSelected,
+                            onToggleSection = {
+                                toggleSectionKeysHandler(entry.itemKeys, !allSectionSelected)
+                            }
+                        )
+                    }
+                    is UnifiedGalleryGridEntry.MediaTile -> {
+                        val coord = tileCoords[entry.gridKey]
+                        if (coord != null) {
+                            Box(
+                                modifier = Modifier.teleVaultEnter(
+                                    entranceKey = entry.gridKey,
+                                    startScale = TeleVaultMotion.PhotosThumbStartScale,
+                                    durationMs = TeleVaultMotion.ItemEnterMs,
+                                    delayMs = TeleVaultMotion.photoThumbDelay(coord.first, coord.second),
+                                    sessionTracker = gridSession
+                                )
+                            ) {
+                                UnifiedGallerySquareTile(
+                                    item = entry.item,
+                                    tilePx = tilePx,
+                                    selectedKeysState = selectedKeysState,
+                                    selectionModeState = selectionModeState,
+                                    newItemKeysState = newItemKeysState,
+                                    backupOverlaysState = backupOverlaysState,
+                                    uploadProgressSource = uploadProgressSource,
+                                    isFastScrollingState = isFastScrollingState,
+                                    onRequestCloudThumb = stableCloudThumb,
+                                    onItemClick = stableClick,
+                                    onItemLongClick = stableLongClick
+                                )
+                            }
+                        } else {
+                            UnifiedGallerySquareTile(
+                                item = entry.item,
+                                tilePx = tilePx,
+                                selectedKeysState = selectedKeysState,
+                                selectionModeState = selectionModeState,
+                                newItemKeysState = newItemKeysState,
+                                backupOverlaysState = backupOverlaysState,
+                                uploadProgressSource = uploadProgressSource,
+                                isFastScrollingState = isFastScrollingState,
+                                onRequestCloudThumb = stableCloudThumb,
+                                onItemClick = stableClick,
+                                onItemLongClick = stableLongClick
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        var isFastScrollDragging by remember { mutableStateOf(false) }
+
+        if (!isFastScrollDragging) {
+            StickyMonthPillOverlay(
+                gridState = gridState,
+                totalEntries = timelineIndex.totalEntries,
+                resolveDateLabel = resolveMonthLabel,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+            )
+        }
+
+        GalleryVerticalFastScrollbar(
+            gridState = gridState,
+            totalEntries = timelineIndex.totalEntries,
+            resolveDateLabel = resolveMonthLabel,
+            bottomPadding = bottomPadding,
+            onDraggingChanged = { isFastScrollDragging = it },
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+        )
+    }
+}
+
+@Composable
+private fun StickyMonthPillOverlay(
+    gridState: LazyGridState,
+    totalEntries: Int,
+    resolveDateLabel: (Int) -> String?,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val stickyMonthLabel by remember(totalEntries, gridState, resolveDateLabel) {
+        derivedStateOf {
+            if (totalEntries <= 0) null
+            else resolveDateLabel(gridState.firstVisibleItemIndex)
+        }
+    }
+
+    AnimatedVisibility(
+        visible = !stickyMonthLabel.isNullOrBlank(),
+        enter = fadeIn(tween(120, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(120, easing = FastOutSlowInEasing)),
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(colors.background.copy(alpha = 0.88f))
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .testTag("gallery_sticky_month_pill")
+        ) {
+            Text(
+                text = stickyMonthLabel.orEmpty(),
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = colors.text,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryMonthDividerRow(
+    label: String,
+    itemCount: Int,
+    selectionMode: Boolean,
+    allSelected: Boolean,
+    onToggleSection: () -> Unit
+) {
+    val colors = TeleVaultTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 8.dp)
+            .testTag("gallery_month_header_$label")
+    ) {
+        Text(
+            text = label,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            color = colors.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (selectionMode) {
+            Box(
+                contentAlignment = Alignment.CenterEnd,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onToggleSection)
+                    .padding(horizontal = 4.dp)
+            ) {
+                Icon(
+                    imageVector = if (allSelected) Icons.Default.CheckCircle else Icons.Outlined.Circle,
+                    contentDescription = if (allSelected) "Deselect $label" else "Select all in $label",
+                    tint = if (allSelected) colors.accent else colors.mutedText,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        } else {
+            Text(
+                text = if (itemCount == 1) "1 item" else "$itemCount items",
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = colors.mutedText
+            )
+        }
+    }
+}
+
+@Composable
+private fun GallerySyncStatusStrip(
+    syncState: SyncProgressState,
+    onRetrySync: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    var showUpToDateBanner by remember { mutableStateOf(false) }
+
+    LaunchedEffect(syncState.phase, syncState.lastUpdatedMs) {
+        if (syncState.phase == GallerySyncPhase.UP_TO_DATE && syncState.lastUpdatedMs > 0L) {
+            showUpToDateBanner = true
+            delay(3200L)
+            showUpToDateBanner = false
+        } else {
+            showUpToDateBanner = false
+        }
+    }
+
+    val isVisible = syncState.phase == GallerySyncPhase.CHECKING ||
+        syncState.phase == GallerySyncPhase.ERROR ||
+        (syncState.phase == GallerySyncPhase.UP_TO_DATE && showUpToDateBanner)
+
+    AnimatedVisibility(
+        visible = isVisible,
+        enter = expandVertically(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+        exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("gallery_sync_status_strip")
+        ) {
+            if (syncState.phase == GallerySyncPhase.CHECKING) {
+                LinearProgressIndicator(
+                    color = colors.accent,
+                    trackColor = colors.shadowDark.copy(alpha = 0.22f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .testTag("gallery_sync_progress_bar")
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp)
+            ) {
+                when (syncState.phase) {
+                    GallerySyncPhase.CHECKING -> {
+                        Text(
+                            text = "Checking for new files",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = colors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("gallery_sync_status_checking")
+                        )
+                    }
+                    GallerySyncPhase.UP_TO_DATE -> {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudDone,
+                            contentDescription = "Up to date",
+                            tint = colors.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        val label = if (syncState.newItemsCount > 0) {
+                            "Up to date \u2022 ${syncState.newItemsCount} new"
+                        } else {
+                            "Up to date"
+                        }
+                        Text(
+                            text = label,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("gallery_sync_status_up_to_date")
+                        )
+                    }
+                    GallerySyncPhase.ERROR -> {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudOff,
+                            contentDescription = "Offline or sync failed",
+                            tint = colors.errorTint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (syncState.isOffline) {
+                                "Offline \u2022 Showing saved gallery"
+                            } else {
+                                syncState.errorMessage?.takeIf { it.isNotBlank() }
+                                    ?.let { "Sync paused \u2022 Showing saved gallery" }
+                                    ?: "Sync failed \u2022 Showing saved gallery"
+                            },
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("gallery_sync_status_error")
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onRetrySync)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("gallery_sync_retry_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Retry sync",
+                                tint = colors.accent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Retry",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = colors.accent
+                            )
+                        }
+                    }
+                    GallerySyncPhase.IDLE -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GallerySkeletonGrid(
+    bottomPadding: Dp,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val transition = rememberInfiniteTransition(label = "gallery_skeleton_pulse")
+    val pulseAlpha by transition.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "gallery_skeleton_alpha"
+    )
+    val tileColor = colors.shadowDark.copy(alpha = pulseAlpha * if (colors.isDark) 0.55f else 0.34f)
+
+    BoxWithConstraints(
+        modifier = modifier.testTag("gallery_skeleton_grid")
+    ) {
+        val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
+        val totalSlots = remember(columnCount) { columnCount * 6 }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columnCount),
+            userScrollEnabled = false,
+            contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            item(span = { GridItemSpan(columnCount) }, key = "skeleton_header_0") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(120.dp)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(tileColor)
+                    )
+                }
+            }
+            items(count = totalSlots, key = { "skeleton_tile_$it" }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .background(tileColor)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun UnifiedGallerySquareTile(
+    item: UnifiedGalleryItem,
+    tilePx: Int = 288,
+    selectedKeysState: State<Set<String>>,
+    selectionModeState: State<Boolean>,
+    newItemKeysState: State<Set<String>> = remember { mutableStateOf(emptySet()) },
+    backupOverlaysState: State<Map<String, GalleryTileBackupOverlay>>,
+    uploadProgressSource: GalleryProgressFlowHolder,
+    isFastScrollingState: State<Boolean> = remember { mutableStateOf(false) },
+    onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onItemClick: (UnifiedGalleryItem) -> Unit,
+    onItemLongClick: (UnifiedGalleryItem) -> Unit
+) {
+    val isSelected by remember(item.stableKey) {
+        derivedStateOf { item.stableKey in selectedKeysState.value }
+    }
+    val selectionMode by remember {
+        derivedStateOf { selectionModeState.value }
+    }
+    val isNewItem by remember(item.stableKey) {
+        derivedStateOf { item.stableKey in newItemKeysState.value }
+    }
+    val backupOverlay by remember(item.stableKey, item.isBackedUp) {
+        derivedStateOf {
+            UnifiedGalleryBackupOverlayResolver.resolveTileOverlay(
+                item = item,
+                activeOverlays = backupOverlaysState.value
+            )
+        }
+    }
+    UnifiedGallerySquareTileContent(
+        item = item,
+        tilePx = tilePx,
+        isSelected = isSelected,
+        selectionMode = selectionMode,
+        isNewItem = isNewItem,
+        backupOverlay = backupOverlay,
+        uploadProgressFlow = uploadProgressSource.flow,
+        isFastScrollingState = isFastScrollingState,
+        onRequestCloudThumb = onRequestCloudThumb,
+        onItemClick = onItemClick,
+        onItemLongClick = onItemLongClick
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun UnifiedGallerySquareTileContent(
+    item: UnifiedGalleryItem,
+    tilePx: Int = 288,
+    isSelected: Boolean,
+    selectionMode: Boolean,
+    isNewItem: Boolean = false,
+    backupOverlay: GalleryTileBackupOverlay = if (item.isBackedUp) {
+        GalleryTileBackupOverlay(state = GalleryBackupVisualState.BACKED_UP)
+    } else {
+        GalleryTileBackupOverlay(state = GalleryBackupVisualState.NONE)
+    },
+    uploadProgressFlow: StateFlow<Map<String, Float>>? = null,
+    isFastScrollingState: State<Boolean> = remember { mutableStateOf(false) },
+    onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onItemClick: (UnifiedGalleryItem) -> Unit,
+    onItemLongClick: (UnifiedGalleryItem) -> Unit
+) {
+    val colors = TeleVaultTheme.colors
+    val context = LocalContext.current
+
+    val dev = item.deviceItem
+    val cloud = item.cloudFile
+
+    val localCacheKey = remember(
+        dev?.uniqueKey,
+        dev?.contentUriString,
+        dev?.dateModifiedSec,
+        dev?.sizeBytes,
+        dev?.volumeName,
+        tilePx
+    ) {
+        dev?.let {
+            DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
+                uniqueKey = it.uniqueKey,
+                contentUriString = it.contentUriString,
+                dateModifiedSec = it.dateModifiedSec,
+                sizeBytes = it.sizeBytes,
+                volumeName = it.volumeName,
+                widthPx = tilePx,
+                heightPx = tilePx
+            )
+        }
+    }
+
+    val localThumbRequest = remember(
+        localCacheKey,
+        dev?.uniqueKey,
+        dev?.volumeName,
+        dev?.contentUriString,
+        dev?.dateModifiedSec,
+        dev?.sizeBytes,
+        tilePx,
+        context
+    ) {
+        if (dev != null && localCacheKey != null) {
+            val data = DeviceMediaThumbnailRequest(
+                uniqueKey = dev.uniqueKey,
+                mediaStoreId = dev.mediaStoreId,
+                contentUriString = dev.contentUriString,
+                isVideo = dev.isVideo,
+                dateModifiedSec = dev.dateModifiedSec,
+                sizeBytes = dev.sizeBytes,
+                volumeName = dev.volumeName,
+                widthPx = tilePx,
+                heightPx = tilePx
+            )
+            ImageRequest.Builder(context)
+                .data(data)
+                .size(tilePx, tilePx)
+                .precision(Precision.INEXACT)
+                .allowRgb565(true)
+                .memoryCacheKey(localCacheKey)
+                .diskCacheKey(localCacheKey)
+                .scale(Scale.FILL)
+                .crossfade(false)
+                .placeholder(null)
+                .error(null)
+                .build()
+        } else {
+            null
+        }
+    }
+
+    val cloudThumbFile = if (dev == null && cloud != null) {
+        rememberVerifiedMediaFile(
+            identityKey = "${cloud.internalId}|${cloud.versionNumber}|${cloud.fileSize}|${cloud.sha256Hash}",
+            cloud.thumbnailLocalPath,
+            cloud.localCachedPath
+        )
+    } else {
+        null
+    }
+
+    if (dev == null && cloud != null) {
+        LaunchedEffect(cloud.internalId, cloud.thumbnailLocalPath, cloud.localCachedPath, cloudThumbFile == null) {
+            if (cloudThumbFile == null) {
+                if (isFastScrollingState.value) {
+                    snapshotFlow { isFastScrollingState.value }.first { !it }
+                }
+                delay(75L)
+                onRequestCloudThumb(cloud)
+            }
+        }
+    }
+
+    val cloudCacheKey = if (dev == null && cloud != null && cloudThumbFile != null) {
+        remember(
+            cloud.internalId,
+            cloud.versionNumber,
+            cloud.fileSize,
+            cloud.sha256Hash,
+            cloudThumbFile.absolutePath,
+            tilePx
+        ) {
+            "${MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, cloudThumbFile.absolutePath)}_$tilePx"
+        }
+    } else {
+        null
+    }
+
+    val cloudThumbRequest = remember(cloudCacheKey, cloudThumbFile, tilePx, context) {
+        if (dev == null && cloudThumbFile != null && cloudCacheKey != null) {
+            ImageRequest.Builder(context)
+                .data(cloudThumbFile)
+                .memoryCacheKey(cloudCacheKey)
+                .diskCacheKey(cloudCacheKey)
+                .size(tilePx, tilePx)
+                .precision(Precision.INEXACT)
+                .allowRgb565(true)
+                .scale(Scale.FILL)
+                .crossfade(false)
+                .placeholder(null)
+                .error(null)
+                .build()
+        } else {
+            null
+        }
+    }
+
+    val activeModel = localThumbRequest ?: cloudThumbRequest
+
+    val tileRadius = if (isSelected) 10.dp else 0.dp
+    val tileShape = if (isSelected) SelectedTileShape else RectangleShape
+    val placeholderColor = colors.surfaceMuted
+    val tileContainerBg = if (isSelected) {
+        colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.16f)
+    } else {
+        placeholderColor
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .background(tileContainerBg)
+            .combinedClickable(
+                onClick = { onItemClick(item) },
+                onLongClick = { onItemLongClick(item) }
+            )
+            .testTag("gallery_tile_${item.stableKey}")
+    ) {
+        CoverThumb(
+            model = activeModel,
+            cacheKey = localCacheKey ?: cloudCacheKey,
+            contentDescription = item.displayName,
+            outerRadius = tileRadius,
+            gap = 0.dp,
+            showShadow = false,
+            surfaceColor = Color.Transparent,
+            placeholderColor = placeholderColor,
+            smoothReveal = true,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(if (isSelected) 8.dp else 0.dp)
+                .clip(tileShape),
+            placeholder = {
+                Icon(
+                    imageVector = if (item.isVideo) Icons.Outlined.Videocam else Icons.Outlined.Image,
+                    contentDescription = item.displayName,
+                    tint = colors.mutedText.copy(alpha = 0.50f),
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        )
+
+        if (isNewItem && !selectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.accent)
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                    .testTag("gallery_new_badge_${item.stableKey}")
+            ) {
+                Text(
+                    text = "New",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    color = colors.onAccent,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Video duration badge: clean Google Photos-style subtle dark overlay with white text + play icon
+        if (item.isVideo) {
+            val formattedDuration = remember(item.durationMs) {
+                DeviceMediaTimelineHelper.formatVideoDuration(item.durationMs)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(if (selectionMode) Alignment.TopStart else Alignment.TopEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.48f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                    .testTag("gallery_video_badge_${item.stableKey}")
+            ) {
+                if (item.durationMs > 0L) {
+                    Text(
+                        text = formattedDuration,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = Color.White
+                    )
+                    Spacer(Modifier.width(3.dp))
+                }
+                Icon(
+                    imageVector = Icons.Default.PlayCircle,
+                    contentDescription = "Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+
+        // Multi-select indicator: top-right accent circle tick only in multi-select mode
+        if (selectionMode) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) colors.accent else colors.surface.copy(alpha = 0.88f))
+                    .testTag("gallery_select_tick_${item.stableKey}")
+            ) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Rounded.Check else Icons.Outlined.Circle,
+                    contentDescription = if (isSelected) "Selected" else "Not selected",
+                    tint = if (isSelected) colors.onAccent else colors.text,
+                    modifier = Modifier.size(if (isSelected) 15.dp else 19.dp)
+                )
+            }
+        }
+
+        // Bottom-right backup indicator (18dp, 6dp from edges)
+        if (backupOverlay.state != GalleryBackupVisualState.NONE) {
+            ThumbnailBackupBadge(
+                stableKey = item.stableKey,
+                overlay = backupOverlay,
+                uploadProgressFlow = uploadProgressFlow,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThumbnailBackupBadge(
+    stableKey: String,
+    overlay: GalleryTileBackupOverlay,
+    uploadProgressFlow: StateFlow<Map<String, Float>>?,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    when (overlay.state) {
+        GalleryBackupVisualState.NONE -> Unit
+        GalleryBackupVisualState.BACKED_UP -> {
+            ShadowedThumbnailIcon(
+                imageVector = Icons.Outlined.CloudDone,
+                contentDescription = "Backed up",
+                tint = Color.White,
+                modifier = modifier
+                    .size(18.dp)
+                    .testTag("gallery_backup_badge_backed_up_$stableKey")
+            )
+        }
+        GalleryBackupVisualState.FAILED -> {
+            ShadowedThumbnailIcon(
+                imageVector = Icons.Rounded.Warning,
+                contentDescription = "Backup failed",
+                tint = colors.errorTint,
+                modifier = modifier
+                    .size(18.dp)
+                    .testTag("gallery_backup_badge_failed_$stableKey")
+            )
+        }
+        GalleryBackupVisualState.UPLOADING -> {
+            val uploadId = overlay.uploadId
+            val liveProgress by if (uploadProgressFlow != null && uploadId != null) {
+                remember(uploadProgressFlow, uploadId) {
+                    uploadProgressFlow
+                        .map { it[uploadId] }
+                        .distinctUntilChanged()
+                }.collectAsStateWithLifecycle(initialValue = overlay.initialProgress)
+            } else {
+                remember(overlay.initialProgress) { mutableStateOf(overlay.initialProgress) }
+            }
+            val fraction = (liveProgress ?: overlay.initialProgress).coerceIn(0f, 1f)
+            val animatedFraction by animateFloatAsState(
+                targetValue = fraction,
+                animationSpec = tween(durationMillis = 150, easing = LinearEasing),
+                label = "thumbnail_upload_progress"
+            )
+            val indeterminateAngle = if (fraction <= 0f) {
+                val transition = rememberInfiniteTransition(label = "thumbnail_upload_spin")
+                val angle by transition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 900, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart
+                    ),
+                    label = "thumbnail_upload_spin_angle"
+                )
+                angle
+            } else {
+                0f
+            }
+
+            Canvas(
+                modifier = modifier
+                    .size(18.dp)
+                    .semantics { contentDescription = "Uploading" }
+                    .testTag("gallery_backup_badge_uploading_$stableKey")
+            ) {
+                val strokePx = 1.8.dp.toPx()
+                val shadowStrokePx = 3.2.dp.toPx()
+                val inset = shadowStrokePx / 2f
+                val arcSize = androidx.compose.ui.geometry.Size(
+                    width = (size.width - shadowStrokePx).coerceAtLeast(1f),
+                    height = (size.height - shadowStrokePx).coerceAtLeast(1f)
+                )
+                val topLeft = Offset(inset, inset)
+
+                // Soft dark shadow halo under the ring for visibility on bright photos
+                drawArc(
+                    color = Color.Black.copy(alpha = 0.42f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = shadowStrokePx)
+                )
+                // Thin translucent track
+                drawArc(
+                    color = Color.White.copy(alpha = 0.28f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokePx)
+                )
+
+                val startAngle = if (fraction > 0f) -90f else indeterminateAngle - 90f
+                val sweepAngle = if (fraction > 0f) {
+                    (animatedFraction * 360f).coerceIn(10f, 360f)
+                } else {
+                    95f
+                }
+                drawArc(
+                    color = Color.White,
+                    startAngle = startAngle,
+                    sweepAngle = sweepAngle,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+        }
+    }
+}
+
+private object CachedShadowedBadgeBitmaps {
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<ImageBitmap, Int>>()
+
+    fun getOrCreate(
+        key: String,
+        iconPx: Int,
+        padPx: Int,
+        blurRadiusPx: Float,
+        offsetYPx: Float,
+        drawVector: androidx.compose.ui.graphics.drawscope.DrawScope.(Size) -> Unit
+    ): Pair<ImageBitmap, Int>? = runCatching {
+        cache[key]?.let { return@runCatching it }
+        val totalPx = iconPx + padPx * 2
+        val fgImage = ImageBitmap(iconPx, iconPx)
+        val fgCanvas = ComposeCanvas(fgImage)
+        val composeDrawScope = CanvasDrawScope()
+        composeDrawScope.draw(
+            density = androidx.compose.ui.unit.Density(1f),
+            layoutDirection = androidx.compose.ui.unit.LayoutDirection.Ltr,
+            canvas = fgCanvas,
+            size = Size(iconPx.toFloat(), iconPx.toFloat())
+        ) {
+            drawVector(size)
+        }
+        val fgBitmap = fgImage.asAndroidBitmap()
+        val alphaMask = fgBitmap.extractAlpha()
+        val finalBitmap = android.graphics.Bitmap.createBitmap(
+            totalPx,
+            totalPx,
+            android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val androidCanvas = android.graphics.Canvas(finalBitmap)
+        val shadowPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(145, 0, 0, 0)
+            if (blurRadiusPx > 0.5f) {
+                maskFilter = android.graphics.BlurMaskFilter(blurRadiusPx, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            }
+        }
+        androidCanvas.drawBitmap(alphaMask, padPx.toFloat(), padPx.toFloat() + offsetYPx, shadowPaint)
+        androidCanvas.drawBitmap(fgBitmap, padPx.toFloat(), padPx.toFloat(), null)
+        alphaMask.recycle()
+        fgBitmap.recycle()
+
+        val result = finalBitmap.asImageBitmap() to padPx
+        if (cache.size > 16) cache.clear()
+        cache.putIfAbsent(key, result) ?: result
+    }.getOrNull()
+}
+
+@Composable
+private fun ShadowedThumbnailIcon(
+    imageVector: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val painter = rememberVectorPainter(imageVector)
+    val iconPx = with(density) { 18.dp.roundToPx() }.coerceAtLeast(18)
+    val padPx = with(density) { 3.dp.roundToPx() }.coerceAtLeast(2)
+    val blurRadiusPx = with(density) { 1.8.dp.toPx() }
+    val offsetYPx = with(density) { 0.8.dp.toPx() }
+    val cacheKey = "${imageVector.name}_${tint.toArgb()}_${iconPx}"
+
+    val cachedEntry = remember(cacheKey, painter) {
+        CachedShadowedBadgeBitmaps.getOrCreate(
+            key = cacheKey,
+            iconPx = iconPx,
+            padPx = padPx,
+            blurRadiusPx = blurRadiusPx,
+            offsetYPx = offsetYPx
+        ) { drawSize ->
+            with(painter) {
+                draw(size = drawSize, alpha = 1f, colorFilter = ColorFilter.tint(tint))
+            }
+        }
+    }
+
+    if (cachedEntry != null) {
+        val (bitmap, pad) = cachedEntry
+        Canvas(
+            modifier = modifier.semantics { this.contentDescription = contentDescription }
+        ) {
+            drawImage(
+                image = bitmap,
+                dstOffset = IntOffset(-pad, -pad),
+                dstSize = IntSize(bitmap.width, bitmap.height)
+            )
+        }
+    } else {
+        Icon(
+            imageVector = imageVector,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun GalleryAlbumsContent(
+    deviceAlbums: List<DeviceMediaAlbum>,
+    cloudAlbums: List<PhotoAlbumEntity>,
+    cloudFiles: List<CloudFileEntity>,
+    bottomPadding: Dp,
+    onOpenDeviceAlbum: (String) -> Unit,
+    onOpenCloudAlbum: (String) -> Unit,
+    onCreateCloudAlbum: () -> Unit,
+    onDeleteCloudAlbum: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val context = LocalContext.current
+    val filesById = remember(cloudFiles) { cloudFiles.associateBy { it.internalId } }
+    val cloudFilesByAlbumId = remember(cloudFiles) { cloudFiles.groupBy { it.albumId } }
+
+    BoxWithConstraints(modifier = modifier) {
+        val columnCount = if (maxWidth < 600.dp) 2 else 3
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columnCount),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = bottomPadding),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("gallery_albums_grid")
+        ) {
+            if (deviceAlbums.isNotEmpty()) {
+                item(span = { GridItemSpan(columnCount) }) {
+                    Text(
+                        text = "On this device",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = colors.text,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                    )
+                }
+
+                items(
+                    items = deviceAlbums,
+                    key = { "dev_album_${it.bucketId}_${it.bucketName}" }
+                ) { album ->
+                    val cover = album.coverItem
+                    val coverCacheKey = "album_cover_${cover.uniqueKey}_${cover.dateModifiedSec}_${cover.sizeBytes}_320"
+                    val thumbReq = remember(coverCacheKey, context) {
+                        ImageRequest.Builder(context)
+                            .data(
+                                DeviceMediaThumbnailRequest(
+                                    uniqueKey = cover.uniqueKey,
+                                    mediaStoreId = cover.mediaStoreId,
+                                    contentUriString = cover.contentUriString,
+                                    isVideo = cover.isVideo,
+                                    dateModifiedSec = cover.dateModifiedSec,
+                                    sizeBytes = cover.sizeBytes,
+                                    widthPx = 320,
+                                    heightPx = 320
+                                )
+                            )
+                            .size(320, 320)
+                            .precision(Precision.INEXACT)
+                            .allowRgb565(true)
+                            .memoryCacheKey(coverCacheKey)
+                            .diskCacheKey(coverCacheKey)
+                            .scale(Scale.FILL)
+                            .placeholder(null)
+                            .error(null)
+                            .crossfade(false)
+                            .build()
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onOpenDeviceAlbum(album.bucketName) }
+                            .testTag("device_album_card_${album.bucketName}")
+                    ) {
+                        CoverThumb(
+                            model = thumbReq,
+                            cacheKey = coverCacheKey,
+                            contentDescription = album.bucketName,
+                            outerRadius = 12.dp,
+                            gap = 0.dp,
+                            showShadow = false,
+                            surfaceColor = Color.Transparent,
+                            placeholderColor = colors.surfaceMuted,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(12.dp)),
+                            badge = if (cover.isVideo) {
+                                {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(8.dp)
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.50f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayCircle,
+                                            contentDescription = "Video album",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            } else null
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = album.bucketName,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (album.itemCount == 1) "1 item" else "${album.itemCount} items",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = colors.mutedText
+                        )
+                    }
+                }
+            }
+
+            item(span = { GridItemSpan(columnCount) }) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Text(
+                        text = "TeleVault Cloud Albums",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = colors.text
+                    )
+                    NeuPillButton(
+                        onClick = onCreateCloudAlbum,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "New album",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = colors.accent
+                        )
+                    }
+                }
+            }
+
+            if (cloudAlbums.isEmpty()) {
+                item(span = { GridItemSpan(columnCount) }) {
+                    NeuCard(
+                        cornerRadius = TeleVaultTheme.Radii.Card,
+                        contentPadding = PaddingValues(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            NeuIconWell(size = 46.dp) {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoAlbum,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "No cloud albums yet",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = colors.text
+                                )
+                                Text(
+                                    text = "Create albums synced across your Telegram vault.",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = colors.mutedText
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(
+                    items = cloudAlbums,
+                    key = { "cloud_album_${it.albumId}" }
+                ) { album ->
+                    val itemsInAlbum = cloudFilesByAlbumId[album.albumId].orEmpty()
+                    val cover = album.coverFileId?.let { filesById[it] } ?: itemsInAlbum.firstOrNull()
+                    val coverFile = rememberVerifiedMediaFile(
+                        identityKey = "${album.albumId}|${cover?.internalId}|${cover?.versionNumber}",
+                        cover?.thumbnailLocalPath,
+                        cover?.localCachedPath
+                    )
+                    NeuCard(
+                        cornerRadius = TeleVaultTheme.Radii.Card,
+                        onClick = { onOpenCloudAlbum(album.albumId) },
+                        contentPadding = PaddingValues(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val coverKey = remember(
+                            album.albumId,
+                            cover?.internalId,
+                            cover?.versionNumber,
+                            cover?.fileSize,
+                            cover?.sha256Hash,
+                            coverFile?.absolutePath,
+                            coverFile?.lastModified(),
+                            coverFile?.length()
+                        ) {
+                            if (coverFile != null && cover != null) {
+                                MediaIdentityUtils.coilCacheKey("gallery_cloud_album_${album.albumId}", cover, coverFile)
+                            } else null
+                        }
+                        val coverReq = remember(coverKey, coverFile, context) {
+                            if (coverFile != null && coverKey != null) {
+                                ImageRequest.Builder(context)
+                                    .data(coverFile)
+                                    .size(320, 320)
+                                    .precision(Precision.INEXACT)
+                                    .allowRgb565(true)
+                                    .memoryCacheKey(coverKey)
+                                    .diskCacheKey(coverKey)
+                                    .placeholder(null)
+                                    .error(null)
+                                    .crossfade(false)
+                                    .build()
+                            } else null
+                        }
+                        CoverThumb(
+                            model = coverReq,
+                            cacheKey = coverKey,
+                            contentDescription = album.name,
+                            outerRadius = TeleVaultTheme.Radii.Thumbnail,
+                            gap = 2.dp,
+                            showShadow = coverReq != null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .then(
+                                    if (coverReq == null) {
+                                        Modifier.neuPressed(shape = RoundedCornerShape(TeleVaultTheme.Radii.IconWell))
+                                    } else Modifier
+                                ),
+                            placeholder = {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoAlbum,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = album.name,
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = colors.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${itemsInAlbum.size} item(s)",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = colors.mutedText
+                                )
+                            }
+                            NeuCircleButton(
+                                onClick = { onDeleteCloudAlbum(album.albumId) },
+                                contentDescription = "Delete album",
+                                size = 48.dp
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Delete,
+                                    contentDescription = null,
+                                    tint = colors.mutedText,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GallerySearchContent(
+    unifiedItems: List<UnifiedGalleryItem>,
+    deviceAlbums: List<DeviceMediaAlbum>,
+    cloudFiles: List<CloudFileEntity>,
+    backupOverlays: Map<String, GalleryTileBackupOverlay> = emptyMap(),
+    uploadProgressFlow: StateFlow<Map<String, Float>>? = null,
+    permissionState: GalleryPermissionState,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    filter: GallerySearchFilter,
+    onFilterChange: (GallerySearchFilter) -> Unit,
+    bottomPadding: Dp,
+    onRequestPermission: () -> Unit,
+    onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onOpenUnifiedItem: (UnifiedGalleryItem) -> Unit,
+    onOpenDeviceAlbum: (String) -> Unit,
+    onOpenCloudFile: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val context = LocalContext.current
+    val q = query.trim()
+
+    val syncSmallMatches = remember(unifiedItems, cloudFiles, q, filter) {
+        if (unifiedItems.size <= 150 && cloudFiles.size <= 150) {
+            filterGallerySearchResults(unifiedItems, cloudFiles, q, filter)
+        } else {
+            null
+        }
+    }
+    var asyncLargeMatches by remember {
+        mutableStateOf<Pair<List<UnifiedGalleryItem>, List<CloudFileEntity>>>(emptyList<UnifiedGalleryItem>() to emptyList())
+    }
+    LaunchedEffect(unifiedItems, cloudFiles, q, filter) {
+        if (unifiedItems.size <= 150 && cloudFiles.size <= 150) return@LaunchedEffect
+        if (q.isNotEmpty()) {
+            delay(90L)
+        }
+        asyncLargeMatches = withContext(Dispatchers.Default) {
+            filterGallerySearchResults(unifiedItems, cloudFiles, q, filter)
+        }
+    }
+    val (matchingUnifiedItems, extraMatchingCloudDocs) = syncSmallMatches ?: asyncLargeMatches
+
+    Column(modifier = modifier) {
+        NeuTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = "Search Camera, Screenshots, WhatsApp, or cloud files",
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Outlined.Search,
+                    contentDescription = "Search",
+                    tint = colors.mutedText,
+                    modifier = Modifier.size(20.dp)
+                )
+            },
+            trailingIcon = if (query.isNotEmpty()) {
+                {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { onQueryChange("") }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            tint = colors.mutedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+                .testTag("gallery_search_input")
+        )
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            GallerySearchFilter.entries.forEach { entry ->
+                NeuChip(
+                    label = entry.label,
+                    selected = entry == filter,
+                    onClick = { onFilterChange(entry) }
+                )
+            }
+            deviceAlbums.take(6).forEach { album ->
+                NeuChip(
+                    label = album.bucketName,
+                    selected = false,
+                    leadingIcon = Icons.Outlined.Folder,
+                    onClick = { onOpenDeviceAlbum(album.bucketName) }
+                )
+            }
+        }
+
+        if (permissionState == GalleryPermissionState.DENIED &&
+            matchingUnifiedItems.isEmpty() &&
+            extraMatchingCloudDocs.isEmpty()
+        ) {
+            GalleryPermissionRequiredView(
+                onRequestPermission = onRequestPermission,
+                onOpenSettings = { GalleryPermissionHelper.openAppSettings(context) },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(bottom = bottomPadding)
+            )
+        } else if (matchingUnifiedItems.isEmpty() && extraMatchingCloudDocs.isEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 24.dp)
+            ) {
+                Text(
+                    text = if (q.isBlank()) "No media matches the selected filter." else "No results found for \"$q\".",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = colors.mutedText,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
+                val density = LocalDensity.current
+                val tilePx = remember(maxWidth, columnCount, density) {
+                    val colWidthPx = with(density) { (maxWidth / columnCount).toPx() }
+                    (((colWidthPx.roundToInt() / 32) * 32).coerceIn(192, 352))
+                }
+                val searchClickHandler by rememberUpdatedState(onOpenUnifiedItem)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columnCount),
+                    contentPadding = PaddingValues(start = 0.dp, end = 0.dp, top = 4.dp, bottom = bottomPadding),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    if (matchingUnifiedItems.isNotEmpty()) {
+                        items(
+                            items = matchingUnifiedItems,
+                            key = { "search_unified_${it.stableKey}" }
+                        ) { item ->
+                            val overlay = UnifiedGalleryBackupOverlayResolver.resolveTileOverlay(
+                                item = item,
+                                activeOverlays = backupOverlays
+                            )
+                            UnifiedGallerySquareTileContent(
+                                item = item,
+                                tilePx = tilePx,
+                                isSelected = false,
+                                selectionMode = false,
+                                backupOverlay = overlay,
+                                uploadProgressFlow = uploadProgressFlow,
+                                onRequestCloudThumb = onRequestCloudThumb,
+                                onItemClick = searchClickHandler,
+                                onItemLongClick = searchClickHandler
+                            )
+                        }
+                    }
+
+                    if (extraMatchingCloudDocs.isNotEmpty()) {
+                        item(span = { GridItemSpan(columnCount) }) {
+                            Text(
+                                text = "Other TeleVault Cloud Files (${extraMatchingCloudDocs.size})",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = colors.text,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                            )
+                        }
+                        items(
+                            items = extraMatchingCloudDocs,
+                            key = { "search_cloud_${it.internalId}" },
+                            span = { GridItemSpan(columnCount) }
+                        ) { file ->
+                            NeuCard(
+                                cornerRadius = TeleVaultTheme.Radii.Card,
+                                onClick = { onOpenCloudFile(file.internalId) },
+                                contentPadding = PaddingValues(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    NeuIconWell(size = 42.dp) {
+                                        Icon(
+                                            imageVector = if (file.isVideo) Icons.Outlined.Videocam else Icons.Outlined.Image,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = file.originalFilename,
+                                            fontFamily = RobotoBoldFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = colors.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = HashUtils.formatBytes(file.fileSize),
+                                            fontFamily = RobotoBoldFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = colors.mutedText
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryPermissionRequiredView(
+    onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.padding(horizontal = 24.dp)
+    ) {
+        NeuCard(
+            cornerRadius = TeleVaultTheme.Radii.Card,
+            contentPadding = PaddingValues(24.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                NeuIconWell(size = 64.dp) {
+                    Icon(
+                        imageVector = Icons.Outlined.PhotoLibrary,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+                Text(
+                    text = "Access Device Photos & Videos",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = colors.text,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "Allow photo and video access so TeleVault can display your Camera, Screenshots, Downloads, and WhatsApp media.",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = colors.mutedText,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(4.dp))
+                NeuPillButton(
+                    onClick = onRequestPermission,
+                    isAccent = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gallery_request_permission_button")
+                ) {
+                    Text(
+                        text = "Allow Gallery Access",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onAccent
+                    )
+                }
+                NeuPillButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gallery_open_settings_button")
+                ) {
+                    Text(
+                        text = "Open App Settings",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.text
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryBottomNavigationBar(
+    activeSubTab: GallerySubTab,
+    onSelectSubTab: (GallerySubTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val navShape = RoundedCornerShape(TeleVaultTheme.Radii.NavBar)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(68.dp)
+                .neuRaised(shape = navShape, fillColor = colors.surface)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                GalleryNavPillItem(
+                    label = GallerySubTab.PHOTOS.label,
+                    icon = Icons.Outlined.PhotoLibrary,
+                    selected = activeSubTab == GallerySubTab.PHOTOS,
+                    onClick = { onSelectSubTab(GallerySubTab.PHOTOS) },
+                    testTag = "gallery_nav_photos",
+                    modifier = Modifier.weight(1f)
+                )
+                GalleryNavPillItem(
+                    label = GallerySubTab.ALBUMS.label,
+                    icon = Icons.Outlined.PhotoAlbum,
+                    selected = activeSubTab == GallerySubTab.ALBUMS,
+                    onClick = { onSelectSubTab(GallerySubTab.ALBUMS) },
+                    testTag = "gallery_nav_albums",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        val searchSelected = activeSubTab == GallerySubTab.SEARCH
+        NeuCircleButton(
+            onClick = { onSelectSubTab(GallerySubTab.SEARCH) },
+            contentDescription = "Search",
+            size = 62.dp,
+            isAccent = searchSelected,
+            isSelected = searchSelected,
+            modifier = Modifier.testTag("gallery_nav_search")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Search,
+                contentDescription = null,
+                tint = if (searchSelected) colors.onAccent else colors.text,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryNavPillItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val itemShape = RoundedCornerShape(TeleVaultTheme.Radii.Card)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .fillMaxHeight()
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .pressScale(pressedScale = 0.96f)
+            .then(
+                if (selected) {
+                    Modifier.neuPressed(
+                        shape = itemShape,
+                        fillColor = colors.surface
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(itemShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) colors.accent else colors.mutedText,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = label,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 14.sp,
+            color = if (selected) colors.accent else colors.text,
+            maxLines = 1
+        )
+    }
+}
+
+private fun filterGallerySearchResults(
+    unifiedItems: List<UnifiedGalleryItem>,
+    cloudFiles: List<CloudFileEntity>,
+    query: String,
+    filter: GallerySearchFilter
+): Pair<List<UnifiedGalleryItem>, List<CloudFileEntity>> {
+    val q = query.trim()
+    val matchingUnified = unifiedItems.filter { item ->
+        val typeOk = when (filter) {
+            GallerySearchFilter.ALL -> true
+            GallerySearchFilter.PHOTOS -> !item.isVideo
+            GallerySearchFilter.VIDEOS -> item.isVideo
+        }
+        if (!typeOk) return@filter false
+        if (q.isEmpty()) true
+        else {
+            item.displayName.contains(q, ignoreCase = true) ||
+                item.bucketName.contains(q, ignoreCase = true) ||
+                (item.deviceItem?.relativePath?.contains(q, ignoreCase = true) == true) ||
+                (item.cloudFile?.aiLabels?.contains(q, ignoreCase = true) == true) ||
+                (item.cloudFile?.exifSummary?.contains(q, ignoreCase = true) == true)
+        }
+    }
+    if (q.isEmpty()) return matchingUnified to emptyList()
+
+    val matchedCloudIds = matchingUnified.mapNotNull { it.cloudFile?.internalId }.toSet()
+    val extraDocs = ArrayList<CloudFileEntity>(20)
+    for (f in cloudFiles) {
+        val typeOk = when (filter) {
+            GallerySearchFilter.ALL -> !f.isImage && !f.isVideo
+            GallerySearchFilter.PHOTOS -> f.isImage && f.internalId !in matchedCloudIds
+            GallerySearchFilter.VIDEOS -> f.isVideo && f.internalId !in matchedCloudIds
+        }
+        if (typeOk && (
+                f.originalFilename.contains(q, ignoreCase = true) ||
+                    (f.aiLabels?.contains(q, ignoreCase = true) == true) ||
+                    (f.exifSummary?.contains(q, ignoreCase = true) == true)
+                )
+        ) {
+            extraDocs.add(f)
+            if (extraDocs.size >= 20) break
+        }
+    }
+    return matchingUnified to extraDocs
+}
+
+/**
+ * Computes bounded directional lookahead indices for viewport thumbnail preloading:
+ * visible items first, then a small buffer in the active scroll direction (below when scrolling
+ * down, above when scrolling up), followed by a smaller trailing buffer in the opposite direction.
+ */
+internal fun computeDirectionalLookaheadIndices(
+    totalSize: Int,
+    firstVisibleIndex: Int,
+    visibleCount: Int,
+    columnCount: Int,
+    scrollingUp: Boolean
+): List<Int> {
+    if (totalSize <= 0) return emptyList()
+    val cols = columnCount.coerceAtLeast(1)
+    val visCount = visibleCount.coerceAtLeast(cols)
+    val safeFirst = firstVisibleIndex.coerceIn(0, totalSize - 1)
+    val safeLast = (safeFirst + visCount - 1).coerceIn(safeFirst, totalSize - 1)
+
+    val aheadCount = cols * 4
+    val behindCount = cols * 2
+    val result = ArrayList<Int>(visCount + aheadCount + behindCount)
+
+    // Visible items always come first.
+    if (scrollingUp) {
+        for (i in safeLast downTo safeFirst) result.add(i)
+    } else {
+        for (i in safeFirst..safeLast) result.add(i)
+    }
+
+    // Active-direction lookahead buffer.
+    if (scrollingUp) {
+        val start = (safeFirst - aheadCount).coerceAtLeast(0)
+        for (i in (safeFirst - 1) downTo start) result.add(i)
+        val end = (safeLast + behindCount).coerceAtMost(totalSize - 1)
+        for (i in (safeLast + 1)..end) result.add(i)
+    } else {
+        val end = (safeLast + aheadCount).coerceAtMost(totalSize - 1)
+        for (i in (safeLast + 1)..end) result.add(i)
+        val start = (safeFirst - behindCount).coerceAtLeast(0)
+        for (i in (safeFirst - 1) downTo start) result.add(i)
+    }
+    return result
+}
+

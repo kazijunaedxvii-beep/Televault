@@ -1,0 +1,1655 @@
+package com.example
+
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
+import android.os.Bundle
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.fragment.app.FragmentActivity
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import com.example.core.display.DisplayRefreshRateOptimizer
+import com.example.core.util.HashUtils
+import com.example.database.CloudFileEntity
+import com.example.gallery.AlbumDetailRoute
+import com.example.gallery.AlbumDetailScreen
+import com.example.gallery.AlbumsRoute
+import com.example.gallery.AlbumsScreen
+import com.example.gallery.AnalyticsRoute
+import com.example.gallery.AnalyticsScreen
+import com.example.gallery.BackupDashboardRoute
+import com.example.gallery.BackupDashboardScreen
+import com.example.gallery.ChannelSetupScreen
+import com.example.gallery.CloudCategoryFilesScreen
+import com.example.gallery.CloudCategoryRoute
+import com.example.gallery.DefaultMediaComparator
+import com.example.gallery.DeviceMediaViewerRoute
+import com.example.gallery.DeviceMediaViewerScreen
+import com.example.gallery.DocumentScannerRoute
+import com.example.gallery.DocumentScannerScreen
+import com.example.gallery.DuplicatesRoute
+import com.example.gallery.CloudDuplicatesScreen
+import com.example.gallery.FilesRoute
+import com.example.gallery.FilesScreen
+import com.example.gallery.HomeRoute
+import com.example.gallery.HomeScreen
+import com.example.gallery.HomeStorageCategory
+import com.example.audio.FloatingMusicMiniPlayerBar
+import com.example.audio.MiniPlayerVisibilityTracker
+import com.example.audio.RestoredMusicPlayerScreen
+import com.example.audio.configureAppCheck
+import com.example.core.util.CloudFileClassifier
+import com.example.gallery.MediaViewerRoute
+import com.example.gallery.MediaViewerScreen
+import com.example.gallery.MusicPlayerRoute
+import com.example.gallery.OfflineManagerRoute
+import com.example.gallery.OfflineManagerScreen
+import com.example.gallery.PhotosRoute
+import com.example.gallery.PhotosScreen
+import com.example.gallery.PrivateVaultRoute
+import com.example.gallery.PrivateVaultScreen
+import com.example.gallery.RecycleBinRoute
+import com.example.gallery.RecycleBinScreen
+import com.example.gallery.SearchRoute
+import com.example.gallery.SettingsRoute
+import com.example.gallery.SettingsScreen
+import com.example.gallery.ShareOptionsBottomSheet
+import com.example.gallery.SmartSearchScreen
+import com.example.gallery.TelegramAuthScreen
+import com.example.gallery.TransfersQueueScreen
+import com.example.gallery.TransfersRoute
+import com.example.gallery.TransfersScreen
+import com.example.gallery.UploadQueueBottomSheet
+import com.example.gallery.VaultViewModel
+import com.example.gallery.VideosRoute
+import com.example.gallery.VideosScreen
+import com.example.gallery.ViewerScope
+import com.example.telegram.TelegramAuthState
+import com.example.ui.theme.LocalAnimationsEnabled
+import com.example.ui.theme.NeuDialog
+import com.example.ui.theme.NeuPillButton
+import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.TeleVaultMotion
+import com.example.ui.theme.TeleVaultTheme
+import com.example.ui.theme.ThemePreference
+import com.example.ui.theme.VaultBackdrop
+import com.example.ui.theme.isDarkResolved
+import androidx.compose.ui.platform.LocalContext
+import com.example.player.PlayerActivity
+import com.example.viewer.LocalTeleVaultPipController
+import com.example.viewer.TeleVaultPhotoViewerRouteHost
+import com.example.viewer.TeleVaultPipController
+import com.example.viewer.TeleVaultVideoPlayerRouteHost
+import com.example.viewer.UnifiedMediaEntityMapper
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.flowOf
+
+@AndroidEntryPoint
+class MainActivity : FragmentActivity() {
+    private val pipController = TeleVaultPipController()
+    private val vaultViewModel: VaultViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+        super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
+        enableEdgeToEdge()
+        DisplayRefreshRateOptimizer.applyHighRefreshRate(this)
+        if (savedInstanceState == null) {
+            vaultViewModel.handleIncomingShareIntent(intent)
+        }
+        setContent {
+            val viewModel: VaultViewModel = vaultViewModel
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val isDark = settings.themePreference.isDarkResolved()
+
+            DisposableEffect(Unit) {
+                val disposeRefreshRate = DisplayRefreshRateOptimizer.registerRefreshRateListener(this@MainActivity)
+                onDispose { disposeRefreshRate() }
+            }
+
+            DisposableEffect(isDark) {
+                val bgArgb = (if (isDark) TeleVaultTheme.Dark.Background else TeleVaultTheme.Light.Background).toArgb()
+                this@MainActivity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    this@MainActivity.window.isNavigationBarContrastEnforced = false
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    }
+                )
+                onDispose {}
+            }
+
+            CompositionLocalProvider(LocalTeleVaultPipController provides pipController) {
+                TeleVaultTheme(themePreference = settings.themePreference) {
+                    VaultBackdrop {
+                        TeleVaultRoot(viewModel = viewModel)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (pipController.canAutoEnterPip()) {
+            pipController.onRequestEnterPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pipController.updatePipMode(isInPictureInPictureMode)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        DisplayRefreshRateOptimizer.applyHighRefreshRate(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        vaultViewModel.handleIncomingShareIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            DisplayRefreshRateOptimizer.applyHighRefreshRate(this)
+        }
+    }
+}
+
+private const val SOFT_CLOUD_QUOTA_BYTES = 15L * 1024L * 1024L * 1024L
+private const val NAV_TRANSITION_MS = 190
+private const val NAV_POP_MS = 175
+
+private fun computeStorageSummary(files: List<CloudFileEntity>): Triple<Long, Int, String> {
+    val totalBytes = files.sumOf { it.fileSize }
+    val percent = if (totalBytes <= 0L) 0
+    else ((totalBytes * 100L) / SOFT_CLOUD_QUOTA_BYTES).toInt().coerceIn(1, 100)
+    val detail = "${HashUtils.formatBytes(totalBytes)} • ${files.size} items"
+    return Triple(totalBytes, percent, detail)
+}
+
+@Composable
+fun TeleVaultRoot(viewModel: VaultViewModel) {
+    // Only collect lightweight root auth/settings flows here so destination updates and audio ticks
+    // never fan out recompositions across the entire app shell.
+    val authState by viewModel.authState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val switchChannelRequested by viewModel.switchChannelRequested.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> viewModel.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(Unit) {
+        viewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        when (val currentAuth = authState) {
+            is TelegramAuthState.Ready -> {
+                if (switchChannelRequested) {
+                    val channels by viewModel.channels.collectAsStateWithLifecycle()
+                    val isLoadingChannels by viewModel.isLoadingChannels.collectAsStateWithLifecycle()
+                    ChannelSetupScreen(
+                        channels = channels,
+                        isLoading = isLoadingChannels,
+                        canCancel = true,
+                        onRefresh = viewModel::refreshChannels,
+                        onSelectChannel = viewModel::selectChannel,
+                        onCreateChannel = viewModel::createPrivateChannel,
+                        onDisconnect = viewModel::disconnectTelegram,
+                        onCancel = viewModel::cancelSwitchChannel
+                    )
+                } else {
+                    val navController = rememberNavController()
+                    var showUploadSheet by rememberSaveable { mutableStateOf(false) }
+                    var shareTargetFile by remember { mutableStateOf<CloudFileEntity?>(null) }
+                    var isHomeBottomNavVisible by remember { mutableStateOf(true) }
+                    val isDarkTheme = settings.themePreference.isDarkResolved()
+
+                    LaunchedEffect(Unit) {
+                        viewModel.prewarmAudioController()
+                    }
+
+                    val navigateTopLevel: (Any) -> Unit = { targetRoute ->
+                        navController.navigate(targetRoute) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+
+                    val appContext = LocalContext.current
+
+                    fun openMediaViewer(
+                        id: String,
+                        scope: ViewerScope,
+                        albumId: String? = null
+                    ) {
+                        val candidate = viewModel.allFiles.value.find { it.internalId == id }
+                            ?: viewModel.vaultFiles.value.find { it.internalId == id }
+                        if (scope != ViewerScope.VAULT && candidate != null && candidate.isAudio && !candidate.isVaultLocked) {
+                            val audioQueue = viewModel.allFiles.value
+                                .filter { it.isAudio && !it.isVaultLocked }
+                                .ifEmpty { listOf(candidate) }
+                            viewModel.playAudioTrack(candidate, audioQueue)
+                            navController.navigate(MusicPlayerRoute(openNowPlaying = true)) {
+                                launchSingleTop = true
+                            }
+                            return
+                        }
+                        if (candidate != null && candidate.isVideo) {
+                            PlayerActivity.launchCloudVideo(
+                                context = appContext,
+                                internalId = candidate.internalId,
+                                title = candidate.originalFilename,
+                                mimeType = candidate.mimeType
+                            )
+                            return
+                        }
+                        val targetRoute = MediaViewerRoute(id, scope.name, albumId)
+                        navController.navigate(targetRoute) {
+                            launchSingleTop = true
+                        }
+                    }
+
+                    val animationsEnabled = LocalAnimationsEnabled.current
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        NavHost(
+                            navController = navController,
+                            startDestination = HomeRoute,
+                            enterTransition = {
+                                if (!animationsEnabled) {
+                                    EnterTransition.None
+                                } else if (targetState.destination.hasRoute<DeviceMediaViewerRoute>() ||
+                                    targetState.destination.hasRoute<MediaViewerRoute>()
+                                ) {
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.FolderFadeMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    )
+                                } else {
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.FolderFadeMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    ) + slideInHorizontally(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.FolderSlideMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        ),
+                                        initialOffsetX = { fullWidth -> fullWidth }
+                                    )
+                                }
+                            },
+                            exitTransition = {
+                                if (!animationsEnabled) {
+                                    ExitTransition.None
+                                } else if (targetState.destination.hasRoute<DeviceMediaViewerRoute>() ||
+                                    targetState.destination.hasRoute<MediaViewerRoute>()
+                                ) {
+                                    fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.FolderFadeMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    )
+                                } else {
+                                    fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.FolderFadeMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    )
+                                }
+                            },
+                            popEnterTransition = {
+                                if (!animationsEnabled) {
+                                    EnterTransition.None
+                                } else {
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.BackSlideOutMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    )
+                                }
+                            },
+                            popExitTransition = {
+                                if (!animationsEnabled) {
+                                    ExitTransition.None
+                                } else if (initialState.destination.hasRoute<DeviceMediaViewerRoute>() ||
+                                    initialState.destination.hasRoute<MediaViewerRoute>()
+                                ) {
+                                    fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.BackSlideOutMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    )
+                                } else {
+                                    fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.BackSlideOutMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        )
+                                    ) + slideOutHorizontally(
+                                        animationSpec = tween(
+                                            durationMillis = TeleVaultMotion.BackSlideOutMs,
+                                            easing = TeleVaultMotion.DefaultEasing
+                                        ),
+                                        targetOffsetX = { fullWidth -> fullWidth }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            composable<HomeRoute> {
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val albums by viewModel.albums.collectAsStateWithLifecycle()
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+                                val newGalleryItemKeys by viewModel.newGalleryItemKeys.collectAsStateWithLifecycle()
+                                val audioListStatus by viewModel.audioListStatus.collectAsStateWithLifecycle()
+                                val audioTrackMetaMap by viewModel.audioTrackMetaMap.collectAsStateWithLifecycle()
+                                val deviceMediaItems by viewModel.deviceMediaItems.collectAsStateWithLifecycle()
+                                val deviceMediaAlbums by viewModel.deviceMediaAlbums.collectAsStateWithLifecycle()
+                                val galleryPermissionState by viewModel.galleryPermissionState.collectAsStateWithLifecycle()
+                                val isDeviceMediaLoading by viewModel.isDeviceMediaLoading.collectAsStateWithLifecycle()
+                                val unifiedGalleryItems by viewModel.unifiedGalleryItems.collectAsStateWithLifecycle()
+                                val unifiedGalleryTimeline by viewModel.unifiedGalleryTimeline.collectAsStateWithLifecycle()
+                                val galleryBackupOverlays by viewModel.galleryBackupOverlays.collectAsStateWithLifecycle()
+                                val vaultFiles by viewModel.vaultFiles.collectAsStateWithLifecycle()
+                                val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
+                                val backupFolders by viewModel.backupFolders.collectAsStateWithLifecycle()
+                                val revokedFolderUris by viewModel.revokedFolderUris.collectAsStateWithLifecycle()
+                                val trackedBackupFiles by viewModel.trackedBackupFiles.collectAsStateWithLifecycle()
+                                val backupScanProgress by viewModel.backupScanProgress.collectAsStateWithLifecycle()
+                                val freeSpaceSummary by viewModel.freeSpaceSummary.collectAsStateWithLifecycle()
+                                val duplicateScanState by viewModel.deviceDuplicateScanState.collectAsStateWithLifecycle()
+                                val profilePhotoPath by viewModel.profilePhotoPath.collectAsStateWithLifecycle()
+
+                                HomeScreen(
+                                    allFiles = allFiles,
+                                    folders = folders,
+                                    pendingUploads = pendingUploads,
+                                    user = currentAuth.user,
+                                    profilePhotoPath = profilePhotoPath,
+                                    selectedChannelTitle = settings.selectedChannelTitle,
+                                    isDarkTheme = isDarkTheme,
+                                    isInitialSyncing = syncState.isSyncing,
+                                    onToggleTheme = {
+                                        viewModel.setThemePreference(
+                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
+                                        )
+                                    },
+                                    onOpenViewer = { id ->
+                                        openMediaViewer(id, ViewerScope.DRIVE)
+                                    },
+                                    onOpenCloudPhotoViewer = { id ->
+                                        openMediaViewer(id, ViewerScope.PHOTOS)
+                                    },
+                                    onDownloadFile = { id ->
+                                        viewModel.downloadFile(id, pinOffline = true)
+                                    },
+                                    onDownloadFilesOffline = { ids ->
+                                        viewModel.downloadFiles(ids, pinOffline = true)
+                                    },
+                                    onShareFile = { file -> shareTargetFile = file },
+                                    onShareMultiple = viewModel::shareMultipleFiles,
+                                    onRenameFile = viewModel::renameFile,
+                                    onToggleFavorite = viewModel::toggleFavorite,
+                                    onDeleteFile = { id -> viewModel.deleteFiles(listOf(id)) },
+                                    onDeleteFiles = viewModel::deleteFiles,
+                                    onMoveFiles = viewModel::moveFilesToFolder,
+                                    onUploadUris = { uris -> viewModel.uploadUris(uris) },
+                                    onUploadFolder = { uri -> viewModel.uploadFolderTree(uri) },
+                                    onCreateFolder = { name -> viewModel.createFolder(name, null) },
+                                    onOpenMyFiles = {
+                                        navController.navigate(FilesRoute) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenVault = { navController.navigate(PrivateVaultRoute) },
+                                    onOpenTrash = { navController.navigate(RecycleBinRoute) },
+                                    onOpenSettings = { navController.navigate(SettingsRoute) },
+                                    onOpenBackupDashboard = { navController.navigate(BackupDashboardRoute) },
+                                    onOpenTransfers = { navController.navigate(TransfersRoute) },
+                                    onOpenMusicPlayer = {
+                                        navController.navigate(MusicPlayerRoute(openNowPlaying = false)) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenNowPlaying = {
+                                        navController.navigate(MusicPlayerRoute(openNowPlaying = true)) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onBottomNavVisibleChanged = { visible ->
+                                        isHomeBottomNavVisible = visible
+                                    },
+                                    onSwitchChannel = viewModel::requestSwitchChannel,
+                                    onOpenSearch = { navController.navigate(SearchRoute) },
+                                    onOpenUploadSheet = { showUploadSheet = true },
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    onCancelLookaheadCloudThumbs = viewModel::cancelLookaheadThumbnails,
+                                    audioListStatus = audioListStatus,
+                                    audioTrackMetaMap = audioTrackMetaMap,
+                                    onPlayAudioTrack = viewModel::playAudioTrack,
+                                    onPrefetchAudioMetadata = viewModel::prefetchAudioMetadata,
+                                    deviceMediaItems = deviceMediaItems,
+                                    deviceAlbums = deviceMediaAlbums,
+                                    galleryPermissionState = galleryPermissionState,
+                                    isDeviceMediaLoading = isDeviceMediaLoading,
+                                    cloudAlbums = albums,
+                                    unifiedGalleryItems = unifiedGalleryItems,
+                                    unifiedGalleryTimeline = unifiedGalleryTimeline,
+                                    galleryBackupOverlays = galleryBackupOverlays,
+                                    uploadProgressFlow = viewModel.uploadProgress,
+                                    syncState = syncState,
+                                    autoBackupEnabled = settings.autoBackupEnabled,
+                                    backupPaused = settings.backupPaused,
+                                    onRefreshGallery = viewModel::refreshDeviceGallery,
+                                    onOpenDeviceViewer = { item, bucketName ->
+                                        if (item.isVideo) {
+                                            PlayerActivity.launchLocalVideo(
+                                                context = appContext,
+                                                uriString = item.contentUriString,
+                                                title = item.displayName,
+                                                mimeType = item.mimeType
+                                            )
+                                        } else {
+                                            navController.navigate(
+                                                DeviceMediaViewerRoute(item.uniqueKey, bucketName)
+                                            ) {
+                                                launchSingleTop = true
+                                            }
+                                        }
+                                    },
+                                    onOpenCloudAlbum = { albumId ->
+                                        navController.navigate(AlbumDetailRoute(albumId))
+                                    },
+                                    onCreateCloudAlbum = { name -> viewModel.createAlbum(name) },
+                                    onDeleteCloudAlbum = viewModel::deleteAlbum,
+                                    onShareDeviceItems = viewModel::shareDeviceMediaUris,
+                                    onShareUnifiedItems = viewModel::shareUnifiedGalleryItems,
+                                    onDownloadSelectedGalleryItems = viewModel::downloadSelectedGalleryItems,
+                                    onOptimisticallyDeleteDeviceItems = viewModel::optimisticallyDeleteDeviceMedia,
+                                    onRollbackDeletedDeviceItems = viewModel::rollbackDeletedDeviceMedia,
+                                    onSyncCloudNow = viewModel::syncChannelHistory,
+                                    newGalleryItemKeys = newGalleryItemKeys,
+                                    onRetryGallerySync = viewModel::retryGallerySync,
+                                    onNotifyUser = viewModel::emitGalleryMessage,
+                                    settings = settings,
+                                    vaultFilesCount = vaultFiles.size,
+                                    isVaultUnlocked = isVaultUnlocked,
+                                    backupFolders = backupFolders,
+                                    revokedFolderUris = revokedFolderUris,
+                                    trackedBackupFiles = trackedBackupFiles,
+                                    backupScanProgress = backupScanProgress,
+                                    freeSpaceSummary = freeSpaceSummary,
+                                    onOpenStorage = { navController.navigate(AnalyticsRoute) },
+                                    onOpenStorageCategory = { category ->
+                                        navController.navigate(CloudCategoryRoute(category.name))
+                                    },
+                                    duplicateScanState = duplicateScanState,
+                                    onOpenDuplicates = {
+                                        viewModel.startDeviceDuplicateScan(force = false)
+                                        navController.navigate(DuplicatesRoute)
+                                    },
+                                    onSetAutoBackup = viewModel::setAutoBackup,
+                                    onToggleMediaBucket = viewModel::toggleMediaBucketSelection,
+                                    onAddBackupFolder = viewModel::addBackupFolder,
+                                    onRemoveBackupFolder = viewModel::removeBackupFolder,
+                                    onFreeSpaceMediaStoreDeleted = viewModel::onMediaStoreFreeSpaceCompleted,
+                                    onFreeSpaceSafDelete = viewModel::executeSafFreeSpaceCleanup
+                                )
+                            }
+
+                            composable<PhotosRoute> {
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val images by viewModel.images.collectAsStateWithLifecycle()
+                                val recentlyViewedFiles by viewModel.recentlyViewedFiles.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val albums by viewModel.albums.collectAsStateWithLifecycle()
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+                                val backupFolders by viewModel.backupFolders.collectAsStateWithLifecycle()
+                                val trackedBackupFiles by viewModel.trackedBackupFiles.collectAsStateWithLifecycle()
+                                val revokedFolderUris by viewModel.revokedFolderUris.collectAsStateWithLifecycle()
+                                val backupScanProgress by viewModel.backupScanProgress.collectAsStateWithLifecycle()
+                                val deviceMediaItems by viewModel.deviceMediaItems.collectAsStateWithLifecycle()
+                                val deviceMediaAlbums by viewModel.deviceMediaAlbums.collectAsStateWithLifecycle()
+                                val galleryPermissionState by viewModel.galleryPermissionState.collectAsStateWithLifecycle()
+                                val isDeviceMediaLoading by viewModel.isDeviceMediaLoading.collectAsStateWithLifecycle()
+                                val unifiedGalleryItems by viewModel.unifiedGalleryItems.collectAsStateWithLifecycle()
+                                val unifiedGalleryTimeline by viewModel.unifiedGalleryTimeline.collectAsStateWithLifecycle()
+                                val galleryBackupOverlays by viewModel.galleryBackupOverlays.collectAsStateWithLifecycle()
+                                val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
+
+                                PhotosScreen(
+                                    photos = images,
+                                    recentlyViewed = recentlyViewedFiles,
+                                    folders = folders,
+                                    albums = albums,
+                                    pendingUploads = pendingUploads,
+                                    syncState = syncState,
+                                    backupFolders = backupFolders,
+                                    trackedBackupFiles = trackedBackupFiles,
+                                    revokedFolderUris = revokedFolderUris,
+                                    backupScanProgress = backupScanProgress,
+                                    autoBackupEnabled = settings.autoBackupEnabled,
+                                    backupPaused = settings.backupPaused,
+                                    gridColumns = settings.photoGridColumns,
+                                    storageUsedPercent = storagePercent,
+                                    storageDetailLabel = storageDetail,
+                                    onCycleGridColumns = {
+                                        val next = if (settings.photoGridColumns >= 4) 2 else settings.photoGridColumns + 1
+                                        viewModel.setPhotoGridColumns(next)
+                                    },
+                                    onSyncNow = viewModel::syncChannelHistory,
+                                    onSelectPhotoFolder = viewModel::addBackupFolder,
+                                    onOpenBackupDashboard = { navigateTopLevel(BackupDashboardRoute) },
+                                    onSwitchToDrive = { navigateTopLevel(FilesRoute) },
+                                    onOpenAlbums = { navController.navigate(AlbumsRoute) },
+                                    onOpenVideos = { navController.navigate(VideosRoute) },
+                                    onOpenSettings = { navigateTopLevel(SettingsRoute) },
+                                    onOpenUploadSheet = { showUploadSheet = true },
+                                    onUploadMedia = { uris -> viewModel.uploadUris(uris) },
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    onCancelLookaheadCloudThumbs = viewModel::cancelLookaheadThumbnails,
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.PHOTOS) },
+                                    onMoveFiles = viewModel::moveFilesToFolder,
+                                    onCopyFiles = viewModel::copyFilesToFolder,
+                                    onCreateFolder = { name -> viewModel.createFolder(name, null) },
+                                    onAssignAlbum = viewModel::assignFilesToAlbum,
+                                    onCreateAlbumAndAssign = { name, ids -> viewModel.createAlbum(name, ids) },
+                                    onDownloadOffline = { ids -> viewModel.downloadFiles(ids, pinOffline = true) },
+                                    onShareMultiple = viewModel::shareMultipleFiles,
+                                    onMoveToVault = { ids -> viewModel.moveFilesToVault(ids, true) },
+                                    onDeleteFiles = viewModel::deleteFiles,
+                                    deviceMediaItems = deviceMediaItems,
+                                    deviceAlbums = deviceMediaAlbums,
+                                    galleryPermissionState = galleryPermissionState,
+                                    isDeviceMediaLoading = isDeviceMediaLoading,
+                                    unifiedGalleryItems = unifiedGalleryItems,
+                                    unifiedGalleryTimeline = unifiedGalleryTimeline,
+                                    galleryBackupOverlays = galleryBackupOverlays,
+                                    uploadProgressFlow = viewModel.uploadProgress,
+                                    onRefreshGallery = viewModel::refreshDeviceGallery,
+                                    onOpenDeviceViewer = { item, bucketName ->
+                                        if (item.isVideo) {
+                                            PlayerActivity.launchLocalVideo(
+                                                context = appContext,
+                                                uriString = item.contentUriString,
+                                                title = item.displayName,
+                                                mimeType = item.mimeType
+                                            )
+                                        } else {
+                                            navController.navigate(
+                                                DeviceMediaViewerRoute(item.uniqueKey, bucketName)
+                                            ) {
+                                                launchSingleTop = true
+                                            }
+                                        }
+                                    },
+                                    onOpenCloudAlbum = { albumId -> navController.navigate(AlbumDetailRoute(albumId)) },
+                                    onCreateCloudAlbum = { name -> viewModel.createAlbum(name) },
+                                    onDeleteCloudAlbum = viewModel::deleteAlbum,
+                                    onShareDeviceItems = viewModel::shareDeviceMediaUris,
+                                    onShareUnifiedItems = viewModel::shareUnifiedGalleryItems,
+                                    onOptimisticallyDeleteDeviceItems = viewModel::optimisticallyDeleteDeviceMedia,
+                                    onRollbackDeletedDeviceItems = viewModel::rollbackDeletedDeviceMedia,
+                                    onNotifyUser = viewModel::emitGalleryMessage,
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
+
+                            composable<AlbumsRoute> {
+                                val albums by viewModel.albums.collectAsStateWithLifecycle()
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                AlbumsScreen(
+                                    albums = albums,
+                                    allFiles = allFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onCreateAlbum = { name -> viewModel.createAlbum(name) },
+                                    onDeleteAlbum = viewModel::deleteAlbum,
+                                    onOpenAlbum = { albumId -> navController.navigate(AlbumDetailRoute(albumId)) }
+                                )
+                            }
+
+                            composable<AlbumDetailRoute> { entry ->
+                                val route = entry.toRoute<AlbumDetailRoute>()
+                                val albums by viewModel.albums.collectAsStateWithLifecycle()
+                                val album = albums.find { it.albumId == route.albumId }
+                                val albumFiles by viewModel.observeAlbumFiles(route.albumId)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                AlbumDetailScreen(
+                                    album = album,
+                                    files = albumFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onUploadToAlbum = { uris -> viewModel.uploadUris(uris, albumId = route.albumId) },
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    onOpenViewer = { id ->
+                                        openMediaViewer(id, ViewerScope.ALBUM, albumId = route.albumId)
+                                    }
+                                )
+                            }
+
+                            composable<VideosRoute> {
+                                val videos by viewModel.videos.collectAsStateWithLifecycle()
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val backupFolders by viewModel.backupFolders.collectAsStateWithLifecycle()
+                                val trackedBackupFiles by viewModel.trackedBackupFiles.collectAsStateWithLifecycle()
+                                val revokedFolderUris by viewModel.revokedFolderUris.collectAsStateWithLifecycle()
+                                val backupScanProgress by viewModel.backupScanProgress.collectAsStateWithLifecycle()
+
+                                VideosScreen(
+                                    videos = videos,
+                                    pendingUploads = pendingUploads,
+                                    settings = settings,
+                                    folders = folders,
+                                    backupFolders = backupFolders,
+                                    trackedFiles = trackedBackupFiles,
+                                    revokedFolderUris = revokedFolderUris,
+                                    scanProgress = backupScanProgress,
+                                    onBack = { navController.popBackStack() },
+                                    onUploadVideos = { uris -> viewModel.uploadUris(uris) },
+                                    onOpenUploadSheet = { showUploadSheet = true },
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.VIDEOS) },
+                                    onToggleOffline = viewModel::toggleOfflinePin,
+                                    onDownloadOffline = { ids -> ids.forEach { viewModel.downloadFile(it, true) } },
+                                    onMoveFiles = viewModel::moveFilesToFolder,
+                                    onDeleteFiles = viewModel::deleteFiles,
+                                    onCreateFolder = { name -> viewModel.createFolder(name, null) },
+                                    onSetAutoVideoBackup = viewModel::setAutoVideoBackup,
+                                    onPauseBackup = viewModel::pauseBackup,
+                                    onResumeBackup = viewModel::resumeBackup,
+                                    onSelectVideoFolder = viewModel::addBackupFolder,
+                                    onSyncNow = viewModel::runBackupNow,
+                                    onRetryUpload = viewModel::retryUpload,
+                                    onRetryFailed = viewModel::retryFailedBackups
+                                )
+                            }
+
+                            composable<FilesRoute> {
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
+
+                                FilesScreen(
+                                    allFiles = allFiles,
+                                    folders = folders,
+                                    pendingUploads = pendingUploads,
+                                    uploadProgressFlow = viewModel.uploadProgress,
+                                    isGridView = settings.driveGridView,
+                                    storageUsedPercent = storagePercent,
+                                    storageDetailLabel = storageDetail,
+                                    onToggleGridView = { viewModel.setDriveGridView(!settings.driveGridView) },
+                                    onBack = {
+                                        if (!navController.popBackStack()) {
+                                            navigateTopLevel(HomeRoute)
+                                        }
+                                    },
+                                    onSwitchToPhotos = { navigateTopLevel(HomeRoute) },
+                                    onOpenAlbums = { navController.navigate(AlbumsRoute) },
+                                    onOpenVideos = { navController.navigate(VideosRoute) },
+                                    onOpenSettings = { navigateTopLevel(SettingsRoute) },
+                                    onOpenScanner = { navController.navigate(DocumentScannerRoute) },
+                                    onOpenDuplicates = { navController.navigate(DuplicatesRoute) },
+                                    onOpenBackupDashboard = { navController.navigate(BackupDashboardRoute) },
+                                    onOpenTransfers = { navController.navigate(TransfersRoute) },
+                                    onOpenUploadSheet = { showUploadSheet = true },
+                                    onUploadDocuments = { uris, folderId ->
+                                        viewModel.uploadUris(uris, folderId = folderId)
+                                    },
+                                    onUploadFolder = { uri, folderId ->
+                                        viewModel.uploadFolderTree(uri, targetParentFolderId = folderId)
+                                    },
+                                    onRetryUpload = viewModel::retryUpload,
+                                    onCancelUpload = viewModel::cancelUpload,
+                                    onCreateFolder = viewModel::createFolder,
+                                    onRenameFolder = viewModel::renameFolder,
+                                    onDeleteFolder = viewModel::deleteFolder,
+                                    onMoveFolders = viewModel::moveFoldersToFolder,
+                                    onDeleteFolders = viewModel::deleteFolders,
+                                    onDownloadFolderOffline = viewModel::downloadFolderOffline,
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onDownloadOffline = { ids -> ids.forEach { viewModel.downloadFile(it, true) } },
+                                    onRemoveLocalCopy = viewModel::removeLocalCopyOnly,
+                                    onShareFile = { file -> shareTargetFile = file },
+                                    onShareMultiple = viewModel::shareMultipleFiles,
+                                    onRenameFile = viewModel::renameFile,
+                                    onToggleFavorite = viewModel::toggleFavorite,
+                                    onMoveFiles = viewModel::moveFilesToFolder,
+                                    onCopyFiles = viewModel::copyFilesToFolder,
+                                    onMoveToVault = { ids -> viewModel.moveFilesToVault(ids, true) },
+                                    onUploadNewVersion = viewModel::uploadNewFileVersion,
+                                    onDeleteFiles = viewModel::deleteFiles,
+                                    onRequestThumb = viewModel::ensureThumbnail
+                                )
+                            }
+
+                            composable<SettingsRoute> {
+                                val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
+                                val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
+                                val hasGeminiApiKey by viewModel.hasGeminiApiKey.collectAsStateWithLifecycle()
+                                val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+                                val installedVersion = remember { viewModel.installedAppVersion }
+
+                                LaunchedEffect(Unit) {
+                                    viewModel.refreshCacheSize(force = true)
+                                }
+
+                                SettingsScreen(
+                                    user = currentAuth.user,
+                                    connectionStatus = connectionStatus,
+                                    settings = settings,
+                                    cacheSizeBytes = cacheSizeBytes,
+                                    hasGeminiKey = hasGeminiApiKey,
+                                    installedVersion = installedVersion,
+                                    updateCheckState = updateCheckState,
+                                    onBack = {
+                                        if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
+                                    },
+                                    onSetAiCloudEnabled = viewModel::setAiCloudEnrichmentEnabled,
+                                    onSaveGeminiKey = viewModel::saveGeminiApiKey,
+                                    onSetMaxCacheMb = viewModel::setMaxCacheSizeMb,
+                                    onSetMaxConcurrentTransfers = viewModel::setMaxConcurrentTransfers,
+                                    onClearCache = viewModel::clearNonPinnedCache,
+                                    onCheckForUpdates = viewModel::checkForAppUpdates,
+                                    onDismissUpdateDialog = viewModel::dismissUpdateDialog,
+                                    onShowMessage = viewModel::emitGalleryMessage,
+                                    onDisconnectTelegram = viewModel::disconnectTelegram
+                                )
+                            }
+
+                            composable<BackupDashboardRoute> {
+                                val backupFolders by viewModel.backupFolders.collectAsStateWithLifecycle()
+                                val revokedFolderUris by viewModel.revokedFolderUris.collectAsStateWithLifecycle()
+                                val trackedBackupFiles by viewModel.trackedBackupFiles.collectAsStateWithLifecycle()
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val backupHistory by viewModel.backupHistory.collectAsStateWithLifecycle()
+                                val backupScanProgress by viewModel.backupScanProgress.collectAsStateWithLifecycle()
+                                val restoreProgress by viewModel.restoreProgress.collectAsStateWithLifecycle()
+
+                                BackupDashboardScreen(
+                                    settings = settings,
+                                    backupFolders = backupFolders,
+                                    revokedFolderUris = revokedFolderUris,
+                                    trackedFiles = trackedBackupFiles,
+                                    pendingUploads = pendingUploads,
+                                    backupHistory = backupHistory,
+                                    scanProgress = backupScanProgress,
+                                    restoreProgress = restoreProgress,
+                                    onBack = {
+                                        if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
+                                    },
+                                    onSetAutoBackup = viewModel::setAutoBackup,
+                                    onSetAutoVideoBackup = viewModel::setAutoVideoBackup,
+                                    onSetWifiOnly = viewModel::setWifiOnlyBackup,
+                                    onPauseBackup = viewModel::pauseBackup,
+                                    onResumeBackup = viewModel::resumeBackup,
+                                    onBackupNow = viewModel::runBackupNow,
+                                    onRetryFailed = viewModel::retryFailedBackups,
+                                    onAddFolder = viewModel::addBackupFolder,
+                                    onChangeFolder = viewModel::replaceBackupFolder,
+                                    onRemoveFolder = viewModel::removeBackupFolder,
+                                    onUpdateFolderExclusions = viewModel::updateFolderExcludePatterns,
+                                    onUpdateGlobalExclusions = viewModel::updateGlobalExcludePatterns,
+                                    onRestoreFolder = viewModel::restoreFolderToUri,
+                                    onRestoreFile = viewModel::restoreTrackedFileToUri
+                                )
+                            }
+
+                            composable<MediaViewerRoute>(
+                                enterTransition = {
+                                    if (!animationsEnabled) EnterTransition.None
+                                    else fadeIn(tween(TeleVaultMotion.FolderFadeMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                exitTransition = {
+                                    if (!animationsEnabled) ExitTransition.None
+                                    else fadeOut(tween(TeleVaultMotion.TabCrossfadeMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                popEnterTransition = {
+                                    if (!animationsEnabled) EnterTransition.None
+                                    else fadeIn(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                popExitTransition = {
+                                    if (!animationsEnabled) ExitTransition.None
+                                    else fadeOut(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing))
+                                }
+                            ) { entry ->
+                                val route = entry.toRoute<MediaViewerRoute>()
+                                var activeViewerId by remember(route.internalId) { mutableStateOf(route.internalId) }
+                                val file by viewModel.observeFile(activeViewerId)
+                                    .collectAsStateWithLifecycle(initialValue = null)
+                                val versions by viewModel.observeFileVersions(activeViewerId)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                val scopeEnum = remember(route.scope) {
+                                    runCatching { ViewerScope.valueOf(route.scope) }.getOrDefault(ViewerScope.PHOTOS)
+                                }
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
+                                val audioListStatus by viewModel.audioListStatus.collectAsStateWithLifecycle()
+                                val scopedFiles by remember(scopeEnum, route.albumId) {
+                                    when (scopeEnum) {
+                                        ViewerScope.MEDIA -> {
+                                            viewModel.allFiles.let { flow ->
+                                                kotlinx.coroutines.flow.flow {
+                                                    flow.collect { list ->
+                                                        emit(
+                                                            list.filter { it.isImage || it.isVideo }
+                                                                .sortedWith(DefaultMediaComparator)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ViewerScope.PHOTOS -> viewModel.images
+                                        ViewerScope.FAVORITES -> viewModel.favoriteFiles
+                                        ViewerScope.SCREENSHOTS -> {
+                                            kotlinx.coroutines.flow.flow {
+                                                viewModel.images.collect { list ->
+                                                    emit(list.filter { it.isScreenshot })
+                                                }
+                                            }
+                                        }
+                                        ViewerScope.RECENT -> viewModel.recentlyViewedFiles
+                                        ViewerScope.ALBUM -> if (route.albumId != null) {
+                                            viewModel.observeAlbumFiles(route.albumId)
+                                        } else {
+                                            flowOf(emptyList())
+                                        }
+                                        ViewerScope.VIDEOS -> viewModel.videos
+                                        ViewerScope.DRIVE -> viewModel.allFiles
+                                        ViewerScope.VAULT -> viewModel.vaultFiles
+                                    }
+                                }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+                                val activePlaybackState = if (file?.isAudio == true || audioListStatus.hasActiveTrack) {
+                                    viewModel.audioPlaybackState.collectAsStateWithLifecycle().value
+                                } else {
+                                    com.example.audio.AudioPlaybackState()
+                                }
+
+                                val targetCloudFile = file ?: scopedFiles.find { it.internalId == route.internalId }
+                                if (targetCloudFile != null && (targetCloudFile.isImage || targetCloudFile.isVideo)) {
+                                    val roomMediaItems by viewModel.mediaItems.collectAsStateWithLifecycle()
+                                    val roomById = remember(roomMediaItems) { roomMediaItems.associateBy { it.id } }
+                                    val roomByCloudId = remember(roomMediaItems) {
+                                        roomMediaItems.mapNotNull { m -> m.cloudInternalId?.let { it to m } }.toMap()
+                                    }
+                                    val mappedCloudMedia = remember(scopedFiles, roomById, roomByCloudId) {
+                                        UnifiedMediaEntityMapper.fromCloudFiles(scopedFiles, roomById, roomByCloudId)
+                                    }
+                                    val cloudMap = remember(scopedFiles) { scopedFiles.associateBy { it.internalId } }
+                                    if (targetCloudFile.isVideo) {
+                                        LaunchedEffect(targetCloudFile.internalId) {
+                                            PlayerActivity.launchCloudVideo(
+                                                context = appContext,
+                                                internalId = targetCloudFile.internalId,
+                                                title = targetCloudFile.originalFilename,
+                                                mimeType = targetCloudFile.mimeType
+                                            )
+                                            navController.popBackStack()
+                                        }
+                                    } else {
+                                        val allUnifiedPhotos by viewModel.allPhotos.collectAsStateWithLifecycle()
+                                        val unifiedPhotoEntities = remember(allUnifiedPhotos, roomById) {
+                                            UnifiedMediaEntityMapper.fromUnifiedGalleryItems(allUnifiedPhotos, roomById)
+                                        }
+                                        val photoMediaItems = remember(scopeEnum, unifiedPhotoEntities, mappedCloudMedia) {
+                                            if (scopeEnum == ViewerScope.PHOTOS && unifiedPhotoEntities.isNotEmpty()) {
+                                                unifiedPhotoEntities
+                                            } else {
+                                                mappedCloudMedia.filter { !it.isVideo }
+                                            }
+                                        }
+                                        val mergedCloudMap = remember(scopeEnum, allUnifiedPhotos, cloudMap) {
+                                            if (scopeEnum == ViewerScope.PHOTOS && allUnifiedPhotos.isNotEmpty()) {
+                                                val map = LinkedHashMap<String, CloudFileEntity>(cloudMap.size + allUnifiedPhotos.size)
+                                                map.putAll(cloudMap)
+                                                for (u in allUnifiedPhotos) {
+                                                    u.cloudFile?.let { map[it.internalId] = it }
+                                                }
+                                                map
+                                            } else {
+                                                cloudMap
+                                            }
+                                        }
+                                        val photoDeviceMap = remember(scopeEnum, allUnifiedPhotos) {
+                                            if (scopeEnum == ViewerScope.PHOTOS) {
+                                                allUnifiedPhotos.mapNotNull { u ->
+                                                    u.deviceItem?.let { it.uniqueKey to it }
+                                                }.toMap()
+                                            } else {
+                                                emptyMap()
+                                            }
+                                        }
+                                        val targetPhoto = photoMediaItems.find {
+                                            it.cloudInternalId == route.internalId ||
+                                                it.id == "cloud_${route.internalId}" ||
+                                                it.id == route.internalId
+                                        }
+                                        if (targetPhoto != null) {
+                                            TeleVaultPhotoViewerRouteHost(
+                                                viewModel = viewModel,
+                                                photos = photoMediaItems,
+                                                initialMediaId = targetPhoto.id,
+                                                deviceItemsByKey = photoDeviceMap,
+                                                cloudFilesById = mergedCloudMap,
+                                                onBack = { navController.popBackStack() }
+                                            )
+                                        } else {
+                                            MediaViewerScreen(
+                                                initialTargetId = route.internalId,
+                                                file = file,
+                                                files = scopedFiles,
+                                                versions = versions,
+                                                downloadProgress = downloadProgress,
+                                                channelTitle = settings.selectedChannelTitle,
+                                                folders = folders,
+                                                isDarkTheme = isDarkTheme,
+                                                onActiveFileChanged = { activeViewerId = it },
+                                                onPageFocused = viewModel::onViewerPageFocused,
+                                                onBack = { navController.popBackStack() },
+                                                onPrepareFileForViewing = viewModel::downloadFileForPlayback,
+                                            onOpenCloudTarget = viewModel::openFileFromTelegramCloud,
+                                            onPrepareVideoStreamTarget = viewModel::prepareVideoStreamTarget,
+                                            onCreateTdLibStreamFactory = viewModel::createTdLibStreamFactory,
+                                            onOpenCloudPdfProxy = viewModel::openCloudPdfProxy,
+                                            onReleaseTempViewCache = { id -> viewModel.releaseTemporaryViewCache(id) },
+                                            onReleaseCloudViewCache = viewModel::releaseTemporaryViewCache,
+                                            onCancelDownload = viewModel::cancelActiveDownload,
+                                            onToggleOffline = viewModel::toggleOfflinePin,
+                                            onRemoveLocalCopy = viewModel::removeLocalCopyOnly,
+                                            onToggleFavorite = viewModel::toggleFavorite,
+                                            onRename = viewModel::renameFile,
+                                            onShareFileIntent = viewModel::openOrShareFile,
+                                            onSaveToDevice = viewModel::saveFileToDeviceUri,
+                                            onRequestShareLink = viewModel::getShareLink,
+                                            onUploadNewVersion = viewModel::uploadNewFileVersion,
+                                            onRestoreVersion = viewModel::restoreFileVersion,
+                                            onEnrichMetadata = viewModel::enrichFileMetadata,
+                                            onMoveToVault = { id, lock -> viewModel.moveFilesToVault(listOf(id), lock) },
+                                            onDelete = { id -> viewModel.deleteFiles(listOf(id)) },
+                                            onPermanentDelete = { id -> viewModel.permanentlyDeleteFiles(listOf(id)) },
+                                            audioPlaybackState = activePlaybackState,
+                                            onPlayAudioTrack = viewModel::playAudioTrack,
+                                            onToggleAudioPlayPause = viewModel::toggleAudioPlayPause,
+                                            onSeekAudio = viewModel::seekAudioTo,
+                                            onSeekAudioBy = viewModel::seekAudioBy,
+                                            onNextAudio = viewModel::seekToNextAudio,
+                                            onPrevAudio = viewModel::seekToPreviousAudio,
+                                            onToggleAudioShuffle = viewModel::toggleAudioShuffle,
+                                            onCycleAudioRepeat = viewModel::cycleAudioRepeatMode,
+                                            onSelectAudioSpeed = viewModel::setAudioPlaybackSpeed,
+                                            onSelectAudioSleepTimer = viewModel::setAudioSleepTimer,
+                                            onOpenMusicPlayer = if (file?.isVaultLocked != true && scopeEnum != ViewerScope.VAULT) {
+                                                {
+                                                    navController.navigate(MusicPlayerRoute(openNowPlaying = true)) {
+                                                        launchSingleTop = true
+                                                    }
+                                                }
+                                            } else null,
+                                            extractMusicGlowColors = viewModel::extractMusicGlowColors,
+                                            onOpenExternal = viewModel::openFileExternally
+                                        )
+                                    }
+                                }
+                                } else {
+                                    MediaViewerScreen(
+                                        initialTargetId = route.internalId,
+                                        file = file,
+                                        files = scopedFiles,
+                                        versions = versions,
+                                        downloadProgress = downloadProgress,
+                                        channelTitle = settings.selectedChannelTitle,
+                                        folders = folders,
+                                        isDarkTheme = isDarkTheme,
+                                        onActiveFileChanged = { activeViewerId = it },
+                                        onPageFocused = viewModel::onViewerPageFocused,
+                                        onBack = { navController.popBackStack() },
+                                        onPrepareFileForViewing = viewModel::downloadFileForPlayback,
+                                        onOpenCloudTarget = viewModel::openFileFromTelegramCloud,
+                                        onPrepareVideoStreamTarget = viewModel::prepareVideoStreamTarget,
+                                        onCreateTdLibStreamFactory = viewModel::createTdLibStreamFactory,
+                                        onOpenCloudPdfProxy = viewModel::openCloudPdfProxy,
+                                        onReleaseTempViewCache = { id -> viewModel.releaseTemporaryViewCache(id) },
+                                        onReleaseCloudViewCache = viewModel::releaseTemporaryViewCache,
+                                        onCancelDownload = viewModel::cancelActiveDownload,
+                                        onToggleOffline = viewModel::toggleOfflinePin,
+                                        onRemoveLocalCopy = viewModel::removeLocalCopyOnly,
+                                        onToggleFavorite = viewModel::toggleFavorite,
+                                        onRename = viewModel::renameFile,
+                                        onShareFileIntent = viewModel::openOrShareFile,
+                                        onSaveToDevice = viewModel::saveFileToDeviceUri,
+                                        onRequestShareLink = viewModel::getShareLink,
+                                        onUploadNewVersion = viewModel::uploadNewFileVersion,
+                                        onRestoreVersion = viewModel::restoreFileVersion,
+                                        onEnrichMetadata = viewModel::enrichFileMetadata,
+                                        onMoveToVault = { id, lock -> viewModel.moveFilesToVault(listOf(id), lock) },
+                                        onDelete = { id -> viewModel.deleteFiles(listOf(id)) },
+                                        onPermanentDelete = { id -> viewModel.permanentlyDeleteFiles(listOf(id)) },
+                                        audioPlaybackState = activePlaybackState,
+                                        onPlayAudioTrack = viewModel::playAudioTrack,
+                                        onToggleAudioPlayPause = viewModel::toggleAudioPlayPause,
+                                        onSeekAudio = viewModel::seekAudioTo,
+                                        onSeekAudioBy = viewModel::seekAudioBy,
+                                        onNextAudio = viewModel::seekToNextAudio,
+                                        onPrevAudio = viewModel::seekToPreviousAudio,
+                                        onToggleAudioShuffle = viewModel::toggleAudioShuffle,
+                                        onCycleAudioRepeat = viewModel::cycleAudioRepeatMode,
+                                        onSelectAudioSpeed = viewModel::setAudioPlaybackSpeed,
+                                        onSelectAudioSleepTimer = viewModel::setAudioSleepTimer,
+                                        onOpenMusicPlayer = if (file?.isVaultLocked != true && scopeEnum != ViewerScope.VAULT) {
+                                            {
+                                                navController.navigate(MusicPlayerRoute(openNowPlaying = true)) {
+                                                    launchSingleTop = true
+                                                }
+                                            }
+                                        } else null,
+                                        extractMusicGlowColors = viewModel::extractMusicGlowColors,
+                                        onOpenExternal = viewModel::openFileExternally
+                                    )
+                                }
+                            }
+
+                            composable<DeviceMediaViewerRoute>(
+                                enterTransition = {
+                                    if (!animationsEnabled) EnterTransition.None
+                                    else fadeIn(tween(TeleVaultMotion.FolderFadeMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                exitTransition = {
+                                    if (!animationsEnabled) ExitTransition.None
+                                    else fadeOut(tween(TeleVaultMotion.TabCrossfadeMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                popEnterTransition = {
+                                    if (!animationsEnabled) EnterTransition.None
+                                    else fadeIn(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing))
+                                },
+                                popExitTransition = {
+                                    if (!animationsEnabled) ExitTransition.None
+                                    else fadeOut(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing))
+                                }
+                            ) { entry ->
+                                val route = entry.toRoute<DeviceMediaViewerRoute>()
+                                val allDeviceItems by viewModel.deviceMediaItems.collectAsStateWithLifecycle()
+                                val allDevicePhotos by viewModel.devicePhotos.collectAsStateWithLifecycle()
+                                val unifiedItems by viewModel.unifiedGalleryItems.collectAsStateWithLifecycle()
+                                val allUnifiedPhotos by viewModel.allPhotos.collectAsStateWithLifecycle()
+                                val roomMediaItems by viewModel.mediaItems.collectAsStateWithLifecycle()
+                                val backedUpDeviceKeys by viewModel.backedUpDeviceKeys.collectAsStateWithLifecycle()
+                                val isVideoRouteKey = remember(route.uniqueKey) {
+                                    route.uniqueKey.startsWith("vid_")
+                                }
+
+                                val scopedDeviceItems = remember(allDeviceItems, allDevicePhotos, route.bucketName, isVideoRouteKey) {
+                                    val base = if (isVideoRouteKey) allDeviceItems else allDevicePhotos
+                                    val bucket = route.bucketName
+                                    if (bucket.isNullOrBlank()) base
+                                    else base.filter { it.bucketName.equals(bucket, ignoreCase = true) }
+                                }
+                                val scopedUnifiedPhotos = remember(allUnifiedPhotos, route.bucketName) {
+                                    com.example.gallery.PhotoRepository.photosForBucket(allUnifiedPhotos, route.bucketName)
+                                }
+                                val scopedUnifiedVideos = remember(unifiedItems, route.bucketName) {
+                                    val bucket = route.bucketName
+                                    val vids = unifiedItems.filter { it.isVideo }
+                                    if (bucket.isNullOrBlank()) vids
+                                    else vids.filter { com.example.gallery.PhotoRepository.matchesAlbumBucket(it, bucket) }
+                                }
+                                val roomById = remember(roomMediaItems) { roomMediaItems.associateBy { it.id } }
+                                val mappedPhotoMedia = remember(scopedUnifiedPhotos, roomById) {
+                                    UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedPhotos, roomById)
+                                }
+                                val mappedVideoMedia = remember(scopedUnifiedVideos, roomById) {
+                                    UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedVideos, roomById)
+                                }
+                                val targetItem = remember(mappedPhotoMedia, mappedVideoMedia, route.uniqueKey, isVideoRouteKey) {
+                                    val primaryList = if (isVideoRouteKey) mappedVideoMedia else mappedPhotoMedia
+                                    val secondaryList = if (isVideoRouteKey) mappedPhotoMedia else mappedVideoMedia
+                                    val findMatch: (List<com.example.database.MediaItemEntity>) -> com.example.database.MediaItemEntity? = { list ->
+                                        list.find {
+                                            it.deviceUniqueKey == route.uniqueKey ||
+                                                it.id == route.uniqueKey ||
+                                                it.id == "local_${route.uniqueKey}"
+                                        }
+                                    }
+                                    findMatch(primaryList) ?: findMatch(secondaryList)
+                                }
+
+                                if (targetItem != null) {
+                                    val activeUnified = if (targetItem.isVideo) scopedUnifiedVideos else scopedUnifiedPhotos
+                                    val devMap = remember(activeUnified, scopedDeviceItems) {
+                                        val m = LinkedHashMap<String, com.example.gallery.DeviceMediaItem>(scopedDeviceItems.size)
+                                        for (d in scopedDeviceItems) m[d.uniqueKey] = d
+                                        for (u in activeUnified) u.deviceItem?.let { m[it.uniqueKey] = it }
+                                        m
+                                    }
+                                    val cloudMap = remember(activeUnified) {
+                                        activeUnified.mapNotNull { u -> u.cloudFile?.let { it.internalId to it } }.toMap()
+                                    }
+                                    if (targetItem.isVideo) {
+                                        val cloudId = targetItem.cloudInternalId
+                                        val localUri = targetItem.localUri
+                                        LaunchedEffect(targetItem.id) {
+                                            if (!cloudId.isNullOrBlank()) {
+                                                PlayerActivity.launchCloudVideo(
+                                                    context = appContext,
+                                                    internalId = cloudId,
+                                                    title = targetItem.displayName,
+                                                    mimeType = targetItem.mimeType
+                                                )
+                                            } else if (!localUri.isNullOrBlank()) {
+                                                PlayerActivity.launchLocalVideo(
+                                                    context = appContext,
+                                                    uriString = localUri,
+                                                    title = targetItem.displayName,
+                                                    mimeType = targetItem.mimeType
+                                                )
+                                            }
+                                            navController.popBackStack()
+                                        }
+                                    } else {
+                                        TeleVaultPhotoViewerRouteHost(
+                                            viewModel = viewModel,
+                                            photos = mappedPhotoMedia,
+                                            initialMediaId = targetItem.id,
+                                            deviceItemsByKey = devMap,
+                                            cloudFilesById = cloudMap,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                } else {
+                                    DeviceMediaViewerScreen(
+                                        initialUniqueKey = route.uniqueKey,
+                                        items = if (isVideoRouteKey) scopedDeviceItems else scopedDeviceItems.filterNot { it.isVideo },
+                                        backedUpUniqueKeys = backedUpDeviceKeys,
+                                        onVerifyOrRecoverDeviceItem = viewModel::verifyOrRecoverDeviceItem,
+                                        onBack = { navController.popBackStack() },
+                                        onUploadToCloud = { uris -> viewModel.uploadUris(uris) },
+                                        onShareItem = { item -> viewModel.shareDeviceMediaUris(listOf(item)) },
+                                        onMediaDeleted = viewModel::refreshDeviceGallery,
+                                        onNotifyUser = viewModel::emitGalleryMessage
+                                    )
+                                }
+                            }
+
+                            composable<SearchRoute> {
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                SmartSearchScreen(
+                                    allFiles = allFiles,
+                                    folders = folders,
+                                    onBack = { navController.popBackStack() },
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onEnrichFile = viewModel::enrichFileMetadata,
+                                    onDownloadFile = { id -> viewModel.downloadFile(id, true) },
+                                    onShareMultiple = viewModel::shareMultipleFiles,
+                                    onDeleteFiles = viewModel::moveToRecycleBin,
+                                    onRequestThumb = viewModel::ensureThumbnail
+                                )
+                            }
+
+                            composable<TransfersRoute> {
+                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                                val transferRecords by viewModel.transferRecords.collectAsStateWithLifecycle()
+                                TransfersQueueScreen(
+                                    pendingUploads = pendingUploads,
+                                    transferRecords = transferRecords,
+                                    isDarkTheme = isDarkTheme,
+                                    onBack = { navController.popBackStack() },
+                                    onPauseTransfer = viewModel::pauseTransfer,
+                                    onResumeTransfer = viewModel::resumeTransfer,
+                                    onCancelTransfer = viewModel::cancelTransfer,
+                                    onRetryTransfer = viewModel::retryTransfer,
+                                    onPauseAll = viewModel::pauseAllTransfers,
+                                    onResumeAll = viewModel::resumeAllTransfers,
+                                    onDeleteSelected = viewModel::deleteSelectedTransfers,
+                                    onRedownloadSelected = viewModel::redownloadSelectedTransfers
+                                )
+                            }
+
+                            composable<PrivateVaultRoute> {
+                                val vaultFiles by viewModel.vaultFiles.collectAsStateWithLifecycle()
+                                val hasVaultPin by viewModel.hasVaultPin.collectAsStateWithLifecycle()
+                                val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
+                                PrivateVaultScreen(
+                                    settings = settings,
+                                    vaultFiles = vaultFiles,
+                                    hasVaultPin = hasVaultPin,
+                                    isUnlocked = isVaultUnlocked,
+                                    onBack = {
+                                        if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
+                                    },
+                                    onSetupPin = viewModel::setupOrUpdateVaultPin,
+                                    onVerifyPin = viewModel::unlockVaultWithPin,
+                                    onBiometricUnlocked = viewModel::unlockVaultWithBiometricSuccess,
+                                    onLockVault = { viewModel.lockVault(silent = false) },
+                                    onSetBiometricEnabled = viewModel::setVaultBiometricEnabled,
+                                    onSetEncryptUploads = viewModel::setVaultEncryptUploads,
+                                    onSetAutoLockSeconds = viewModel::setVaultAutoLockSeconds,
+                                    onExportRecoveryKey = viewModel::exportVaultRecoveryKey,
+                                    onImportRecoveryKey = viewModel::importVaultRecoveryKey,
+                                    onUploadToVault = { uris -> viewModel.uploadUris(uris, isVaultLocked = true) },
+                                    onRemoveFromVault = { id -> viewModel.moveFilesToVault(listOf(id), false) },
+                                    onMoveToRecycleBin = { id -> viewModel.deleteFiles(listOf(id)) },
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.VAULT) }
+                                )
+                            }
+
+                            composable<DuplicatesRoute> {
+                                val cloudDuplicateState by viewModel.cloudDuplicateScanState.collectAsStateWithLifecycle()
+                                val allCloudFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                CloudDuplicatesScreen(
+                                    scanState = cloudDuplicateState,
+                                    cloudFiles = allCloudFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onStartScan = viewModel::startCloudDuplicateScan,
+                                    onPauseScan = viewModel::pauseCloudDuplicateScan,
+                                    onResumeScan = viewModel::resumeCloudDuplicateScan,
+                                    onCancelScan = viewModel::cancelCloudDuplicateScan,
+                                    onToggleWifiOnly = viewModel::setCloudDuplicateWifiOnly,
+                                    onToggleSelect = viewModel::toggleCloudDuplicateSelection,
+                                    onSelectExactExtras = viewModel::selectAllExactCloudDuplicateExtras,
+                                    onClearSelection = viewModel::clearCloudDuplicateSelection,
+                                    onConfirmDelete = viewModel::deleteSelectedCloudDuplicates,
+                                    onDismissDeleteSummary = viewModel::dismissCloudDuplicateDeleteSummary,
+                                    onOpenCloudFile = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onRequestCloudThumb = viewModel::ensureThumbnail
+                                )
+                            }
+
+                            composable<RecycleBinRoute> {
+                                val deletedFiles by viewModel.deletedFiles.collectAsStateWithLifecycle()
+                                RecycleBinScreen(
+                                    deletedFiles = deletedFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onRestoreFiles = viewModel::restoreFromRecycleBin,
+                                    onPermanentDelete = viewModel::permanentlyDeleteFiles,
+                                    onEmptyBin = viewModel::emptyRecycleBin,
+                                    onRequestCloudThumb = viewModel::ensureThumbnail
+                                )
+                            }
+
+                            composable<AnalyticsRoute> {
+                                val analyticsSummary by viewModel.analyticsSummary.collectAsStateWithLifecycle()
+                                LaunchedEffect(Unit) {
+                                    viewModel.refreshCacheSize(force = true)
+                                }
+                                AnalyticsScreen(
+                                    summary = analyticsSummary,
+                                    onBack = { navController.popBackStack() },
+                                    onOpenDuplicates = { navController.navigate(DuplicatesRoute) },
+                                    onClearCache = viewModel::clearNonPinnedCache,
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) }
+                                )
+                            }
+
+                            composable<DocumentScannerRoute> {
+                                val scannedPages by viewModel.scannedPages.collectAsStateWithLifecycle()
+                                val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val isScannerBusy by viewModel.isScannerBusy.collectAsStateWithLifecycle()
+                                DocumentScannerScreen(
+                                    scannedPages = scannedPages,
+                                    folders = folders,
+                                    isBusy = isScannerBusy,
+                                    onBack = { navController.popBackStack() },
+                                    onCreateCaptureTarget = viewModel::createScanCaptureTargetFile,
+                                    onCameraCaptured = viewModel::onCameraScanCaptured,
+                                    onAddGalleryImages = viewModel::addGalleryImagesToScan,
+                                    onUpdatePage = viewModel::updateScanPage,
+                                    onRemovePage = viewModel::removeScanPage,
+                                    onExportPdf = viewModel::exportAndUploadScannedPdf
+                                )
+                            }
+
+                            composable<OfflineManagerRoute> {
+                                val offlinePinnedFiles by viewModel.offlinePinnedFiles.collectAsStateWithLifecycle()
+                                OfflineManagerScreen(
+                                    offlineFiles = offlinePinnedFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onRemoveLocalCopyOnly = viewModel::removeLocalCopyOnly
+                                )
+                            }
+
+                            composable<MusicPlayerRoute> { entry ->
+                                val musicRoute = entry.toRoute<MusicPlayerRoute>()
+                                val playbackState by viewModel.audioPlaybackState.collectAsStateWithLifecycle()
+                                val allFiles: List<CloudFileEntity> by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val musicFiles: List<CloudFileEntity> = remember(allFiles) {
+                                    CloudFileClassifier.partitionOthersSection(allFiles).musicFiles
+                                }
+                                val musicMetaKey = remember(musicFiles) {
+                                    musicFiles.fold(0) { acc, f ->
+                                        31 * acc + "${f.internalId}|${f.localCachedPath}|${f.thumbnailLocalPath}".hashCode()
+                                    }
+                                }
+                                LaunchedEffect(musicMetaKey) {
+                                    if (musicFiles.isNotEmpty()) {
+                                        viewModel.prefetchAudioMetadata(musicFiles)
+                                        musicFiles.forEach { file ->
+                                            if (file.thumbnailLocalPath.isNullOrBlank() && file.thumbnailFileId != null) {
+                                                viewModel.ensureThumbnail(file)
+                                            }
+                                        }
+                                    }
+                                }
+                                RestoredMusicPlayerScreen(
+                                    playbackState = playbackState,
+                                    isDarkTheme = isDarkTheme,
+                                    onBack = { navController.popBackStack() },
+                                    onToggleTheme = {
+                                        viewModel.setThemePreference(
+                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
+                                        )
+                                    },
+                                    onPlayTrack = viewModel::playMusicTrack,
+                                    onTogglePlayPause = viewModel::toggleAudioPlayPause,
+                                    onSeekTo = viewModel::seekAudioTo,
+                                    onNext = viewModel::seekToNextAudio,
+                                    onPrevious = viewModel::seekToPreviousAudio,
+                                    onToggleShuffle = viewModel::toggleAudioShuffle,
+                                    onCycleRepeat = viewModel::cycleAudioRepeatMode,
+                                    onToggleFavorite = viewModel::toggleMusicFavorite,
+                                    onAddSongsFromUri = viewModel::addLocalMusicUris,
+                                    onShareTrack = viewModel::shareMusicTrack,
+                                    onKeepOffline = viewModel::toggleMusicKeepOffline,
+                                    onRemoveFromPlayer = viewModel::removeMusicTrackFromPlayer,
+                                    onDismissBanner = viewModel::clearAudioStatusBanner,
+                                    onSetQueueAndPlay = viewModel::setMusicQueueAndPlay,
+                                    onSelectSortMode = viewModel::setMusicLibrarySortMode,
+                                    onToggleFavoritesOnly = viewModel::toggleMusicFavoritesOnlyFilter,
+                                    onPickAiSong = viewModel::pickAiRecommendedSong,
+                                    onToggleAiOnlineMode = viewModel::setMusicAiOnlineModeEnabled,
+                                    onDismissAiReason = viewModel::dismissMusicAiPickReason,
+                                    onSetEqualizerEnabled = viewModel::setMusicEqualizerEnabled,
+                                    onSelectEqualizerPreset = viewModel::selectMusicEqualizerPreset,
+                                    onSetEqualizerBandLevel = viewModel::setMusicEqualizerBandLevel,
+                                    initialShowNowPlaying = musicRoute.openNowPlaying,
+                                    onDownloadTrack = { id -> viewModel.downloadMusicTracks(listOf(id)) },
+                                    onDownloadTracks = viewModel::downloadMusicTracks,
+                                    onDeleteTracks = viewModel::deleteMusicTracksBulk
+                                )
+                            }
+
+                            composable<CloudCategoryRoute> { entry ->
+                                val route = entry.toRoute<CloudCategoryRoute>()
+                                val category = remember(route.categoryName) {
+                                    runCatching { HomeStorageCategory.valueOf(route.categoryName) }
+                                        .getOrDefault(HomeStorageCategory.PHOTOS)
+                                }
+                                val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
+                                CloudCategoryFilesScreen(
+                                    category = category,
+                                    allFiles = allFiles,
+                                    onBack = { navController.popBackStack() },
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onDownloadFile = { id -> viewModel.downloadFile(id, true) },
+                                    onShareFile = { file -> shareTargetFile = file },
+                                    onShareMultiple = viewModel::shareMultipleFiles,
+                                    onDeleteFiles = viewModel::moveToRecycleBin,
+                                    onRequestThumb = viewModel::ensureThumbnail
+                                )
+                            }
+                        }
+
+                        if (showUploadSheet) {
+                            val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                            val transferRecords by viewModel.transferRecords.collectAsStateWithLifecycle()
+                            UploadQueueBottomSheet(
+                                pendingUploads = pendingUploads,
+                                transferRecords = transferRecords,
+                                onPickPhotosOrVideos = { uris -> viewModel.uploadUris(uris) },
+                                onPickAnyFiles = { uris -> viewModel.uploadUris(uris) },
+                                onPickFolder = { uri -> viewModel.uploadFolderTree(uri) },
+                                onRetryUpload = viewModel::retryUpload,
+                                onCancelUpload = viewModel::cancelUpload,
+                                onDismiss = { showUploadSheet = false }
+                            )
+                        }
+
+                        shareTargetFile?.let { target ->
+                            ShareOptionsBottomSheet(
+                                file = target,
+                                onRequestShareLink = viewModel::getShareLink,
+                                onShareFileIntent = viewModel::openOrShareFile,
+                                onDismiss = { shareTargetFile = null }
+                            )
+                        }
+
+                        val dupPrompt by viewModel.duplicateUploadPrompt.collectAsStateWithLifecycle()
+                        dupPrompt?.let { prompt ->
+                            val colors = TeleVaultTheme.colors
+                            NeuDialog(
+                                onDismissRequest = viewModel::dismissDuplicateUploadPrompt,
+                                title = "Already in cloud"
+                            ) {
+                                Text(
+                                    text = if (prompt.skippedCount > 1) {
+                                        "${prompt.skippedCount} duplicate files skipped. \"${prompt.fileName}\" already exists in your cloud."
+                                    } else {
+                                        "\"${prompt.fileName}\" is already uploaded to your cloud."
+                                    },
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontSize = 13.5.sp,
+                                    color = colors.mutedText
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    NeuPillButton(
+                                        onClick = viewModel::dismissDuplicateUploadPrompt,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("duplicate_prompt_dismiss_button")
+                                    ) {
+                                        Text("Dismiss", fontFamily = RobotoBoldFontFamily, color = colors.text)
+                                    }
+                                    val existingId = prompt.existingFileId
+                                    if (existingId != null) {
+                                        NeuPillButton(
+                                            onClick = {
+                                                viewModel.dismissDuplicateUploadPrompt()
+                                                openMediaViewer(existingId, ViewerScope.DRIVE)
+                                            },
+                                            isAccent = true,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("duplicate_prompt_view_existing_button")
+                                        ) {
+                                            Text("View existing", fontFamily = RobotoBoldFontFamily, color = colors.onAccent)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val backStackEntry by navController.currentBackStackEntryAsState()
+                        val currentDestination = backStackEntry?.destination
+                        val isHiddenMiniPlayerRoute = currentDestination?.let { dest ->
+                            dest.hasRoute<MusicPlayerRoute>() ||
+                                dest.hasRoute<PrivateVaultRoute>() ||
+                                dest.hasRoute<DocumentScannerRoute>() ||
+                                dest.hasRoute<MediaViewerRoute>() ||
+                                dest.hasRoute<DeviceMediaViewerRoute>()
+                        } ?: false
+                        val miniPlayerBottomClearance = when {
+                            currentDestination?.hasRoute<HomeRoute>() == true && isHomeBottomNavVisible -> 96.dp
+                            currentDestination?.hasRoute<FilesRoute>() == true -> 96.dp
+                            else -> 16.dp
+                        }
+                        GlobalFloatingMiniPlayerHost(
+                            viewModel = viewModel,
+                            isHiddenRoute = isHiddenMiniPlayerRoute,
+                            bottomClearance = miniPlayerBottomClearance,
+                            onOpenNowPlaying = {
+                                navController.navigate(MusicPlayerRoute(openNowPlaying = true)) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
+                val authFormError by viewModel.authFormError.collectAsStateWithLifecycle()
+                TelegramAuthScreen(
+                    authState = currentAuth,
+                    isBusy = isAuthBusy,
+                    formError = authFormError,
+                    onSaveApiCredentials = viewModel::saveApiCredentials,
+                    onSubmitPhone = viewModel::submitPhoneNumber,
+                    onSubmitCode = viewModel::submitVerificationCode,
+                    onResendCode = viewModel::resendCode,
+                    onSubmitPassword = viewModel::submitTwoFactorPassword
+                )
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 96.dp)
+        )
+    }
+}
+
+@Composable
+private fun GlobalFloatingMiniPlayerHost(
+    viewModel: VaultViewModel,
+    isHiddenRoute: Boolean,
+    bottomClearance: androidx.compose.ui.unit.Dp,
+    onOpenNowPlaying: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val playbackState by viewModel.audioPlaybackState.collectAsStateWithLifecycle()
+    val tracker = remember { MiniPlayerVisibilityTracker() }
+    var revision by remember { mutableStateOf(0) }
+    val activeTrackId = playbackState.activeMusicTrack?.id ?: playbackState.activeTrack?.internalId
+
+    LaunchedEffect(playbackState.isPlaying, activeTrackId) {
+        tracker.onPlaybackUpdated(
+            isPlaying = playbackState.isPlaying,
+            activeTrackId = activeTrackId
+        )
+        revision++
+    }
+
+    val isVisible = remember(revision, playbackState.isPlaying, playbackState.hasActiveTrack, isHiddenRoute) {
+        tracker.shouldShow(
+            isPlaying = playbackState.isPlaying,
+            hasActiveTrack = playbackState.hasActiveTrack,
+            isHiddenRoute = isHiddenRoute
+        )
+    }
+
+    FloatingMusicMiniPlayerBar(
+        playbackState = playbackState,
+        visible = isVisible,
+        bottomClearance = bottomClearance,
+        onOpenNowPlaying = onOpenNowPlaying,
+        onTogglePlayPause = viewModel::toggleAudioPlayPause,
+        onDismiss = {
+            tracker.dismiss()
+            revision++
+        },
+        modifier = modifier
+    )
+}

@@ -1,0 +1,264 @@
+package com.example.gallery
+
+import android.content.Context
+import android.net.Uri
+import coil.annotation.ExperimentalCoilApi
+import coil.imageLoader
+import coil.memory.MemoryCache
+import coil.request.CachePolicy
+import coil.request.Disposable
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+
+/**
+ * Shared sizing, request-building, background preloading, and memory-eviction helpers
+ * for full-screen photo viewers so preloaded and visible pages share identical cache keys
+ * and heavy full-screen bitmaps are released immediately once scrolled out of range.
+ */
+object ViewerImageCacheHelper {
+
+    private val inFlightPreloadKeys = ConcurrentHashMap.newKeySet<String>()
+
+    fun hasViewerBitmapInMemory(context: Context, fullCacheKey: String): Boolean {
+        if (fullCacheKey.isBlank()) return false
+        val memCache = context.imageLoader.memoryCache ?: return false
+        val hwHit = memCache[MemoryCache.Key(fullCacheKey)]?.bitmap?.takeIf { !it.isRecycled }
+        if (hwHit != null) return true
+        val swHit = memCache[MemoryCache.Key("${fullCacheKey}_sw")]?.bitmap?.takeIf { !it.isRecycled }
+        return swHit != null
+    }
+
+    fun computeViewerTargetPx(containerWidthPx: Int, containerHeightPx: Int): Int {
+        val raw = max(containerWidthPx, containerHeightPx).coerceAtLeast(1080)
+        // 1.5x display max side (bucketed to 64px, capped at 2400px) keeps photos sharp
+        // during zoom while capping bitmap RAM and respecting OpenGL texture limits.
+        val scaled = ((raw * 3) / 2).coerceIn(1440, 2400)
+        return ((scaled + 31) / 64) * 64
+    }
+
+    fun buildViewerCacheKey(baseKey: String, targetPx: Int): String = "${baseKey}_v$targetPx"
+
+    /**
+     * Canonical base cache key shared between [preloadDevicePhoto] and DeviceMediaViewerScreen
+     * so preloaded images hit the exact same Coil memory cache entry on first display.
+     */
+    fun buildDeviceViewerBaseKey(
+        item: DeviceMediaItem,
+        uriString: String = item.contentUriString,
+        retryNonce: Int = 0
+    ): String {
+        val vol = item.volumeName?.takeIf { it.isNotBlank() } ?: "default"
+        val base = "dev_photo_${item.uniqueKey}_${vol}_${item.dateModifiedSec}_${item.sizeBytes}_${uriString.hashCode()}"
+        return if (retryNonce > 0) "${base}_r$retryNonce" else base
+    }
+
+    /**
+     * Fallback readability check used only when a viewer caller does not inject
+     * [MediaStoreUriResolver] verification (e.g., standalone previews or tests).
+     */
+    fun isLocalUriReadableQuick(context: Context, uriString: String?): Boolean {
+        val raw = uriString?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val parsed = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
+        if (parsed.scheme.equals("file", ignoreCase = true)) {
+            val path = parsed.path ?: return false
+            val file = File(path)
+            return file.exists() && file.length() > 0L
+        }
+        if (parsed.scheme.equals("content", ignoreCase = true)) {
+            val afdOk = runCatching {
+                context.contentResolver.openAssetFileDescriptor(parsed, "r")?.use { afd ->
+                    when {
+                        afd.length > 0L -> true
+                        afd.length < 0L -> java.io.FileInputStream(afd.fileDescriptor).read() != -1
+                        else -> false
+                    }
+                }
+            }.getOrNull()
+            if (afdOk == true) return true
+            return runCatching {
+                context.contentResolver.openInputStream(parsed)?.use { it.read() != -1 } ?: false
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    fun buildViewerPhotoRequest(
+        context: Context,
+        data: Any,
+        cacheKey: String,
+        targetPx: Int,
+        disableDiskCache: Boolean,
+        allowHardware: Boolean = true
+    ): ImageRequest {
+        val isVolatileLocalPayload = data is Uri ||
+            data is ByteArray ||
+            (data is String && (
+                data.startsWith("content://", ignoreCase = true) ||
+                    data.startsWith("file://", ignoreCase = true) ||
+                    data.startsWith("/")
+                ))
+        val effectiveDisableDiskCache = disableDiskCache || isVolatileLocalPayload
+        return ImageRequest.Builder(context)
+            .data(data)
+            .size(targetPx, targetPx)
+            .scale(Scale.FIT)
+            .precision(Precision.INEXACT)
+            .allowHardware(allowHardware)
+            .allowRgb565(false)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(if (effectiveDisableDiskCache) CachePolicy.DISABLED else CachePolicy.ENABLED)
+            .crossfade(false)
+            .placeholder(null)
+            .error(null)
+            .build()
+    }
+
+    fun preloadDevicePhoto(
+        context: Context,
+        item: DeviceMediaItem,
+        targetPx: Int,
+        resolvedUriString: String = item.contentUriString
+    ): Disposable? {
+        if (item.isVideo) return null
+        val baseKey = buildDeviceViewerBaseKey(item, uriString = resolvedUriString, retryNonce = 0)
+        val fullKey = buildViewerCacheKey(baseKey, targetPx)
+        if (hasViewerBitmapInMemory(context, fullKey)) return null
+        if (!inFlightPreloadKeys.add(fullKey)) return null
+        val targetUri = runCatching { Uri.parse(resolvedUriString) }.getOrNull() ?: run {
+            inFlightPreloadKeys.remove(fullKey)
+            return null
+        }
+        val req = buildViewerPhotoRequest(
+            context = context,
+            data = targetUri,
+            cacheKey = fullKey,
+            targetPx = targetPx,
+            disableDiskCache = true
+        ).newBuilder()
+            .listener(
+                onSuccess = { _, _ -> inFlightPreloadKeys.remove(fullKey) },
+                onError = { _, _ -> inFlightPreloadKeys.remove(fullKey) },
+                onCancel = { inFlightPreloadKeys.remove(fullKey) }
+            )
+            .build()
+        return runCatching { context.imageLoader.enqueue(req) }.getOrElse {
+            inFlightPreloadKeys.remove(fullKey)
+            null
+        }
+    }
+
+    fun preloadLocalOrBytePhoto(
+        context: Context,
+        imageFile: File? = null,
+        imageBytes: ByteArray? = null,
+        imageUri: Uri? = null,
+        baseCacheKey: String,
+        targetPx: Int,
+        disableDiskCache: Boolean
+    ): Disposable? {
+        val payload: Any = imageBytes ?: imageFile ?: imageUri ?: return null
+        val fullKey = buildViewerCacheKey(baseCacheKey, targetPx)
+        if (hasViewerBitmapInMemory(context, fullKey)) return null
+        if (!inFlightPreloadKeys.add(fullKey)) return null
+        val req = buildViewerPhotoRequest(
+            context = context,
+            data = payload,
+            cacheKey = fullKey,
+            targetPx = targetPx,
+            disableDiskCache = disableDiskCache
+        ).newBuilder()
+            .listener(
+                onSuccess = { _, _ -> inFlightPreloadKeys.remove(fullKey) },
+                onError = { _, _ -> inFlightPreloadKeys.remove(fullKey) },
+                onCancel = { inFlightPreloadKeys.remove(fullKey) }
+            )
+            .build()
+        return runCatching { context.imageLoader.enqueue(req) }.getOrElse {
+            inFlightPreloadKeys.remove(fullKey)
+            null
+        }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    fun evictViewerMemoryKey(context: Context, fullCacheKey: String) {
+        if (fullCacheKey.isBlank()) return
+        runCatching {
+            context.imageLoader.memoryCache?.remove(MemoryCache.Key(fullCacheKey))
+        }
+    }
+
+    fun evictViewerKeysForBaseKey(context: Context, baseCacheKey: String, targetPx: Int) {
+        if (baseCacheKey.isBlank()) return
+        val fullKey = buildViewerCacheKey(baseCacheKey, targetPx)
+        evictViewerMemoryKey(context, fullKey)
+        evictViewerMemoryKey(context, "${fullKey}_sw")
+        evictViewerMemoryKey(context, "${fullKey}_thumb")
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    fun resolveCachedThumbnailFileForItem(
+        context: Context,
+        deviceUniqueKey: String?,
+        sizeBytes: Long,
+        dateTakenMs: Long,
+        cloudThumbFile: File?,
+        dateModifiedSec: Long = -1L,
+        volumeName: String? = null
+    ): File? {
+        if (cloudThumbFile != null && cloudThumbFile.exists() && cloudThumbFile.length() > 0L) {
+            return cloudThumbFile
+        }
+        val unique = deviceUniqueKey?.takeIf { it.isNotBlank() } ?: return null
+        val diskCache = context.imageLoader.diskCache ?: return null
+        val effectiveDateSec = if (dateModifiedSec > 0L) {
+            dateModifiedSec
+        } else if (dateTakenMs > 100_000_000_000L) {
+            dateTakenMs / 1000L
+        } else {
+            dateTakenMs
+        }
+        return DeviceMediaThumbnailFetcher.resolveCachedThumbnailFile(
+            diskCache = diskCache,
+            uniqueKey = unique,
+            dateModifiedSec = effectiveDateSec,
+            sizeBytes = sizeBytes,
+            volumeName = volumeName
+        )
+    }
+
+    fun resolveCachedThumbnailBitmapForItem(
+        context: Context,
+        deviceUniqueKey: String?,
+        sizeBytes: Long,
+        dateModifiedSec: Long = -1L,
+        volumeName: String? = null
+    ): android.graphics.Bitmap? {
+        val unique = deviceUniqueKey?.takeIf { it.isNotBlank() } ?: return null
+        val memCache = context.imageLoader.memoryCache ?: return null
+        DeviceMediaThumbnailFetcher.getKnownDiskKey(
+            uniqueKey = unique,
+            dateModifiedSec = dateModifiedSec,
+            sizeBytes = sizeBytes,
+            volumeName = volumeName
+        )?.let { knownKey ->
+            memCache[MemoryCache.Key(knownKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        val normalizedVol = DeviceMediaThumbnailFetcher.normalizeVolume(volumeName)
+        val candidatePx = listOf(240, 280, 320, 360, 420)
+        for (px in candidatePx) {
+            val galleryKey = "device_gallery_${unique}_${normalizedVol}_${dateModifiedSec}_${sizeBytes}_$px"
+            memCache[MemoryCache.Key(galleryKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
+            val legacyGalleryKey = "device_gallery_${unique}_${dateModifiedSec}_${sizeBytes}_$px"
+            memCache[MemoryCache.Key(legacyGalleryKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
+            val thumbKey = "mediastore_thumb_${unique}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
+            memCache[MemoryCache.Key(thumbKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        return null
+    }
+}

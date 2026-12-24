@@ -1,0 +1,6 @@
+{
+  "name": "TeleVault",
+  "description": "Personal Telegram cloud storage powered by TDLib with photo timeline, file manager, background backup, and channel index recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

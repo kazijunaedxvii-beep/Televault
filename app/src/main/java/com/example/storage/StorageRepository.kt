@@ -1,0 +1,5084 @@
+package com.example.storage
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.Log
+import androidx.documentfile.provider.DocumentFile
+import androidx.exifinterface.media.ExifInterface
+import coil.imageLoader
+import com.example.core.prefs.AppSettingsRepository
+import com.example.core.security.KeystoreCryptoManager
+import com.example.core.util.CloudHiddenFilter
+import com.example.core.util.HashUtils
+import com.example.core.util.MediaIdentityUtils
+import com.example.database.BackupEventType
+import com.example.database.BackupFileStatus
+import com.example.database.BackupFolderDao
+import com.example.database.BackupHistoryDao
+import com.example.database.BackupHistoryEntity
+import com.example.database.BackupTrackedFileDao
+import com.example.database.CloudFileDao
+import com.example.database.CloudFileEntity
+import com.example.database.FileVersionDao
+import com.example.database.FileVersionEntity
+import com.example.database.PendingUploadDao
+import com.example.database.PendingUploadEntity
+import com.example.database.PhotoAlbumDao
+import com.example.database.PhotoAlbumEntity
+import com.example.database.SyncStatus
+import com.example.database.TransferDirection
+import com.example.database.TransferRecordDao
+import com.example.database.TransferRecordEntity
+import com.example.database.TransferStatus
+import com.example.database.VirtualFolderDao
+import com.example.database.VirtualFolderEntity
+import com.example.gallery.DefaultMediaComparator
+import com.example.gallery.MediaViewerMetadataHelper
+import com.example.search.ContentIndexer
+import com.example.telegram.ConnectionStatus
+import com.example.telegram.TdLibGateway
+import com.example.telegram.TdLibUpdateEvent
+import com.example.telegram.TelegramMessageRecord
+import com.example.viewer.DocumentParsers
+import com.example.viewer.DocumentViewerKind
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.inject.Inject
+import javax.inject.Singleton
+
+data class EnqueueResult(
+    val uploadedCount: Int,
+    val duplicateSkippedCount: Int,
+    val queuedIds: List<String>,
+    val existingDuplicateFileId: String? = null,
+    val existingDuplicateFileName: String? = null
+)
+
+data class EnqueueDownloadResult(
+    val queuedCount: Int,
+    val alreadyActiveCount: Int,
+    val skippedCount: Int
+)
+
+data class RestoreSummary(
+    val restoredCount: Int,
+    val verifiedCount: Int,
+    val failedCount: Int
+)
+
+sealed interface VideoPlayTarget {
+    data class LocalFile(val file: File, val isTemporaryUnpinned: Boolean) : VideoPlayTarget
+    data class CloudStream(
+        val fileId: Int,
+        val fileSize: Long,
+        val mimeType: String,
+        val fileName: String
+    ) : VideoPlayTarget
+}
+
+sealed interface CloudViewTarget {
+    val internalId: String
+    val tdLibFileId: Int?
+    val isOfflinePinned: Boolean
+
+    data class LocalFileTarget(
+        override val internalId: String,
+        override val tdLibFileId: Int?,
+        override val isOfflinePinned: Boolean,
+        val file: File,
+        val isEphemeralTemp: Boolean
+    ) : CloudViewTarget
+
+    data class CloudImageMemory(
+        override val internalId: String,
+        override val tdLibFileId: Int?,
+        override val isOfflinePinned: Boolean = false,
+        val bytes: ByteArray
+    ) : CloudViewTarget
+
+    data class CloudVideoStream(
+        override val internalId: String,
+        override val tdLibFileId: Int,
+        override val isOfflinePinned: Boolean = false,
+        val fileSize: Long,
+        val mimeType: String,
+        val fileName: String
+    ) : CloudViewTarget
+
+    data class CloudPdfStream(
+        override val internalId: String,
+        override val tdLibFileId: Int,
+        override val isOfflinePinned: Boolean = false,
+        val fileSize: Long,
+        val fileName: String
+    ) : CloudViewTarget
+}
+
+@Singleton
+class StorageRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val tdLibGateway: TdLibGateway,
+    private val cloudFileDao: CloudFileDao,
+    private val virtualFolderDao: VirtualFolderDao,
+    private val photoAlbumDao: PhotoAlbumDao,
+    private val pendingUploadDao: PendingUploadDao,
+    private val fileVersionDao: FileVersionDao,
+    private val transferRecordDao: TransferRecordDao,
+    private val backupFolderDao: BackupFolderDao,
+    private val backupTrackedFileDao: BackupTrackedFileDao,
+    private val backupHistoryDao: BackupHistoryDao,
+    private val settingsRepository: AppSettingsRepository,
+    private val cryptoManager: KeystoreCryptoManager,
+    private val contentIndexer: ContentIndexer,
+    private val tombstoneStore: DeletedMediaTombstoneStore
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val indexPublishMutex = Mutex()
+    private val uploadProcessingMutex = Mutex()
+    private val downloadProcessingMutex = Mutex()
+    private val promotionMutex = Mutex()
+
+    @Volatile
+    var attachedFingerprintDao: com.example.database.CloudFileFingerprintDao? = null
+    private val galleryExportPrefs by lazy {
+        context.getSharedPreferences("transfer_gallery_exports_v1", Context.MODE_PRIVATE)
+    }
+
+    // Ephemeral upload, decrypted vault & viewing temp caches in context.cacheDir
+    // Permanent pinned offline copies live separately in context.filesDir/vault_offline
+    private val uploadTempDir by lazy { File(context.cacheDir, "tdlib_upload_tmp").apply { mkdirs() } }
+    private val vaultDecryptedTempDir by lazy { File(context.cacheDir, "vault_decrypted_tmp").apply { mkdirs() } }
+    private val viewTempDir by lazy { File(context.cacheDir, "cloud_view_tmp").apply { mkdirs() } }
+    private val viewerImageCacheDir by lazy { File(context.cacheDir, "viewer_image_cache").apply { mkdirs() } }
+    private val legacyStagingDir by lazy { File(context.filesDir, "staged_uploads") }
+    private val legacyCacheDir by lazy { File(context.filesDir, "vault_cache") }
+    private val thumbDir by lazy {
+        File(context.filesDir, "vault_thumbs").apply {
+            mkdirs()
+            CloudHiddenFilter.ensureNoMediaFile(this)
+        }
+    }
+    private val offlineDir by lazy { File(context.filesDir, "vault_offline").apply { mkdirs() } }
+
+    private val _activeDownloadProgress = MutableStateFlow<Map<Int, Float>>(emptyMap())
+    val activeDownloadProgress: StateFlow<Map<Int, Float>> = _activeDownloadProgress.asStateFlow()
+
+    private val _activeUploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val activeUploadProgress: StateFlow<Map<String, Float>> = _activeUploadProgress.asStateFlow()
+
+    private val speedTracker = TransferSpeedTracker()
+    private val downloadFileIdToInternalId = ConcurrentHashMap<Int, String>()
+    private val downloadDbThrottleMs = ConcurrentHashMap<String, Long>()
+    private val trackedDownloadIds = ConcurrentHashMap.newKeySet<String>()
+    private val uploadFileIdToMeta = ConcurrentHashMap<Int, Pair<String, Long>>()
+    private val uploadDbThrottleMs = ConcurrentHashMap<String, Long>()
+    private val activeUploadIds = ConcurrentHashMap.newKeySet<String>()
+    private val pausedUploadIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightUploadHashes = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Result<File>>>()
+    private val inFlightViewerUniqueDownloads = ConcurrentHashMap<String, CompletableDeferred<Result<File>>>()
+    private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
+    private val activeDownloadFileIds = ConcurrentHashMap<String, Int>()
+    private val inFlightThumbs = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+
+    private fun updateActiveUploadProgress(uploadId: String, progress: Float) {
+        val clamped = progress.coerceIn(0f, 1f)
+        val current = _activeUploadProgress.value
+        val existing = current[uploadId]
+        if (existing != null && kotlin.math.abs(existing - clamped) < 0.004f && clamped < 1f) {
+            return
+        }
+        val next = current.toMutableMap()
+        next[uploadId] = clamped
+        _activeUploadProgress.value = next
+    }
+
+    private fun clearActiveUploadProgress(uploadId: String, telegramFileId: Int? = null) {
+        uploadDbThrottleMs.remove(uploadId)
+        if (telegramFileId != null) {
+            uploadFileIdToMeta.remove(telegramFileId)
+        } else {
+            val iter = uploadFileIdToMeta.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().value.first == uploadId) {
+                    iter.remove()
+                }
+            }
+        }
+        if (_activeUploadProgress.value.containsKey(uploadId)) {
+            val next = _activeUploadProgress.value.toMutableMap()
+            next.remove(uploadId)
+            _activeUploadProgress.value = next
+        }
+    }
+
+    private val cacheMaintenanceMutex = Mutex()
+
+    @Volatile
+    private var activeAudioStreamInternalId: String? = null
+
+    @Volatile
+    private var activeVideoStreamInternalId: String? = null
+
+    @Volatile
+    private var activeVideoStreamTdLibFileId: Int? = null
+
+    fun setActiveAudioStreamId(internalId: String?) {
+        activeAudioStreamInternalId = internalId
+    }
+
+    fun setActiveVideoStream(internalId: String?, tdLibFileId: Int? = null) {
+        activeVideoStreamInternalId = internalId
+        activeVideoStreamTdLibFileId = tdLibFileId
+    }
+
+    init {
+        observeTdLibUpdates()
+    }
+
+    private fun observeTdLibUpdates() {
+        scope.launch {
+            tdLibGateway.updates.collect { event ->
+                when (event) {
+                    is TdLibUpdateEvent.FileProgress -> handleFileProgress(event)
+                    is TdLibUpdateEvent.MessageSendSucceeded -> handleMessageSendSucceeded(event)
+                    is TdLibUpdateEvent.MessageSendFailed -> handleMessageSendFailed(event)
+                    is TdLibUpdateEvent.MessagesDeleted -> {
+                        val existingDeletedIds = event.messageIds.mapNotNull { msgId ->
+                            cloudFileDao.findByMessageId(event.chatId, msgId)?.internalId
+                        }
+                        cloudFileDao.deleteByMessageIds(event.chatId, event.messageIds)
+                        if (existingDeletedIds.isNotEmpty()) {
+                            backupTrackedFileDao.clearCloudLinksForDeleted(existingDeletedIds)
+                        }
+                    }
+                    is TdLibUpdateEvent.NewChannelMessage -> {
+                        val activeChannel = settingsRepository.getSnapshot().selectedChannelId
+                        if (activeChannel != null && event.message.chatId == activeChannel && !event.message.isSending) {
+                            ingestRemoteChannelMessage(event.message)
+                        }
+                    }
+                    is TdLibUpdateEvent.ApiError,
+                    is TdLibUpdateEvent.ProfileUpdated -> Unit
+                }
+            }
+        }
+    }
+
+    private suspend fun handleFileProgress(event: TdLibUpdateEvent.FileProgress) {
+        val now = System.currentTimeMillis()
+        if (event.isUploadingActive || event.isUploadingCompleted) {
+            val cachedMeta = uploadFileIdToMeta[event.fileId]
+            val pending = if (cachedMeta == null) {
+                pendingUploadDao.findByTelegramFileId(event.fileId)?.also {
+                    uploadFileIdToMeta[event.fileId] = it.uploadId to it.fileSize
+                }
+            } else {
+                null
+            }
+            val uploadId = cachedMeta?.first ?: pending?.uploadId
+            val knownSize = maxOf(cachedMeta?.second ?: pending?.fileSize ?: 0L, event.expectedSize)
+            if (uploadId != null) {
+                val fraction = when {
+                    event.isUploadingCompleted -> 1f
+                    knownSize > 0L -> (event.uploadedSize.toFloat() / knownSize.toFloat()).coerceIn(0f, 1f)
+                    else -> 0f
+                }
+                updateActiveUploadProgress(uploadId, fraction)
+
+                val lastWriteMs = uploadDbThrottleMs[uploadId] ?: 0L
+                val shouldFlushDb = event.isUploadingCompleted || (now - lastWriteMs >= 450L)
+                if (shouldFlushDb) {
+                    uploadDbThrottleMs[uploadId] = now
+                    val resolvedPending = pending ?: pendingUploadDao.findById(uploadId)
+                    val isPendingTerminal = resolvedPending?.status == SyncStatus.SYNCED.name ||
+                        resolvedPending?.status == SyncStatus.FAILED.name
+                    if (resolvedPending != null && !isPendingTerminal && resolvedPending.uploadId !in pausedUploadIds) {
+                        val speedKey = "up_${resolvedPending.uploadId}"
+                        val existingRec = transferRecordDao.findById(speedKey)
+                        val isRecTerminalOrPaused = existingRec?.status == TransferStatus.COMPLETED.name ||
+                            existingRec?.status == TransferStatus.FAILED.name ||
+                            existingRec?.status == TransferStatus.CANCELLED.name ||
+                            existingRec?.status == TransferStatus.PAUSED.name
+                        if (!isRecTerminalOrPaused) {
+                            pendingUploadDao.updateProgress(
+                                uploadId = resolvedPending.uploadId,
+                                status = SyncStatus.UPLOADING.name,
+                                bytesUploaded = event.uploadedSize
+                            )
+                            val speed = if (event.isUploadingCompleted) {
+                                speedTracker.remove(speedKey)
+                                0L
+                            } else {
+                                speedTracker.recordAndComputeBps(speedKey, event.uploadedSize, now)
+                            }
+                            transferRecordDao.upsert(
+                                TransferRecordEntity(
+                                    transferId = speedKey,
+                                    fileInternalId = resolvedPending.uploadId,
+                                    fileName = resolvedPending.originalFilename,
+                                    mimeType = resolvedPending.mimeType,
+                                    direction = TransferDirection.UPLOAD.name,
+                                    totalBytes = resolvedPending.fileSize,
+                                    transferredBytes = if (event.isUploadingCompleted && resolvedPending.fileSize > 0L) {
+                                        resolvedPending.fileSize
+                                    } else {
+                                        event.uploadedSize.coerceAtLeast(0L)
+                                    },
+                                    speedBytesPerSec = speed,
+                                    status = TransferStatus.ACTIVE.name,
+                                    createdAt = existingRec?.createdAt ?: resolvedPending.createdAt,
+                                    updatedAt = now
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (event.isDownloadingActive || event.isDownloadingCompleted) {
+            val current = _activeDownloadProgress.value.toMutableMap()
+            val mappedInternalId = downloadFileIdToInternalId[event.fileId]
+            val dlTransferId = if (mappedInternalId != null) "dl_$mappedInternalId" else "dl_${event.fileId}"
+            if (event.isDownloadingCompleted || event.expectedSize <= 0L) {
+                current.remove(event.fileId)
+            } else {
+                current[event.fileId] = (event.downloadedSize.toFloat() / event.expectedSize.toFloat()).coerceIn(0f, 1f)
+            }
+            _activeDownloadProgress.value = current
+
+            val speed = if (event.isDownloadingCompleted) {
+                speedTracker.remove(dlTransferId)
+                downloadDbThrottleMs.remove(dlTransferId)
+                0L
+            } else {
+                speedTracker.recordAndComputeBps(dlTransferId, event.downloadedSize, now)
+            }
+            val lastWriteMs = downloadDbThrottleMs[dlTransferId] ?: 0L
+            val shouldFlushDb = event.isDownloadingCompleted || (now - lastWriteMs >= 280L)
+            if (shouldFlushDb) {
+                if (!event.isDownloadingCompleted) {
+                    downloadDbThrottleMs[dlTransferId] = now
+                }
+                val existingRec = transferRecordDao.findById(dlTransferId)
+                    ?: transferRecordDao.findById("dl_${event.fileId}")
+                existingRec?.let { rec ->
+                    val isTerminalOrPaused = rec.status == TransferStatus.CANCELLED.name ||
+                        rec.status == TransferStatus.PAUSED.name ||
+                        rec.status == TransferStatus.COMPLETED.name ||
+                        rec.status == TransferStatus.FAILED.name
+                    if (!isTerminalOrPaused) {
+                        val isManagedTracked = mappedInternalId != null && mappedInternalId in trackedDownloadIds
+                        val resolvedTotal = maxOf(rec.totalBytes, event.expectedSize, event.downloadedSize)
+                        val resolvedTransferred = if (event.isDownloadingCompleted && resolvedTotal > 0L) {
+                            resolvedTotal
+                        } else {
+                            event.downloadedSize.coerceAtLeast(0L)
+                        }
+                        val nextStatus = if (event.isDownloadingCompleted && !isManagedTracked) {
+                            TransferStatus.COMPLETED.name
+                        } else {
+                            TransferStatus.ACTIVE.name
+                        }
+                        transferRecordDao.upsert(
+                            rec.copy(
+                                transferredBytes = resolvedTransferred,
+                                totalBytes = resolvedTotal,
+                                speedBytesPerSec = speed,
+                                status = nextStatus,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleMessageSendSucceeded(event: TdLibUpdateEvent.MessageSendSucceeded) {
+        val pending = pendingUploadDao.findByTempMessageId(event.oldMessageId)
+            ?: pendingUploadDao.findByTempMessageId(event.message.messageId)
+            ?: return
+
+        promotePendingUpload(pending, event.message)
+    }
+
+    private suspend fun handleMessageSendFailed(event: TdLibUpdateEvent.MessageSendFailed) {
+        val pending = pendingUploadDao.findByTempMessageId(event.oldMessageId) ?: return
+        clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
+        pendingUploadDao.upsert(
+            pending.copy(
+                status = SyncStatus.FAILED.name,
+                retryCount = pending.retryCount + 1,
+                lastError = event.errorMessage
+            )
+        )
+        speedTracker.remove("up_${pending.uploadId}")
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = "up_${pending.uploadId}",
+                fileInternalId = pending.uploadId,
+                fileName = pending.originalFilename,
+                mimeType = pending.mimeType,
+                direction = TransferDirection.UPLOAD.name,
+                totalBytes = pending.fileSize,
+                transferredBytes = pending.bytesUploaded,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.FAILED.name,
+                errorMessage = event.errorMessage,
+                createdAt = pending.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        cleanupPendingTempArtifacts(pending)
+
+        val tracked = backupTrackedFileDao.findByPendingUploadId(pending.uploadId)
+        if (tracked != null) {
+            backupTrackedFileDao.upsert(
+                tracked.copy(
+                    status = BackupFileStatus.FAILED.name,
+                    lastError = event.errorMessage,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            backupHistoryDao.insert(
+                BackupHistoryEntity(
+                    historyId = UUID.randomUUID().toString(),
+                    eventType = BackupEventType.FAILED.name,
+                    fileName = tracked.fileName,
+                    relativePath = tracked.relativePath,
+                    fileSize = tracked.fileSize,
+                    status = "FAILED",
+                    detail = event.errorMessage
+                )
+            )
+        }
+    }
+
+    fun observeAllFiles(): Flow<List<CloudFileEntity>> =
+        settingsRepository.settingsFlow.flatMapLatest { settings ->
+            val id = settings.selectedChannelId
+            val sourceFlow = if (id == null) {
+                cloudFileDao.observeLocalOnlyFiles()
+            } else {
+                cloudFileDao.observeFilesForChannelOrLocal(id)
+            }
+            sourceFlow.map { list ->
+                list.distinctBy { it.internalId }
+                    .distinctBy { file ->
+                        if (file.telegramMessageId > 0L) file.telegramChannelId to file.telegramMessageId
+                        else file.internalId to 0L
+                    }
+                    .sortedWith(DefaultMediaComparator)
+            }
+        }
+
+    fun observeImages(): Flow<List<CloudFileEntity>> =
+        observeAllFiles().map { list ->
+            list.filter { file ->
+                !file.isVideo && !file.isAudio &&
+                    CloudHiddenFilter.isGenuinePhotoCandidate(
+                        mimeType = file.mimeType,
+                        fileName = file.originalFilename,
+                        relativePath = file.relativePath
+                    )
+            }
+        }
+
+    fun observeVideos(): Flow<List<CloudFileEntity>> =
+        observeAllFiles().map { list -> list.filter { it.isVideo } }
+
+    fun observeAlbumFiles(albumId: String): Flow<List<CloudFileEntity>> =
+        settingsRepository.settingsFlow.flatMapLatest { settings ->
+            val id = settings.selectedChannelId
+            if (id == null) flowOf(emptyList()) else cloudFileDao.observeFilesByAlbum(id, albumId)
+        }
+
+    fun observeFolders(): Flow<List<VirtualFolderEntity>> = virtualFolderDao.observeAllFolders()
+
+    fun observeAlbums(): Flow<List<PhotoAlbumEntity>> = photoAlbumDao.observeAllAlbums()
+
+    fun observePendingUploads(): Flow<List<PendingUploadEntity>> = pendingUploadDao.observeAll()
+
+    fun observeFileById(internalId: String): Flow<CloudFileEntity?> = cloudFileDao.observeFileById(internalId)
+
+    /**
+     * Stages user-picked URIs (e.g., Photo Picker / Document Picker) in 64KB chunks.
+     * For SAF folder backups that hold persistent URI permissions, [BackupEngine] creates
+     * lazy-streaming PendingUploadEntity rows with empty stagedFilePath so zero phone space
+     * is consumed until each individual file is actually uploaded.
+     */
+    suspend fun stageUrisForUpload(
+        uris: List<Uri>,
+        folderId: String? = null,
+        albumId: String? = null,
+        isVaultLocked: Boolean = false,
+        encryptClientSide: Boolean = false,
+        replaceExistingFileId: String? = null
+    ): Result<EnqueueResult> = withContext(Dispatchers.IO) {
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+            ?: return@withContext Result.failure(IllegalStateException("Select a Telegram storage channel first."))
+
+        val queuedIds = mutableListOf<String>()
+        var duplicates = 0
+        var firstExistingDupId: String? = null
+        var firstExistingDupName: String? = null
+
+        for (uri in uris) {
+            val existingByUri = pendingUploadDao.findBySourceUri(uri.toString())
+            if (replaceExistingFileId == null && existingByUri != null && existingByUri.status != SyncStatus.FAILED.name) {
+                duplicates++
+                if (firstExistingDupName == null) firstExistingDupName = existingByUri.originalFilename
+                continue
+            }
+
+            val meta = HashUtils.resolveFileMetadata(context.contentResolver, uri)
+            if (CloudHiddenFilter.isHiddenDotEntry(meta.name)) {
+                continue
+            }
+            val safeName = HashUtils.sanitizeFilename(meta.name)
+            val uploadId = UUID.randomUUID().toString()
+            val stagedPlain = File(uploadTempDir, "${uploadId}_raw_$safeName")
+
+            val plainHash = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(stagedPlain).use { output ->
+                        HashUtils.sha256AndCopy(input, output)
+                    }
+                } ?: throw IllegalStateException("Cannot open selected file")
+            }.getOrElse {
+                stagedPlain.delete()
+                continue
+            }
+
+            if (CloudHiddenFilter.isBlankImageFile(stagedPlain, meta.mimeType, safeName)) {
+                stagedPlain.delete()
+                continue
+            }
+
+            // Fast early duplicate check BEFORE expensive thumbnail/OCR/EXIF extraction (non-encrypted)
+            val plainSha = plainHash.sha256.trim().lowercase()
+            if (!encryptClientSide && replaceExistingFileId == null && plainSha.isNotBlank()) {
+                val alreadyInCloud = cloudFileDao.findBySha256(channelId, plainSha)
+                val alreadyQueued = pendingUploadDao.findBySha256(plainSha)
+                if (alreadyInCloud != null || alreadyQueued != null || !inFlightUploadHashes.add("$channelId:$plainSha")) {
+                    stagedPlain.delete()
+                    duplicates++
+                    if (alreadyInCloud != null && firstExistingDupId == null) {
+                        firstExistingDupId = alreadyInCloud.internalId
+                        firstExistingDupName = alreadyInCloud.originalFilename
+                    } else if (firstExistingDupName == null) {
+                        firstExistingDupName = alreadyQueued?.originalFilename ?: safeName
+                    }
+                    continue
+                }
+            }
+
+            val reservedHashKey = if (!encryptClientSide && replaceExistingFileId == null && plainSha.isNotBlank()) {
+                "$channelId:$plainSha"
+            } else null
+
+            try {
+                val mediaInfo = if (!encryptClientSide) extractMediaInfo(stagedPlain, meta.mimeType, uploadId) else ExtractedMediaInfo(0, 0, 0, null)
+                val indexedMeta = if (!encryptClientSide) {
+                    contentIndexer.extractOnDeviceMetadata(stagedPlain, meta.mimeType, safeName)
+                } else null
+                val resolvedExifSummary = resolveExifSummaryWithCaptureDate(
+                    uri = uri,
+                    baseSummary = indexedMeta?.exifSummary
+                )
+
+                val finalFile: File
+                val finalSha: String
+                if (encryptClientSide) {
+                    val encFile = File(uploadTempDir, "${uploadId}_${safeName}.tve")
+                    finalSha = stagedPlain.inputStream().use { input ->
+                        FileOutputStream(encFile).use { out ->
+                            cryptoManager.encryptVaultStream(input, out)
+                        }
+                    }
+                    stagedPlain.delete()
+                    finalFile = encFile
+                } else {
+                    finalFile = stagedPlain
+                    finalSha = plainSha
+                }
+
+                if (encryptClientSide && replaceExistingFileId == null && finalSha.isNotBlank()) {
+                    val alreadyInCloud = cloudFileDao.findBySha256(channelId, finalSha)
+                    val alreadyQueued = pendingUploadDao.findBySha256(finalSha)
+                    if (alreadyInCloud != null || alreadyQueued != null) {
+                        finalFile.delete()
+                        duplicates++
+                        if (alreadyInCloud != null && firstExistingDupId == null) {
+                            firstExistingDupId = alreadyInCloud.internalId
+                            firstExistingDupName = alreadyInCloud.originalFilename
+                        } else if (firstExistingDupName == null) {
+                            firstExistingDupName = alreadyQueued?.originalFilename ?: safeName
+                        }
+                        continue
+                    }
+                }
+
+                val pending = PendingUploadEntity(
+                    uploadId = uploadId,
+                    sourceUri = uri.toString(),
+                    stagedFilePath = finalFile.absolutePath,
+                    thumbnailPath = mediaInfo.thumbnailPath,
+                    originalFilename = safeName,
+                    mimeType = meta.mimeType,
+                    fileSize = finalFile.length(),
+                    sha256Hash = finalSha,
+                    folderId = folderId,
+                    relativePath = null,
+                    albumId = albumId,
+                    mediaWidth = mediaInfo.width,
+                    mediaHeight = mediaInfo.height,
+                    durationSeconds = mediaInfo.durationSeconds,
+                    status = SyncStatus.PENDING.name,
+                    isVaultLocked = isVaultLocked,
+                    isClientEncrypted = encryptClientSide,
+                    replaceExistingFileId = replaceExistingFileId,
+                    ocrText = indexedMeta?.extractedTextOrSummary,
+                    exifSummary = resolvedExifSummary
+                )
+                pendingUploadDao.upsert(pending)
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = "up_$uploadId",
+                        fileInternalId = uploadId,
+                        fileName = safeName,
+                        mimeType = meta.mimeType,
+                        direction = TransferDirection.UPLOAD.name,
+                        totalBytes = finalFile.length(),
+                        transferredBytes = 0L,
+                        status = TransferStatus.PENDING.name
+                    )
+                )
+                queuedIds.add(uploadId)
+            } finally {
+                if (reservedHashKey != null) {
+                    inFlightUploadHashes.remove(reservedHashKey)
+                }
+            }
+        }
+
+        Result.success(
+            EnqueueResult(
+                uploadedCount = queuedIds.size,
+                duplicateSkippedCount = duplicates,
+                queuedIds = queuedIds,
+                existingDuplicateFileId = firstExistingDupId,
+                existingDuplicateFileName = firstExistingDupName
+            )
+        )
+    }
+
+    private data class TreePickedFile(
+        val uri: Uri,
+        val fileName: String,
+        val mimeType: String,
+        val directorySegments: List<String>,
+        val relativePath: String
+    )
+
+    /**
+     * Uploads an entire picked folder tree with its subfolders, preserving the exact nested
+     * [VirtualFolderEntity] hierarchy and filenames/extensions, while preventing duplicates.
+     */
+    suspend fun stageFolderTreeForUpload(
+        treeUri: Uri,
+        targetParentFolderId: String? = null,
+        isVaultLocked: Boolean = false,
+        encryptClientSide: Boolean = false
+    ): Result<EnqueueResult> = withContext(Dispatchers.IO) {
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+            ?: return@withContext Result.failure(IllegalStateException("Select a Telegram storage channel first."))
+
+        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+            ?: return@withContext Result.failure(IllegalArgumentException("Cannot access selected folder."))
+        val rootName = (rootDoc.name ?: treeUri.lastPathSegment ?: "Uploaded Folder")
+            .substringAfterLast(':')
+            .substringAfterLast('/')
+            .trim()
+            .ifBlank { "Uploaded Folder" }
+
+        val discoveredDirs = linkedSetOf<List<String>>()
+        discoveredDirs.add(listOf(rootName))
+        val discoveredFiles = mutableListOf<TreePickedFile>()
+        collectPickedTreeRecursive(
+            treeUri = treeUri,
+            rootDoc = rootDoc,
+            rootSegments = listOf(rootName),
+            outDirs = discoveredDirs,
+            outFiles = discoveredFiles
+        )
+
+        var createdFolders = false
+        val folderCache = mutableMapOf<List<String>, VirtualFolderEntity?>()
+        for (dirSegments in discoveredDirs) {
+            val existedBefore = virtualFolderDao.findByNameAndParent(
+                name = dirSegments.last(),
+                parentId = if (dirSegments.size <= 1) targetParentFolderId else folderCache[dirSegments.dropLast(1)]?.folderId
+            )
+            val resolved = ensureFolderHierarchy(
+                pathSegments = dirSegments,
+                publishToCloud = false,
+                baseParentFolderId = targetParentFolderId
+            )
+            folderCache[dirSegments] = resolved
+            if (existedBefore == null && resolved != null) {
+                createdFolders = true
+            }
+        }
+
+        val queuedIds = mutableListOf<String>()
+        var duplicates = 0
+        var firstExistingDupId: String? = null
+        var firstExistingDupName: String? = null
+
+        for (entry in discoveredFiles) {
+            val existingByUri = pendingUploadDao.findBySourceUri(entry.uri.toString())
+            if (existingByUri != null && existingByUri.status != SyncStatus.FAILED.name) {
+                duplicates++
+                if (firstExistingDupName == null) {
+                    firstExistingDupName = existingByUri.originalFilename
+                }
+                continue
+            }
+            val safeName = HashUtils.sanitizeFilename(entry.fileName)
+            if (CloudHiddenFilter.isHiddenDotEntry(safeName, entry.relativePath)) {
+                continue
+            }
+            val uploadId = UUID.randomUUID().toString()
+            val stagedPlain = File(uploadTempDir, "${uploadId}_raw_$safeName")
+            val plainHash = runCatching {
+                context.contentResolver.openInputStream(entry.uri)?.use { input ->
+                    FileOutputStream(stagedPlain).use { output ->
+                        HashUtils.sha256AndCopy(input, output)
+                    }
+                } ?: throw IllegalStateException("Cannot read ${entry.fileName}")
+            }.getOrElse {
+                stagedPlain.delete()
+                continue
+            }
+
+            if (CloudHiddenFilter.isBlankImageFile(stagedPlain, entry.mimeType, safeName)) {
+                stagedPlain.delete()
+                continue
+            }
+
+            val plainSha = plainHash.sha256
+            if (!encryptClientSide && plainSha.isNotBlank()) {
+                val exactCloudDup = cloudFileDao.findBySha256AndRelativePath(channelId, plainSha, entry.relativePath)
+                    ?: cloudFileDao.findBySha256(channelId, plainSha)
+                val queuedDup = pendingUploadDao.findBySha256(plainSha)
+                if (exactCloudDup != null || queuedDup != null || !inFlightUploadHashes.add("$channelId:$plainSha")) {
+                    stagedPlain.delete()
+                    duplicates++
+                    if (exactCloudDup != null && firstExistingDupId == null) {
+                        firstExistingDupId = exactCloudDup.internalId
+                        firstExistingDupName = exactCloudDup.originalFilename
+                    } else if (firstExistingDupName == null) {
+                        firstExistingDupName = queuedDup?.originalFilename ?: safeName
+                    }
+                    continue
+                }
+            }
+
+            val reservedHashKey = if (!encryptClientSide && plainSha.isNotBlank()) {
+                "$channelId:$plainSha"
+            } else null
+
+            try {
+                val mediaInfo = if (!encryptClientSide) extractMediaInfo(stagedPlain, entry.mimeType, uploadId) else ExtractedMediaInfo(0, 0, 0, null)
+                val indexedMeta = if (!encryptClientSide) {
+                    contentIndexer.extractOnDeviceMetadata(stagedPlain, entry.mimeType, safeName)
+                } else null
+
+                val finalFile: File
+                val finalSha: String
+                if (encryptClientSide) {
+                    val encFile = File(uploadTempDir, "${uploadId}_${safeName}.tve")
+                    finalSha = stagedPlain.inputStream().use { input ->
+                        FileOutputStream(encFile).use { out ->
+                            cryptoManager.encryptVaultStream(input, out)
+                        }
+                    }
+                    stagedPlain.delete()
+                    finalFile = encFile
+                } else {
+                    finalFile = stagedPlain
+                    finalSha = plainSha
+                }
+
+                if (encryptClientSide && finalSha.isNotBlank()) {
+                    val exactCloudDup = cloudFileDao.findBySha256AndRelativePath(channelId, finalSha, entry.relativePath)
+                        ?: cloudFileDao.findBySha256(channelId, finalSha)
+                    val queuedDup = pendingUploadDao.findBySha256(finalSha)
+                    if (exactCloudDup != null || queuedDup != null) {
+                        finalFile.delete()
+                        duplicates++
+                        if (exactCloudDup != null && firstExistingDupId == null) {
+                            firstExistingDupId = exactCloudDup.internalId
+                            firstExistingDupName = exactCloudDup.originalFilename
+                        } else if (firstExistingDupName == null) {
+                            firstExistingDupName = queuedDup?.originalFilename ?: safeName
+                        }
+                        continue
+                    }
+                }
+
+                val leafFolder = folderCache[entry.directorySegments]
+                    ?: ensureFolderHierarchy(
+                        pathSegments = entry.directorySegments,
+                        publishToCloud = false,
+                        baseParentFolderId = targetParentFolderId
+                    ).also { folderCache[entry.directorySegments] = it }
+
+                val pending = PendingUploadEntity(
+                    uploadId = uploadId,
+                    sourceUri = entry.uri.toString(),
+                    stagedFilePath = finalFile.absolutePath,
+                    thumbnailPath = mediaInfo.thumbnailPath,
+                    originalFilename = safeName,
+                    mimeType = entry.mimeType,
+                    fileSize = finalFile.length(),
+                    sha256Hash = finalSha,
+                    folderId = leafFolder?.folderId ?: targetParentFolderId,
+                    relativePath = entry.relativePath,
+                    albumId = null,
+                    mediaWidth = mediaInfo.width,
+                    mediaHeight = mediaInfo.height,
+                    durationSeconds = mediaInfo.durationSeconds,
+                    status = SyncStatus.PENDING.name,
+                    isVaultLocked = isVaultLocked,
+                    isClientEncrypted = encryptClientSide,
+                    ocrText = indexedMeta?.extractedTextOrSummary,
+                    exifSummary = indexedMeta?.exifSummary
+                )
+                pendingUploadDao.upsert(pending)
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = "up_$uploadId",
+                        fileInternalId = uploadId,
+                        fileName = safeName,
+                        mimeType = entry.mimeType,
+                        direction = TransferDirection.UPLOAD.name,
+                        totalBytes = finalFile.length(),
+                        transferredBytes = 0L,
+                        status = TransferStatus.PENDING.name
+                    )
+                )
+                queuedIds.add(uploadId)
+            } finally {
+                if (reservedHashKey != null) {
+                    inFlightUploadHashes.remove(reservedHashKey)
+                }
+            }
+        }
+
+        if (createdFolders) {
+            publishCloudIndexToTelegram()
+        }
+
+        Result.success(
+            EnqueueResult(
+                uploadedCount = queuedIds.size,
+                duplicateSkippedCount = duplicates,
+                queuedIds = queuedIds,
+                existingDuplicateFileId = firstExistingDupId,
+                existingDuplicateFileName = firstExistingDupName
+            )
+        )
+    }
+
+    private fun collectPickedTreeRecursive(
+        treeUri: Uri,
+        rootDoc: DocumentFile,
+        rootSegments: List<String>,
+        outDirs: MutableSet<List<String>>,
+        outFiles: MutableList<TreePickedFile>
+    ) {
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (rootDocId == null) {
+            collectPickedTreeFallback(rootDoc, rootSegments, outDirs, outFiles)
+            return
+        }
+
+        val queue = ArrayDeque<Pair<String, List<String>>>()
+        queue.add(rootDocId to rootSegments)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        var anyCursorSuccess = false
+        while (queue.isNotEmpty()) {
+            val (docId, currentSegments) = queue.removeFirst()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val queryOk = runCatching {
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    anyCursorSuccess = true
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    while (cursor.moveToNext()) {
+                        val childId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                        val childName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: continue
+                        val rawMime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                        if (CloudHiddenFilter.isHiddenDotEntry(childName)) continue
+                        if (rawMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            val nextSegments = currentSegments + childName
+                            outDirs.add(nextSegments)
+                            queue.add(childId to nextSegments)
+                        } else {
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            val relPath = (currentSegments + childName).joinToString("/")
+                            val mime = CloudHiddenFilter.inferMimeType(rawMime, childName)
+                            outFiles.add(
+                                TreePickedFile(
+                                    uri = fileUri,
+                                    fileName = childName,
+                                    mimeType = mime,
+                                    directorySegments = currentSegments,
+                                    relativePath = relPath
+                                )
+                            )
+                        }
+                    }
+                }
+            }.isSuccess
+            if (!queryOk && !anyCursorSuccess) {
+                outFiles.clear()
+                collectPickedTreeFallback(rootDoc, rootSegments, outDirs, outFiles)
+                return
+            }
+        }
+    }
+
+    private fun collectPickedTreeFallback(
+        dir: DocumentFile,
+        currentSegments: List<String>,
+        outDirs: MutableSet<List<String>>,
+        outFiles: MutableList<TreePickedFile>
+    ) {
+        if (!dir.canRead()) return
+        val children = runCatching { dir.listFiles() }.getOrElse { emptyArray() }
+        for (child in children) {
+            val childName = child.name ?: continue
+            if (CloudHiddenFilter.isHiddenDotEntry(childName)) continue
+            if (child.isDirectory) {
+                val nextSegments = currentSegments + childName
+                outDirs.add(nextSegments)
+                collectPickedTreeFallback(child, nextSegments, outDirs, outFiles)
+            } else if (child.isFile) {
+                val relPath = (currentSegments + childName).joinToString("/")
+                val mime = CloudHiddenFilter.inferMimeType(child.type, childName)
+                outFiles.add(
+                    TreePickedFile(
+                        uri = child.uri,
+                        fileName = childName,
+                        mimeType = mime,
+                        directorySegments = currentSegments,
+                        relativePath = relPath
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Checks available device RAM before streaming/uploading a file to avoid OOM on large videos.
+     */
+    fun hasSafeAvailableRam(): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return !info.lowMemory && info.availMem >= 24L * 1024L * 1024L
+    }
+
+    suspend fun hasActionableUploads(): Boolean = withContext(Dispatchers.IO) {
+        pendingUploadDao.getActionableUploads().isNotEmpty()
+    }
+
+    /**
+     * Uploads actionable queued items using bounded concurrency (`settings.maxConcurrentTransfers`,
+     * 1..5 simultaneous streams), isolating per-item errors so one failure never stops sibling files,
+     * verifying size/integrity, and wiping temporary staging files after Telegram confirmation.
+     */
+    suspend fun processPendingUploads(): Result<Int> = uploadProcessingMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val settings = settingsRepository.getSnapshot()
+            if (settings.backupPaused) {
+                return@withContext Result.success(0)
+            }
+            val channelId = settings.selectedChannelId
+                ?: return@withContext Result.failure(IllegalStateException("No storage channel configured."))
+
+            cleanupOrphanedUploadTempFiles()
+
+            val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+            val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+            val actionable = pendingUploadDao.getActionableUploads()
+                .filter { it.uploadId !in pausedUploadIds }
+            val concurrency = settings.maxConcurrentTransfers.coerceIn(1, 5)
+            val semaphore = Semaphore(concurrency)
+            val succeeded = AtomicInteger(0)
+
+            coroutineScope {
+                val jobs = actionable.map { item ->
+                    async(Dispatchers.IO) {
+                        if (!activeUploadIds.add(item.uploadId)) return@async
+                        try {
+                            semaphore.withPermit {
+                                val ok = processSinglePendingUpload(
+                                    item = item,
+                                    channelId = channelId,
+                                    foldersMap = foldersMap,
+                                    albumsMap = albumsMap
+                                )
+                                if (ok) succeeded.incrementAndGet()
+                            }
+                        } finally {
+                            activeUploadIds.remove(item.uploadId)
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+            Result.success(succeeded.get())
+        }
+    }
+
+    private suspend fun processSinglePendingUpload(
+        item: PendingUploadEntity,
+        channelId: Long,
+        foldersMap: Map<String, VirtualFolderEntity>,
+        albumsMap: Map<String, PhotoAlbumEntity>
+    ): Boolean {
+        if (settingsRepository.getSnapshot().backupPaused || item.uploadId in pausedUploadIds) return false
+
+        if (!hasSafeAvailableRam()) {
+            val lowMemMsg = "Low available RAM — pausing upload concurrency safely for retry"
+            pendingUploadDao.upsert(item.copy(status = SyncStatus.PENDING.name, lastError = lowMemMsg))
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = "up_${item.uploadId}",
+                    fileInternalId = item.uploadId,
+                    fileName = item.originalFilename,
+                    mimeType = item.mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = item.fileSize,
+                    transferredBytes = item.bytesUploaded,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.PAUSED.name,
+                    errorMessage = lowMemMsg,
+                    createdAt = item.createdAt,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            return false
+        }
+
+        val tracked = backupTrackedFileDao.findByPendingUploadId(item.uploadId)
+
+        // Deduplicate against channel using SHA-256 + path, or link existing file with empty relativePath
+        val exactMatch = if (item.sha256Hash.isNotBlank()) {
+            if (!item.relativePath.isNullOrBlank()) {
+                cloudFileDao.findBySha256AndRelativePath(channelId, item.sha256Hash, item.relativePath)
+            } else {
+                cloudFileDao.findBySha256(channelId, item.sha256Hash)
+            }
+        } else null
+        val existing = exactMatch ?: if (item.sha256Hash.isNotBlank() && !item.relativePath.isNullOrBlank()) {
+            cloudFileDao.findBySha256(channelId, item.sha256Hash)?.takeIf {
+                it.originalFilename.equals(item.originalFilename, ignoreCase = true) ||
+                    it.relativePath.isNullOrBlank()
+            }
+        } else null
+
+        if (existing != null && tracked?.status != BackupFileStatus.MODIFIED.name && item.replaceExistingFileId == null) {
+            cleanupPendingTempArtifacts(item)
+            pendingUploadDao.deleteById(item.uploadId)
+            transferRecordDao.deleteById("up_${item.uploadId}")
+            if (!item.relativePath.isNullOrBlank() && existing.relativePath.isNullOrBlank()) {
+                val linked = existing.copy(
+                    folderId = item.folderId ?: existing.folderId,
+                    relativePath = item.relativePath
+                )
+                cloudFileDao.upsert(linked)
+                syncFileCaptionToTelegram(linked)
+            }
+            if (tracked != null) {
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        cloudFileInternalId = existing.internalId,
+                        telegramMessageId = existing.telegramMessageId,
+                        telegramFileId = existing.telegramFileId,
+                        pendingUploadId = null,
+                        status = BackupFileStatus.BACKED_UP.name,
+                        lastError = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            return false
+        }
+
+        if (CloudHiddenFilter.isHiddenOrBlankPending(item)) {
+            cleanupPendingTempArtifacts(item)
+            pendingUploadDao.deleteById(item.uploadId)
+            transferRecordDao.deleteById("up_${item.uploadId}")
+            tracked?.let { backupTrackedFileDao.deleteBySourceUri(it.sourceUri) }
+            return false
+        }
+
+        val preparedFileAndThumb = when (val outcome = prepareLocalFileForUpload(item)) {
+            is PrepareOutcome.Ready -> outcome.data
+            PrepareOutcome.BlankOrHiddenSkip -> {
+                cleanupPendingTempArtifacts(item)
+                pendingUploadDao.deleteById(item.uploadId)
+                transferRecordDao.deleteById("up_${item.uploadId}")
+                tracked?.let { backupTrackedFileDao.deleteBySourceUri(it.sourceUri) }
+                return false
+            }
+            PrepareOutcome.MissingSource -> null
+        }
+        if (preparedFileAndThumb == null) {
+            val missingErr = "Source file is no longer accessible on device"
+            pendingUploadDao.upsert(
+                item.copy(
+                    status = SyncStatus.FAILED.name,
+                    retryCount = item.retryCount + 1,
+                    lastError = missingErr
+                )
+            )
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = "up_${item.uploadId}",
+                    fileInternalId = item.uploadId,
+                    fileName = item.originalFilename,
+                    mimeType = item.mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = item.fileSize,
+                    transferredBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.FAILED.name,
+                    errorMessage = missingErr,
+                    createdAt = item.createdAt,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            if (tracked != null) {
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        status = BackupFileStatus.FAILED.name,
+                        lastError = missingErr,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            return false
+        }
+
+        val (localFile, thumbPath, actualSha256, mediaInfo, exifSummary, ocrText) = preparedFileAndThumb
+        val fileBytes = localFile.length()
+        if (fileBytes > MAX_TELEGRAM_UPLOAD_BYTES) {
+            val limitMsg = "Exceeds Telegram's 2 GB file size limit (${HashUtils.formatBytes(fileBytes)})"
+            clearActiveUploadProgress(item.uploadId, item.telegramFileId)
+            cleanupPendingTempArtifacts(item)
+            speedTracker.remove("up_${item.uploadId}")
+            pendingUploadDao.upsert(
+                item.copy(
+                    stagedFilePath = if (item.sourceUri.isNotBlank()) "" else item.stagedFilePath,
+                    status = SyncStatus.FAILED.name,
+                    retryCount = item.retryCount + 1,
+                    lastError = limitMsg
+                )
+            )
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = "up_${item.uploadId}",
+                    fileInternalId = item.uploadId,
+                    fileName = item.originalFilename,
+                    mimeType = item.mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = fileBytes,
+                    transferredBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.FAILED.name,
+                    errorMessage = limitMsg,
+                    createdAt = item.createdAt,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            if (tracked != null) {
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        status = BackupFileStatus.FAILED.name,
+                        lastError = limitMsg,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                backupHistoryDao.insert(
+                    BackupHistoryEntity(
+                        historyId = UUID.randomUUID().toString(),
+                        eventType = BackupEventType.FAILED.name,
+                        fileName = tracked.fileName,
+                        relativePath = tracked.relativePath,
+                        fileSize = fileBytes,
+                        status = "FAILED",
+                        detail = limitMsg
+                    )
+                )
+            }
+            return false
+        }
+
+        val activeItem = item.copy(
+            stagedFilePath = localFile.absolutePath,
+            thumbnailPath = thumbPath ?: item.thumbnailPath,
+            fileSize = fileBytes,
+            sha256Hash = actualSha256,
+            mediaWidth = if (mediaInfo.width > 0) mediaInfo.width else item.mediaWidth,
+            mediaHeight = if (mediaInfo.height > 0) mediaInfo.height else item.mediaHeight,
+            durationSeconds = if (mediaInfo.durationSeconds > 0) mediaInfo.durationSeconds else item.durationSeconds,
+            exifSummary = exifSummary ?: item.exifSummary,
+            ocrText = ocrText ?: item.ocrText,
+            status = SyncStatus.UPLOADING.name,
+            lastError = null
+        )
+        pendingUploadDao.upsert(activeItem)
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = "up_${activeItem.uploadId}",
+                fileInternalId = activeItem.uploadId,
+                fileName = activeItem.originalFilename,
+                mimeType = activeItem.mimeType,
+                direction = TransferDirection.UPLOAD.name,
+                totalBytes = activeItem.fileSize,
+                transferredBytes = activeItem.bytesUploaded.coerceAtMost(activeItem.fileSize),
+                speedBytesPerSec = speedTracker.getLastSpeedBps("up_${activeItem.uploadId}"),
+                status = TransferStatus.ACTIVE.name,
+                errorMessage = null,
+                createdAt = activeItem.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        if (tracked != null) {
+            backupTrackedFileDao.upsert(
+                tracked.copy(
+                    status = BackupFileStatus.UPLOADING.name,
+                    sha256Hash = actualSha256,
+                    fileSize = localFile.length(),
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+
+        val existingTarget = activeItem.replaceExistingFileId?.let { cloudFileDao.getFileById(it) }
+        val payload = FileMetadataPayload(
+            internalId = existingTarget?.internalId ?: activeItem.uploadId,
+            originalFilename = activeItem.originalFilename,
+            mimeType = activeItem.mimeType,
+            fileSize = activeItem.fileSize,
+            sha256Hash = activeItem.sha256Hash,
+            uploadTimestamp = activeItem.createdAt,
+            folderId = activeItem.folderId ?: existingTarget?.folderId,
+            folderName = (activeItem.folderId ?: existingTarget?.folderId)?.let { foldersMap[it]?.name },
+            relativePath = activeItem.relativePath ?: existingTarget?.relativePath,
+            albumId = activeItem.albumId ?: existingTarget?.albumId,
+            albumName = (activeItem.albumId ?: existingTarget?.albumId)?.let { albumsMap[it]?.name },
+            mediaWidth = activeItem.mediaWidth,
+            mediaHeight = activeItem.mediaHeight,
+            durationSeconds = activeItem.durationSeconds,
+            isFavorite = existingTarget?.isFavorite ?: false,
+            isDeleted = false,
+            deletedAt = null,
+            isVaultLocked = activeItem.isVaultLocked || (existingTarget?.isVaultLocked ?: false),
+            isClientEncrypted = activeItem.isClientEncrypted,
+            versionNumber = existingTarget?.let { it.versionNumber + 1 } ?: 1,
+            capturedTimestamp = MediaViewerMetadataHelper.extractCapturedTimestampMs(activeItem.exifSummary)
+        )
+        val caption = CloudMetadataCodec.encodeFileCaption(payload)
+
+        val tempMsgIdRef = AtomicLong(0L)
+        val fileIdRef = AtomicLong(0L)
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val completionDeferred = CompletableDeferred<Result<TelegramMessageRecord>>()
+
+        return coroutineScope {
+            val watcherJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                tdLibGateway.updates.collect { event ->
+                    when (event) {
+                        is TdLibUpdateEvent.FileProgress -> {
+                            val targetFileId = fileIdRef.get()
+                            if (targetFileId != 0L && event.fileId.toLong() == targetFileId) {
+                                lastActivityMs.set(System.currentTimeMillis())
+                            }
+                        }
+                        is TdLibUpdateEvent.MessageSendSucceeded -> {
+                            val expectedId = tempMsgIdRef.get()
+                            if (expectedId != 0L &&
+                                (event.oldMessageId == expectedId || event.message.messageId == expectedId)
+                            ) {
+                                completionDeferred.complete(Result.success(event.message))
+                            }
+                        }
+                        is TdLibUpdateEvent.MessageSendFailed -> {
+                            val expectedId = tempMsgIdRef.get()
+                            if (expectedId != 0L && event.oldMessageId == expectedId) {
+                                completionDeferred.complete(
+                                    Result.failure(IllegalStateException(event.errorMessage))
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            val sendResult = try {
+                tdLibGateway.uploadDocumentMessage(
+                    chatId = channelId,
+                    localFilePath = activeItem.stagedFilePath,
+                    thumbnailPath = activeItem.thumbnailPath,
+                    caption = caption
+                )
+            } catch (t: Throwable) {
+                watcherJob.cancel()
+                Result.failure(t)
+            }
+
+            val finalOutcome: Result<TelegramMessageRecord> = sendResult.fold(
+                onSuccess = { initialMsg ->
+                    val updatedPending = activeItem.copy(
+                        tempMessageId = initialMsg.messageId,
+                        telegramFileId = initialMsg.fileId,
+                        status = SyncStatus.UPLOADING.name
+                    )
+                    initialMsg.fileId?.let { fid ->
+                        uploadFileIdToMeta[fid] = activeItem.uploadId to activeItem.fileSize
+                    }
+                    updateActiveUploadProgress(
+                        activeItem.uploadId,
+                        if (activeItem.fileSize > 0L) (activeItem.bytesUploaded.toFloat() / activeItem.fileSize.toFloat()).coerceIn(0f, 1f) else 0f
+                    )
+                    pendingUploadDao.upsert(updatedPending)
+
+                    if (!initialMsg.isSending) {
+                        watcherJob.cancel()
+                        Result.success(initialMsg)
+                    } else {
+                        tempMsgIdRef.set(initialMsg.messageId)
+                        fileIdRef.set(initialMsg.fileId?.toLong() ?: 0L)
+                        lastActivityMs.set(System.currentTimeMillis())
+
+                        val alreadyPromoted = pendingUploadDao.findById(updatedPending.uploadId) == null
+                        if (alreadyPromoted) {
+                            watcherJob.cancel()
+                            Result.success(initialMsg.copy(isSending = false))
+                        } else {
+                            val stallWatchdog = launch {
+                                while (!completionDeferred.isCompleted) {
+                                    delay(2_000L)
+                                    if (settingsRepository.getSnapshot().backupPaused || updatedPending.uploadId in pausedUploadIds) {
+                                        completionDeferred.complete(
+                                            Result.failure(PauseRequestedException())
+                                        )
+                                        break
+                                    }
+                                    if (pendingUploadDao.findById(updatedPending.uploadId) == null) {
+                                        completionDeferred.complete(
+                                            Result.failure(CancellationException("Upload cancelled"))
+                                        )
+                                        break
+                                    }
+                                    val conn = tdLibGateway.connectionStatus.value
+                                    val idleMs = System.currentTimeMillis() - lastActivityMs.get()
+                                    if ((conn == ConnectionStatus.WAITING_FOR_NETWORK || conn == ConnectionStatus.CONNECTING) &&
+                                        idleMs > 30_000L
+                                    ) {
+                                        completionDeferred.complete(
+                                            Result.failure(NetworkOfflineException())
+                                        )
+                                        break
+                                    }
+                                }
+                            }
+                            try {
+                                completionDeferred.await()
+                            } finally {
+                                stallWatchdog.cancel()
+                                watcherJob.cancel()
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    watcherJob.cancel()
+                    Result.failure(err)
+                }
+            )
+
+            val pausedOrOffline = finalOutcome.exceptionOrNull()
+            if (pausedOrOffline is CancellationException) {
+                clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+                cleanupPendingTempArtifacts(activeItem)
+                speedTracker.remove("up_${activeItem.uploadId}")
+                return@coroutineScope false
+            }
+            if (pausedOrOffline is PauseRequestedException || pausedOrOffline is NetworkOfflineException) {
+                clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+                cleanupPendingTempArtifacts(activeItem)
+                speedTracker.remove("up_${activeItem.uploadId}")
+                val latestBytes = maxOf(
+                    activeItem.bytesUploaded,
+                    pendingUploadDao.findById(activeItem.uploadId)?.bytesUploaded ?: 0L
+                ).coerceAtMost(activeItem.fileSize)
+                val pauseMsg = if (activeItem.uploadId in pausedUploadIds) null else pausedOrOffline.message
+                pendingUploadDao.upsert(
+                    activeItem.copy(
+                        stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
+                        bytesUploaded = latestBytes,
+                        status = SyncStatus.PENDING.name,
+                        lastError = pauseMsg
+                    )
+                )
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = "up_${activeItem.uploadId}",
+                        fileInternalId = activeItem.uploadId,
+                        fileName = activeItem.originalFilename,
+                        mimeType = activeItem.mimeType,
+                        direction = TransferDirection.UPLOAD.name,
+                        totalBytes = activeItem.fileSize,
+                        transferredBytes = latestBytes,
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.PAUSED.name,
+                        errorMessage = pauseMsg,
+                        createdAt = activeItem.createdAt,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                if (tracked != null) {
+                    backupTrackedFileDao.upsert(
+                        tracked.copy(
+                            status = BackupFileStatus.QUEUED.name,
+                            lastError = null,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                return@coroutineScope false
+            }
+
+            var itemSucceeded = false
+            finalOutcome.fold(
+                onSuccess = { confirmedMsg ->
+                    val latestPending = pendingUploadDao.findById(activeItem.uploadId) ?: activeItem.copy(
+                        tempMessageId = confirmedMsg.messageId,
+                        telegramFileId = confirmedMsg.fileId ?: activeItem.telegramFileId
+                    )
+                    promotePendingUpload(latestPending, confirmedMsg)
+                    itemSucceeded = true
+                },
+                onFailure = { err ->
+                    val rawMsg = err.message ?: "Upload failed"
+                    val rateLimitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(
+                        code = (err as? com.example.telegram.TdLibException)?.code ?: 0,
+                        message = rawMsg
+                    )
+                    val msg = if (rateLimitSec != null) {
+                        "Telegram rate limit — queued to retry after ${rateLimitSec}s"
+                    } else {
+                        rawMsg
+                    }
+                    val nextStatus = if (rateLimitSec != null) SyncStatus.PENDING.name else SyncStatus.FAILED.name
+                    val nextTransferStatus = if (rateLimitSec != null) TransferStatus.PAUSED.name else TransferStatus.FAILED.name
+                    clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+                    cleanupPendingTempArtifacts(activeItem)
+                    speedTracker.remove("up_${activeItem.uploadId}")
+                    pendingUploadDao.upsert(
+                        activeItem.copy(
+                            stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
+                            status = nextStatus,
+                            retryCount = activeItem.retryCount + 1,
+                            lastError = msg
+                        )
+                    )
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = "up_${activeItem.uploadId}",
+                            fileInternalId = activeItem.uploadId,
+                            fileName = activeItem.originalFilename,
+                            mimeType = activeItem.mimeType,
+                            direction = TransferDirection.UPLOAD.name,
+                            totalBytes = activeItem.fileSize,
+                            transferredBytes = activeItem.bytesUploaded,
+                            speedBytesPerSec = 0L,
+                            status = nextTransferStatus,
+                            errorMessage = msg,
+                            createdAt = activeItem.createdAt,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    if (tracked != null) {
+                        backupTrackedFileDao.upsert(
+                            tracked.copy(
+                                status = if (rateLimitSec != null) BackupFileStatus.QUEUED.name else BackupFileStatus.FAILED.name,
+                                lastError = msg,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                        backupHistoryDao.insert(
+                            BackupHistoryEntity(
+                                historyId = UUID.randomUUID().toString(),
+                                eventType = BackupEventType.FAILED.name,
+                                fileName = tracked.fileName,
+                                relativePath = tracked.relativePath,
+                                fileSize = tracked.fileSize,
+                                status = if (rateLimitSec != null) "RETRY_QUEUED" else "FAILED",
+                                detail = msg
+                            )
+                        )
+                    }
+                }
+            )
+            itemSucceeded
+        }
+    }
+
+    private class PauseRequestedException : Exception("Backup paused by user")
+    private class NetworkOfflineException : Exception("Waiting for network connection to resume upload")
+
+    private data class PreparedUpload(
+        val file: File,
+        val thumbnailPath: String?,
+        val sha256: String,
+        val mediaInfo: ExtractedMediaInfo,
+        val exifSummary: String? = null,
+        val ocrText: String? = null
+    )
+
+    private sealed interface PrepareOutcome {
+        data class Ready(val data: PreparedUpload) : PrepareOutcome
+        data object BlankOrHiddenSkip : PrepareOutcome
+        data object MissingSource : PrepareOutcome
+    }
+
+    private suspend fun prepareLocalFileForUpload(item: PendingUploadEntity): PrepareOutcome {
+        if (CloudHiddenFilter.isHiddenOrBlankPending(item)) {
+            return PrepareOutcome.BlankOrHiddenSkip
+        }
+        if (item.stagedFilePath.isNotBlank()) {
+            val existing = File(item.stagedFilePath)
+            if (existing.exists() && existing.length() > 0L) {
+                if (!item.isClientEncrypted && CloudHiddenFilter.isBlankImageFile(existing, item.mimeType, item.originalFilename)) {
+                    return PrepareOutcome.BlankOrHiddenSkip
+                }
+                val sha = item.sha256Hash.ifBlank { HashUtils.sha256(existing) }
+                val mediaInfo = ExtractedMediaInfo(item.mediaWidth, item.mediaHeight, item.durationSeconds, item.thumbnailPath)
+                return PrepareOutcome.Ready(
+                    PreparedUpload(existing, item.thumbnailPath, sha, mediaInfo, item.exifSummary, item.ocrText)
+                )
+            }
+        }
+        val uri = runCatching { Uri.parse(item.sourceUri) }.getOrNull() ?: return PrepareOutcome.MissingSource
+        val safeName = HashUtils.sanitizeFilename(item.originalFilename)
+        val tempFile = File(uploadTempDir, "${item.uploadId}_$safeName")
+
+        val copyResult = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    HashUtils.sha256AndCopy(input, output)
+                }
+            } ?: throw IllegalStateException("Cannot open source URI")
+        }.getOrElse {
+            tempFile.delete()
+            return PrepareOutcome.MissingSource
+        }
+
+        if (!item.isClientEncrypted && CloudHiddenFilter.isBlankImageFile(tempFile, item.mimeType, safeName)) {
+            tempFile.delete()
+            return PrepareOutcome.BlankOrHiddenSkip
+        }
+
+        val mediaInfo = extractMediaInfo(tempFile, item.mimeType, item.uploadId)
+        val indexedMeta = if (!item.isClientEncrypted) {
+            contentIndexer.extractOnDeviceMetadata(tempFile, item.mimeType, safeName)
+        } else null
+        val resolvedExif = resolveExifSummaryWithCaptureDate(
+            uri = uri,
+            baseSummary = indexedMeta?.exifSummary ?: item.exifSummary
+        )
+        return PrepareOutcome.Ready(
+            PreparedUpload(
+                file = tempFile,
+                thumbnailPath = mediaInfo.thumbnailPath,
+                sha256 = copyResult.sha256,
+                mediaInfo = mediaInfo,
+                exifSummary = resolvedExif,
+                ocrText = indexedMeta?.extractedTextOrSummary ?: item.ocrText
+            )
+        )
+    }
+
+    private suspend fun promotePendingUpload(
+        pending: PendingUploadEntity,
+        msg: TelegramMessageRecord
+    ): Unit = promotionMutex.withLock {
+        // Ensure promotion happens at most once across sequential loop and async update listener
+        if (pendingUploadDao.findById(pending.uploadId) == null) return@withLock
+        val tracked = backupTrackedFileDao.findByPendingUploadId(pending.uploadId)
+
+        // Integrity verification: check Telegram-reported byte size matches local original when > 0
+        if (msg.fileSize > 0L && pending.fileSize > 0L && msg.fileSize != pending.fileSize) {
+            val mismatchError = "Integrity verification failed: size mismatch (${msg.fileSize} vs ${pending.fileSize} bytes)"
+            cleanupPendingTempArtifacts(pending)
+            clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
+            speedTracker.remove("up_${pending.uploadId}")
+            pendingUploadDao.upsert(
+                pending.copy(
+                    stagedFilePath = if (pending.sourceUri.isNotBlank()) "" else pending.stagedFilePath,
+                    status = SyncStatus.FAILED.name,
+                    retryCount = pending.retryCount + 1,
+                    lastError = mismatchError
+                )
+            )
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = "up_${pending.uploadId}",
+                    fileInternalId = pending.uploadId,
+                    fileName = pending.originalFilename,
+                    mimeType = pending.mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = pending.fileSize,
+                    transferredBytes = pending.bytesUploaded.coerceIn(0L, pending.fileSize.coerceAtLeast(pending.bytesUploaded)),
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.FAILED.name,
+                    errorMessage = mismatchError,
+                    createdAt = pending.createdAt,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            if (tracked != null) {
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        status = BackupFileStatus.FAILED.name,
+                        lastError = mismatchError,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                backupHistoryDao.insert(
+                    BackupHistoryEntity(
+                        historyId = UUID.randomUUID().toString(),
+                        eventType = BackupEventType.FAILED.name,
+                        fileName = tracked.fileName,
+                        relativePath = tracked.relativePath,
+                        fileSize = pending.fileSize,
+                        status = "FAILED",
+                        detail = mismatchError
+                    )
+                )
+            }
+            return@withLock
+        }
+
+        val existingByMsg = cloudFileDao.findByMessageId(msg.chatId, msg.messageId)
+        val existingTarget = pending.replaceExistingFileId?.let { cloudFileDao.getFileById(it) }
+            ?: existingByMsg
+        if (existingTarget != null && pending.replaceExistingFileId != null) {
+            fileVersionDao.insert(
+                FileVersionEntity(
+                    versionId = UUID.randomUUID().toString(),
+                    fileInternalId = existingTarget.internalId,
+                    versionNumber = existingTarget.versionNumber,
+                    telegramChannelId = existingTarget.telegramChannelId,
+                    telegramMessageId = existingTarget.telegramMessageId,
+                    telegramFileId = existingTarget.telegramFileId,
+                    telegramRemoteFileId = existingTarget.telegramRemoteFileId,
+                    originalFilename = existingTarget.originalFilename,
+                    mimeType = existingTarget.mimeType,
+                    fileSize = existingTarget.fileSize,
+                    sha256Hash = existingTarget.sha256Hash,
+                    createdAt = existingTarget.uploadTimestamp,
+                    isClientEncrypted = existingTarget.isClientEncrypted,
+                    note = "Snapshot before upload v${existingTarget.versionNumber + 1}"
+                )
+            )
+        }
+
+        val resolvedId = pending.replaceExistingFileId ?: existingTarget?.internalId ?: pending.uploadId
+        val nextVersion = if (pending.replaceExistingFileId != null && existingTarget != null) {
+            existingTarget.versionNumber + 1
+        } else {
+            existingTarget?.versionNumber ?: 1
+        }
+        if (existingByMsg != null && existingByMsg.internalId != resolvedId) {
+            cloudFileDao.deleteByIds(listOf(existingByMsg.internalId))
+        }
+        val isReplacingVersion = pending.replaceExistingFileId != null && existingTarget != null
+        if (isReplacingVersion) {
+            existingTarget?.localCachedPath?.let { runCatching { File(it).delete() } }
+            if (!pending.thumbnailPath.isNullOrBlank()) {
+                existingTarget?.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+            }
+        }
+        val resolvedThumbPath = if (isReplacingVersion) {
+            pending.thumbnailPath ?: existingTarget?.thumbnailLocalPath
+        } else {
+            pending.thumbnailPath ?: existingTarget?.thumbnailLocalPath
+        }
+        val resolvedCachedPath = if (isReplacingVersion) null else existingTarget?.localCachedPath
+
+        val cloudFile = CloudFileEntity(
+            internalId = resolvedId,
+            telegramChannelId = msg.chatId,
+            telegramMessageId = msg.messageId,
+            telegramFileId = msg.fileId ?: pending.telegramFileId,
+            telegramRemoteFileId = msg.remoteFileId,
+            originalFilename = pending.originalFilename,
+            mimeType = pending.mimeType,
+            fileSize = pending.fileSize,
+            sha256Hash = pending.sha256Hash,
+            uploadTimestamp = pending.createdAt,
+            folderId = pending.folderId ?: existingTarget?.folderId,
+            relativePath = pending.relativePath ?: existingTarget?.relativePath,
+            albumId = pending.albumId ?: existingTarget?.albumId,
+            thumbnailLocalPath = resolvedThumbPath,
+            thumbnailFileId = msg.thumbnailFileId,
+            thumbnailRemoteFileId = msg.thumbnailRemoteFileId,
+            localCachedPath = resolvedCachedPath,
+            isOfflinePinned = existingTarget?.isOfflinePinned ?: false,
+            mediaWidth = if (pending.mediaWidth > 0) pending.mediaWidth else existingTarget?.mediaWidth ?: msg.width,
+            mediaHeight = if (pending.mediaHeight > 0) pending.mediaHeight else existingTarget?.mediaHeight ?: msg.height,
+            durationSeconds = if (pending.durationSeconds > 0) pending.durationSeconds else existingTarget?.durationSeconds ?: msg.durationSeconds,
+            syncStatus = SyncStatus.SYNCED.name,
+            isFavorite = existingTarget?.isFavorite ?: false,
+            isVaultLocked = pending.isVaultLocked || (existingTarget?.isVaultLocked ?: false),
+            isClientEncrypted = pending.isClientEncrypted,
+            ocrText = pending.ocrText,
+            exifSummary = pending.exifSummary,
+            versionNumber = nextVersion
+        )
+        cloudFileDao.upsert(cloudFile)
+        // Save upload-time SHA-256 and perceptual photo fingerprint so Duplicate Finder avoids re-downloading new uploads
+        attachedFingerprintDao?.let { fpDao ->
+            runCatching {
+                val photoFp = if (cloudFile.isImage && !cloudFile.isClientEncrypted) {
+                    val sourceFile = cloudFile.thumbnailLocalPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                    sourceFile?.let {
+                        com.example.backup.PerceptualImageHasher.computeFingerprintFromFile(
+                            file = it,
+                            knownWidth = cloudFile.mediaWidth,
+                            knownHeight = cloudFile.mediaHeight
+                        )
+                    }
+                } else null
+                if (cloudFile.sha256Hash.isNotBlank() || photoFp != null) {
+                    fpDao.upsert(
+                        com.example.database.CloudFileFingerprintEntity(
+                            internalId = cloudFile.internalId,
+                            telegramChannelId = cloudFile.telegramChannelId,
+                            fileSize = cloudFile.fileSize,
+                            versionNumber = cloudFile.versionNumber,
+                            sha256Hash = cloudFile.sha256Hash,
+                            photoPHash = photoFp?.pHash,
+                            photoDHash = photoFp?.dHash,
+                            photoNormHash = photoFp?.normHash,
+                            photoAspectRatio = photoFp?.aspectRatio ?: 0f,
+                            photoWidth = photoFp?.widthPx ?: cloudFile.mediaWidth,
+                            photoHeight = photoFp?.heightPx ?: cloudFile.mediaHeight,
+                            fingerprintVersion = com.example.backup.MediaContentFingerprinter.FINGERPRINT_SCHEMA_VERSION,
+                            status = if (cloudFile.isImage && photoFp == null) {
+                                com.example.database.FingerprintStatus.PENDING.name
+                            } else if (cloudFile.isVideo || cloudFile.isAudio || cloudFile.isDocument) {
+                                com.example.database.FingerprintStatus.PENDING.name
+                            } else {
+                                com.example.database.FingerprintStatus.OK.name
+                            },
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+        }
+        pendingUploadDao.deleteById(pending.uploadId)
+        clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
+        cleanupPendingTempArtifacts(pending)
+        speedTracker.remove("up_${pending.uploadId}")
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = "up_${pending.uploadId}",
+                fileInternalId = cloudFile.internalId,
+                fileName = cloudFile.originalFilename,
+                mimeType = cloudFile.mimeType,
+                direction = TransferDirection.UPLOAD.name,
+                totalBytes = cloudFile.fileSize,
+                transferredBytes = cloudFile.fileSize,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.COMPLETED.name,
+                createdAt = pending.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+
+        if (tracked != null) {
+            val isModification = tracked.status == BackupFileStatus.MODIFIED.name
+            backupTrackedFileDao.upsert(
+                tracked.copy(
+                    cloudFileInternalId = cloudFile.internalId,
+                    telegramMessageId = msg.messageId,
+                    telegramFileId = msg.fileId ?: pending.telegramFileId,
+                    pendingUploadId = null,
+                    status = BackupFileStatus.BACKED_UP.name,
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            val allTrackedInFolder = backupTrackedFileDao.getByTreeUri(tracked.treeUri)
+            val backedUpFiles = allTrackedInFolder.filter { it.status == BackupFileStatus.BACKED_UP.name }
+            backupFolderDao.getByTreeUri(tracked.treeUri)?.let { folderCfg ->
+                backupFolderDao.upsert(
+                    folderCfg.copy(
+                        totalFilesDetected = allTrackedInFolder.count { it.status != BackupFileStatus.LOCAL_DELETED.name },
+                        backedUpFilesCount = backedUpFiles.size,
+                        totalBackedUpBytes = backedUpFiles.sumOf { it.fileSize }
+                    )
+                )
+            }
+            backupHistoryDao.insert(
+                BackupHistoryEntity(
+                    historyId = UUID.randomUUID().toString(),
+                    eventType = if (isModification) BackupEventType.MODIFIED.name else BackupEventType.UPLOADED.name,
+                    fileName = pending.originalFilename,
+                    relativePath = tracked.relativePath,
+                    fileSize = pending.fileSize,
+                    status = "SUCCESS",
+                    detail = "Verified ${HashUtils.formatBytes(pending.fileSize)} • SHA-256 ${pending.sha256Hash.take(12)}...",
+                    telegramMessageId = msg.messageId
+                )
+            )
+            settingsRepository.setLastBackupTimestamp(System.currentTimeMillis())
+        }
+    }
+
+    private fun cleanupPendingTempArtifacts(pending: PendingUploadEntity) {
+        if (pending.stagedFilePath.isNotBlank()) {
+            val f = File(pending.stagedFilePath)
+            // Only delete files inside our app cache/staging dirs — never touch original user files!
+            if (f.absolutePath.startsWith(uploadTempDir.absolutePath) ||
+                f.absolutePath.startsWith(legacyStagingDir.absolutePath)
+            ) {
+                f.delete()
+            }
+        }
+    }
+
+    fun cleanupOrphanedUploadTempFiles() {
+        val cutoff = System.currentTimeMillis() - (2 * 60 * 60 * 1000L)
+        uploadTempDir.listFiles()?.forEach { file ->
+            if (file.lastModified() < cutoff) file.delete()
+        }
+        if (legacyStagingDir.exists()) {
+            legacyStagingDir.listFiles()?.forEach { file ->
+                if (file.lastModified() < cutoff) file.delete()
+            }
+        }
+    }
+
+    /**
+     * Downloads files from Telegram storage channel, verifies SHA-256 checksums,
+     * and writes them to a SAF destination directory preserving their exact original
+     * folder hierarchy (`Documents/University/Notes.pdf`) and filenames.
+     */
+    suspend fun restoreFilesToTree(
+        files: List<CloudFileEntity>,
+        destinationTreeUri: Uri,
+        onProgress: (completed: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> }
+    ): Result<RestoreSummary> = withContext(Dispatchers.IO) {
+        val rootDoc = DocumentFile.fromTreeUri(context, destinationTreeUri)
+            ?: return@withContext Result.failure(IllegalArgumentException("Cannot access selected destination folder"))
+
+        val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+        var restored = 0
+        var verified = 0
+        var failed = 0
+
+        files.forEachIndexed { index, entity ->
+            onProgress(index, files.size, entity.originalFilename)
+            val downloaded = downloadFile(entity.internalId, pinOffline = false).getOrNull()
+            if (downloaded == null || !downloaded.exists()) {
+                failed++
+                backupHistoryDao.insert(
+                    BackupHistoryEntity(
+                        historyId = UUID.randomUUID().toString(),
+                        eventType = BackupEventType.FAILED.name,
+                        fileName = entity.originalFilename,
+                        relativePath = entity.relativePath ?: entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = "FAILED",
+                        detail = "Restore download from Telegram failed"
+                    )
+                )
+                return@forEachIndexed
+            }
+
+            // Verify SHA-256 checksum when present
+            var checksumOk = true
+            if (entity.sha256Hash.isNotBlank()) {
+                val downloadedSha = HashUtils.sha256(downloaded)
+                checksumOk = downloadedSha.equals(entity.sha256Hash, ignoreCase = true)
+            }
+            if (!checksumOk) {
+                failed++
+                backupHistoryDao.insert(
+                    BackupHistoryEntity(
+                        historyId = UUID.randomUUID().toString(),
+                        eventType = BackupEventType.FAILED.name,
+                        fileName = entity.originalFilename,
+                        relativePath = entity.relativePath ?: entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = "FAILED",
+                        detail = "SHA-256 verification failed during restore"
+                    )
+                )
+                return@forEachIndexed
+            }
+            verified++
+
+            val directorySegments = resolveDirectorySegments(entity, foldersMap)
+            var targetDir = rootDoc
+            for (segment in directorySegments) {
+                val existing = targetDir.findFile(segment)
+                targetDir = if (existing != null && existing.isDirectory) {
+                    existing
+                } else {
+                    targetDir.createDirectory(segment) ?: targetDir
+                }
+            }
+
+            val existingTarget = targetDir.findFile(entity.originalFilename)
+            existingTarget?.delete()
+            val outDoc = targetDir.createFile(entity.mimeType, entity.originalFilename)
+            if (outDoc == null) {
+                failed++
+                return@forEachIndexed
+            }
+
+            val writeOk = runCatching {
+                context.contentResolver.openOutputStream(outDoc.uri)?.use { out ->
+                    downloaded.inputStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var read = input.read(buffer)
+                        while (read >= 0) {
+                            if (read > 0) out.write(buffer, 0, read)
+                            read = input.read(buffer)
+                        }
+                        out.flush()
+                    }
+                } ?: throw IllegalStateException("Cannot write destination file")
+            }.isSuccess
+
+            if (writeOk) {
+                restored++
+                backupHistoryDao.insert(
+                    BackupHistoryEntity(
+                        historyId = UUID.randomUUID().toString(),
+                        eventType = BackupEventType.RESTORED.name,
+                        fileName = entity.originalFilename,
+                        relativePath = entity.relativePath ?: entity.originalFilename,
+                        fileSize = entity.fileSize,
+                        status = "SUCCESS",
+                        detail = "Restored & SHA-256 verified",
+                        telegramMessageId = entity.telegramMessageId
+                    )
+                )
+            } else {
+                failed++
+            }
+        }
+
+        evictCacheIfExceedsLimit()
+        onProgress(files.size, files.size, "")
+        Result.success(RestoreSummary(restoredCount = restored, verifiedCount = verified, failedCount = failed))
+    }
+
+    private fun resolveDirectorySegments(
+        entity: CloudFileEntity,
+        foldersMap: Map<String, VirtualFolderEntity>
+    ): List<String> {
+        val rel = entity.relativePath
+        if (!rel.isNullOrBlank()) {
+            val parts = rel.split('/').filter { it.isNotBlank() }
+            if (parts.size > 1) {
+                return parts.dropLast(1)
+            }
+        }
+        val chain = mutableListOf<String>()
+        var cursorId = entity.folderId
+        val visited = mutableSetOf<String>()
+        while (cursorId != null && visited.add(cursorId)) {
+            val folder = foldersMap[cursorId] ?: break
+            chain.add(0, folder.name)
+            cursorId = folder.parentFolderId
+        }
+        return chain
+    }
+
+    suspend fun cancelActiveDownload(internalId: String) {
+        val fileId = activeDownloadFileIds.remove(internalId)
+        if (fileId != null) {
+            downloadFileIdToInternalId.remove(fileId)
+            runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+            val current = _activeDownloadProgress.value.toMutableMap()
+            current.remove(fileId)
+            _activeDownloadProgress.value = current
+        }
+        val dlTransferId = "dl_$internalId"
+        speedTracker.remove(dlTransferId)
+        downloadDbThrottleMs.remove(dlTransferId)
+        trackedDownloadIds.remove(internalId)
+        clearDownloadIntent(internalId)
+        transferRecordDao.findById(dlTransferId)?.let { rec ->
+            if (rec.status == TransferStatus.ACTIVE.name ||
+                rec.status == TransferStatus.PENDING.name ||
+                rec.status == TransferStatus.INITIALIZING.name
+            ) {
+                transferRecordDao.upsert(
+                    rec.copy(
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.CANCELLED.name,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        activeDownloadJobs.remove(internalId)?.cancel()
+        inFlightDownloads.remove(internalId)?.complete(
+            Result.failure(CancellationException("Download cancelled"))
+        )
+    }
+
+    private fun saveDownloadIntent(internalId: String, mode: String) {
+        galleryExportPrefs.edit().putString("mode_$internalId", mode).apply()
+    }
+
+    private fun getDownloadIntent(internalId: String): String? =
+        galleryExportPrefs.getString("mode_$internalId", null)
+
+    private fun clearDownloadIntent(internalId: String) {
+        galleryExportPrefs.edit().remove("mode_$internalId").apply()
+    }
+
+    /**
+     * Immediately registers one or more downloads in the central Transfer Manager (`transfer_records`)
+     * before any network initialization begins, preventing duplicate entries on repeated taps
+     * and scheduling durable background execution via [TransferDownloadWorker].
+     */
+    suspend fun enqueueDownloads(
+        internalIds: List<String>,
+        exportToGallery: Boolean = false,
+        pinOffline: Boolean = !exportToGallery
+    ): EnqueueDownloadResult = withContext(Dispatchers.IO) {
+        val uniqueIds = internalIds.asSequence().filter { it.isNotBlank() }.distinct().toList()
+        if (uniqueIds.isEmpty()) return@withContext EnqueueDownloadResult(0, 0, 0)
+
+        var queuedCount = 0
+        var alreadyActiveCount = 0
+        var skippedCount = 0
+        val now = System.currentTimeMillis()
+        val intentMode = when {
+            exportToGallery && pinOffline -> INTENT_BOTH
+            exportToGallery -> INTENT_GALLERY
+            else -> INTENT_OFFLINE
+        }
+
+        for ((index, internalId) in uniqueIds.withIndex()) {
+            if (tombstoneStore.isCloudDeleted(internalId)) {
+                skippedCount++
+                continue
+            }
+            val entity = cloudFileDao.getFileById(internalId)
+            if (entity == null || entity.isDeleted) {
+                skippedCount++
+                continue
+            }
+
+            val dlTransferId = "dl_$internalId"
+            val existingRec = transferRecordDao.findById(dlTransferId)
+            val alreadyRunning = inFlightDownloads.containsKey(internalId) ||
+                existingRec?.status == TransferStatus.PENDING.name ||
+                existingRec?.status == TransferStatus.INITIALIZING.name ||
+                existingRec?.status == TransferStatus.ACTIVE.name
+
+            if (alreadyRunning) {
+                alreadyActiveCount++
+                if (exportToGallery && getDownloadIntent(internalId) != INTENT_BOTH) {
+                    saveDownloadIntent(internalId, INTENT_BOTH)
+                }
+                continue
+            }
+
+            saveDownloadIntent(internalId, intentMode)
+            trackedDownloadIds.add(internalId)
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = dlTransferId,
+                    fileInternalId = entity.internalId,
+                    fileName = entity.originalFilename,
+                    mimeType = entity.mimeType,
+                    direction = TransferDirection.DOWNLOAD.name,
+                    totalBytes = entity.fileSize.coerceAtLeast(0L),
+                    transferredBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.PENDING.name,
+                    errorMessage = null,
+                    createdAt = existingRec?.createdAt ?: (now + index),
+                    updatedAt = now + index
+                )
+            )
+            queuedCount++
+        }
+
+        if (queuedCount > 0) {
+            TransferDownloadWorker.enqueue(context)
+            scope.launch(Dispatchers.IO) {
+                processPendingDownloads()
+            }
+        }
+        EnqueueDownloadResult(
+            queuedCount = queuedCount,
+            alreadyActiveCount = alreadyActiveCount,
+            skippedCount = skippedCount
+        )
+    }
+
+    suspend fun hasActionableDownloads(): Boolean = withContext(Dispatchers.IO) {
+        transferRecordDao.getAllTransfers().any { rec ->
+            rec.direction == TransferDirection.DOWNLOAD.name &&
+                (rec.status == TransferStatus.PENDING.name ||
+                    rec.status == TransferStatus.INITIALIZING.name ||
+                    rec.status == TransferStatus.ACTIVE.name)
+        }
+    }
+
+    suspend fun reconcileInterruptedDownloadsOnStartup() = withContext(Dispatchers.IO) {
+        val records = transferRecordDao.getAllTransfers()
+        val now = System.currentTimeMillis()
+        var needsWorker = false
+        val pendingById = pendingUploadDao.getActionableUploads().associateBy { it.uploadId }
+
+        // Clean up any stale SYNCED pending uploads that finished before process exit.
+        for (pending in pendingById.values) {
+            if (pending.status == SyncStatus.SYNCED.name) {
+                val existingCloud = pending.sha256Hash.takeIf { it.isNotBlank() }?.let {
+                    cloudFileDao.findBySha256AnyChannel(it)
+                }
+                if (existingCloud != null) {
+                    pendingUploadDao.deleteById(pending.uploadId)
+                    clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = "up_${pending.uploadId}",
+                            fileInternalId = existingCloud.internalId,
+                            fileName = pending.originalFilename,
+                            mimeType = pending.mimeType,
+                            direction = TransferDirection.UPLOAD.name,
+                            totalBytes = pending.fileSize,
+                            transferredBytes = pending.fileSize,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.COMPLETED.name,
+                            errorMessage = null,
+                            createdAt = pending.createdAt,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+        }
+
+        for (rec in records) {
+            if (rec.direction == TransferDirection.UPLOAD.name) {
+                if (rec.status == TransferStatus.ACTIVE.name || rec.status == TransferStatus.INITIALIZING.name) {
+                    val uploadId = rec.transferId.removePrefix("up_")
+                    val stillPending = pendingUploadDao.findById(uploadId)
+                    val cloudMatch = rec.fileInternalId?.let { cloudFileDao.getFileById(it) }
+                        ?.takeIf { it.syncStatus == SyncStatus.SYNCED.name && it.telegramMessageId > 0L }
+                    when {
+                        cloudMatch != null || stillPending?.status == SyncStatus.SYNCED.name -> {
+                            transferRecordDao.upsert(
+                                rec.copy(
+                                    status = TransferStatus.COMPLETED.name,
+                                    transferredBytes = maxOf(rec.transferredBytes, rec.totalBytes),
+                                    speedBytesPerSec = 0L,
+                                    errorMessage = null,
+                                    updatedAt = now
+                                )
+                            )
+                        }
+                        stillPending == null -> {
+                            transferRecordDao.upsert(
+                                rec.copy(
+                                    status = TransferStatus.FAILED.name,
+                                    speedBytesPerSec = 0L,
+                                    errorMessage = rec.errorMessage ?: "Upload interrupted — tap Retry",
+                                    updatedAt = now
+                                )
+                            )
+                        }
+                        else -> {
+                            transferRecordDao.upsert(
+                                rec.copy(
+                                    status = TransferStatus.PENDING.name,
+                                    speedBytesPerSec = 0L,
+                                    updatedAt = now
+                                )
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
+            if (rec.direction != TransferDirection.DOWNLOAD.name) continue
+            val internalId = rec.fileInternalId ?: rec.transferId.removePrefix("dl_")
+            if (rec.status == TransferStatus.ACTIVE.name || rec.status == TransferStatus.INITIALIZING.name) {
+                if (!inFlightDownloads.containsKey(internalId)) {
+                    val entity = cloudFileDao.getFileById(internalId)
+                    val cachedFile = entity?.localCachedPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    val isAlreadyVerified = entity != null && cachedFile != null &&
+                        MediaIdentityUtils.doesCachePathMatchEntityVersion(cachedFile.absolutePath, entity) &&
+                        MediaIdentityUtils.validateCachedMediaFile(
+                            file = cachedFile,
+                            expectedSize = entity.fileSize,
+                            expectedSha256 = entity.sha256Hash,
+                            verifySha256 = !entity.isClientEncrypted && entity.sha256Hash.isNotBlank() && entity.fileSize <= 32L * 1024L * 1024L
+                        )
+                    if (isAlreadyVerified) {
+                        val size = cachedFile!!.length().coerceAtLeast(rec.totalBytes)
+                        transferRecordDao.upsert(
+                            rec.copy(
+                                transferredBytes = size,
+                                totalBytes = size,
+                                speedBytesPerSec = 0L,
+                                status = TransferStatus.COMPLETED.name,
+                                errorMessage = null,
+                                updatedAt = now
+                            )
+                        )
+                    } else {
+                        transferRecordDao.upsert(
+                            rec.copy(
+                                status = TransferStatus.PENDING.name,
+                                speedBytesPerSec = 0L,
+                                updatedAt = now
+                            )
+                        )
+                        needsWorker = true
+                    }
+                }
+            } else if (rec.status == TransferStatus.PENDING.name) {
+                needsWorker = true
+            }
+        }
+        if (needsWorker) {
+            TransferDownloadWorker.enqueue(context)
+        }
+    }
+
+    suspend fun processPendingDownloads() = downloadProcessingMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val semaphore = Semaphore(3)
+            while (true) {
+                val pending = transferRecordDao.getAllTransfers()
+                    .filter { rec ->
+                        rec.direction == TransferDirection.DOWNLOAD.name &&
+                            rec.status == TransferStatus.PENDING.name
+                    }
+                    .sortedBy { it.createdAt }
+                if (pending.isEmpty()) break
+
+                coroutineScope {
+                    pending.map { rec ->
+                        async {
+                            semaphore.withPermit {
+                                val internalId = rec.fileInternalId ?: rec.transferId.removePrefix("dl_")
+                                val latest = transferRecordDao.findById(rec.transferId)
+                                if (latest?.status == TransferStatus.PAUSED.name ||
+                                    latest?.status == TransferStatus.CANCELLED.name ||
+                                    latest?.status == TransferStatus.COMPLETED.name
+                                ) {
+                                    return@withPermit
+                                }
+                                val intent = getDownloadIntent(internalId)
+                                val pinOffline = intent == INTENT_OFFLINE || intent == INTENT_BOTH
+                                val exportGallery = intent == INTENT_GALLERY || intent == INTENT_BOTH
+                                downloadFile(
+                                    internalId = internalId,
+                                    pinOffline = pinOffline,
+                                    priority = 24,
+                                    trackInTransfers = true,
+                                    exportToGallery = exportGallery
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }
+    }
+
+    private suspend fun recordDownloadFailure(
+        dlTransferId: String,
+        entity: CloudFileEntity?,
+        fallbackInternalId: String,
+        error: Throwable,
+        createdAtHint: Long
+    ) {
+        speedTracker.remove(dlTransferId)
+        downloadDbThrottleMs.remove(dlTransferId)
+        trackedDownloadIds.remove(entity?.internalId ?: fallbackInternalId)
+        val existingRec = transferRecordDao.findById(dlTransferId)
+        val pausedByUser = existingRec?.status == TransferStatus.PAUSED.name
+        val cancelledByUser = !pausedByUser && (
+            error is CancellationException ||
+                existingRec?.status == TransferStatus.CANCELLED.name
+            )
+        val preservedBytes = existingRec?.transferredBytes ?: 0L
+        val nextStatus = when {
+            pausedByUser -> TransferStatus.PAUSED.name
+            cancelledByUser -> TransferStatus.CANCELLED.name
+            else -> TransferStatus.FAILED.name
+        }
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = dlTransferId,
+                fileInternalId = entity?.internalId ?: existingRec?.fileInternalId ?: fallbackInternalId,
+                fileName = entity?.originalFilename ?: existingRec?.fileName ?: "Download",
+                mimeType = entity?.mimeType ?: existingRec?.mimeType ?: "application/octet-stream",
+                direction = TransferDirection.DOWNLOAD.name,
+                totalBytes = entity?.fileSize ?: existingRec?.totalBytes ?: 0L,
+                transferredBytes = if (pausedByUser || cancelledByUser) preservedBytes else 0L,
+                speedBytesPerSec = 0L,
+                status = nextStatus,
+                errorMessage = if (pausedByUser || cancelledByUser) null else (error.message ?: "Download failed"),
+                createdAt = existingRec?.createdAt ?: createdAtHint,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun downloadFile(
+        internalId: String,
+        pinOffline: Boolean = false,
+        priority: Int = 24,
+        trackInTransfers: Boolean = pinOffline,
+        exportToGallery: Boolean = false
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val shouldTrack = trackInTransfers || pinOffline || exportToGallery
+        val entity = cloudFileDao.getFileById(internalId)
+        if (entity == null) {
+            if (shouldTrack) {
+                recordDownloadFailure(
+                    dlTransferId = "dl_$internalId",
+                    entity = null,
+                    fallbackInternalId = internalId,
+                    error = IllegalArgumentException("File not found"),
+                    createdAtHint = System.currentTimeMillis()
+                )
+            }
+            return@withContext Result.failure(IllegalArgumentException("File not found"))
+        }
+
+        val dlTransferId = "dl_$internalId"
+        val now = System.currentTimeMillis()
+        if (shouldTrack) {
+            trackedDownloadIds.add(internalId)
+            val existingRec = transferRecordDao.findById(dlTransferId)
+            if (existingRec == null ||
+                existingRec.status == TransferStatus.PENDING.name ||
+                existingRec.status == TransferStatus.FAILED.name ||
+                existingRec.status == TransferStatus.CANCELLED.name ||
+                existingRec.status == TransferStatus.COMPLETED.name ||
+                existingRec.status == TransferStatus.PAUSED.name
+            ) {
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = dlTransferId,
+                        fileInternalId = entity.internalId,
+                        fileName = entity.originalFilename,
+                        mimeType = entity.mimeType,
+                        direction = TransferDirection.DOWNLOAD.name,
+                        totalBytes = entity.fileSize.coerceAtLeast(0L),
+                        transferredBytes = existingRec?.takeIf {
+                            it.status == TransferStatus.PAUSED.name
+                        }?.transferredBytes ?: 0L,
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.INITIALIZING.name,
+                        errorMessage = null,
+                        createdAt = existingRec?.createdAt ?: now,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+
+        val existingPath = entity.localCachedPath
+        if (!existingPath.isNullOrBlank()) {
+            val cached = File(existingPath)
+            val isValidCached = MediaIdentityUtils.doesCachePathMatchEntityVersion(existingPath, entity) &&
+                MediaIdentityUtils.validateCachedMediaFile(
+                    file = cached,
+                    expectedSize = entity.fileSize,
+                    expectedSha256 = entity.sha256Hash,
+                    verifySha256 = !entity.isClientEncrypted && entity.sha256Hash.isNotBlank() && entity.fileSize <= 32L * 1024L * 1024L
+                )
+            if (isValidCached) {
+                var finalFile = cached
+                if (exportToGallery) {
+                    val exportTarget = if (entity.isClientEncrypted) {
+                        decryptIntoEphemeralTemp(entity, cached).getOrElse { err ->
+                            if (shouldTrack) {
+                                recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                            }
+                            return@withContext Result.failure(err)
+                        }
+                    } else cached
+                    val exportRes = MediaStoreExporter.exportToTeleVaultMediaStore(
+                        context = context,
+                        sourceFile = exportTarget,
+                        displayName = entity.originalFilename,
+                        mimeType = entity.mimeType,
+                        isVideo = entity.isVideo
+                    )
+                    if (exportRes.isFailure) {
+                        val err = exportRes.exceptionOrNull() ?: IllegalStateException("Unable to save to Gallery")
+                        if (shouldTrack) {
+                            recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                        }
+                        return@withContext Result.failure(err)
+                    }
+                    clearDownloadIntent(internalId)
+                }
+                if (pinOffline) {
+                    val pinnedFile = ensureFileInOfflineDir(entity, cached)
+                    cloudFileDao.updateLocalCachePath(internalId, pinnedFile.absolutePath, entity.telegramFileId, pinnedFile.length())
+                    if (!entity.isOfflinePinned) {
+                        cloudFileDao.setOfflinePinned(internalId, true)
+                    }
+                    finalFile = pinnedFile
+                    exportOfflineDownloadPubliclyIfApplicable(entity, pinnedFile)
+                }
+                if (shouldTrack) {
+                    val size = finalFile.length().coerceAtLeast(entity.fileSize)
+                    val rec = transferRecordDao.findById(dlTransferId)
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = dlTransferId,
+                            fileInternalId = entity.internalId,
+                            fileName = entity.originalFilename,
+                            mimeType = entity.mimeType,
+                            direction = TransferDirection.DOWNLOAD.name,
+                            totalBytes = size,
+                            transferredBytes = size,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.COMPLETED.name,
+                            errorMessage = null,
+                            createdAt = rec?.createdAt ?: now,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    trackedDownloadIds.remove(internalId)
+                    speedTracker.remove(dlTransferId)
+                    downloadDbThrottleMs.remove(dlTransferId)
+                }
+                return@withContext Result.success(finalFile)
+            } else {
+                runCatching { cached.delete() }
+                cloudFileDao.updateLocalCachePath(internalId, null, null)
+            }
+        }
+
+        val newDeferred = CompletableDeferred<Result<File>>()
+        val existingDeferred = inFlightDownloads.putIfAbsent(internalId, newDeferred)
+        if (existingDeferred != null) {
+            val awaited = runCatching { existingDeferred.await() }
+                .getOrElse { Result.failure(it) }
+            if (awaited.isSuccess && pinOffline) {
+                val resFile = awaited.getOrNull()
+                if (resFile != null) {
+                    val pinned = ensureFileInOfflineDir(entity, resFile)
+                    cloudFileDao.updateLocalCachePath(internalId, pinned.absolutePath, entity.telegramFileId, pinned.length())
+                }
+                cloudFileDao.setOfflinePinned(internalId, true)
+            }
+            return@withContext awaited
+        }
+
+        val workerJob = scope.launch(Dispatchers.IO) {
+            val outcome = try {
+                executeDownloadInternal(internalId, pinOffline, priority, shouldTrack, exportToGallery)
+            } catch (ce: CancellationException) {
+                if (shouldTrack) {
+                    recordDownloadFailure(dlTransferId, entity, internalId, ce, now)
+                }
+                Result.failure(ce)
+            } catch (t: Throwable) {
+                if (shouldTrack) {
+                    recordDownloadFailure(dlTransferId, entity, internalId, t, now)
+                }
+                Result.failure(t)
+            }
+            newDeferred.complete(outcome)
+            inFlightDownloads.remove(internalId, newDeferred)
+            activeDownloadJobs.remove(internalId)
+            activeDownloadFileIds.remove(internalId)?.let { downloadFileIdToInternalId.remove(it) }
+            trackedDownloadIds.remove(internalId)
+        }
+        activeDownloadJobs[internalId] = workerJob
+
+        try {
+            newDeferred.await()
+        } catch (ce: CancellationException) {
+            throw ce
+        }
+    }
+
+    private fun ensureFileInOfflineDir(entity: CloudFileEntity, source: File): File {
+        if (source.absolutePath.startsWith(offlineDir.absolutePath)) return source
+        val target = File(offlineDir, MediaIdentityUtils.buildDiskCacheFilename(entity))
+        if (!target.exists() || target.length() != source.length()) {
+            val tempPart = File(offlineDir, "${target.name}.${UUID.randomUUID().toString().take(8)}.part")
+            source.copyTo(tempPart, overwrite = true)
+            if (target.exists()) target.delete()
+            if (!tempPart.renameTo(target)) {
+                tempPart.copyTo(target, overwrite = true)
+                tempPart.delete()
+            }
+            if (source.absolutePath.startsWith(viewTempDir.absolutePath)) {
+                runCatching { source.delete() }
+            }
+        }
+        return target
+    }
+
+    private suspend fun exportOfflineDownloadPubliclyIfApplicable(
+        entity: CloudFileEntity,
+        offlineFile: File
+    ) {
+        if (entity.isVaultLocked) return
+        if (entity.isImage || entity.isVideo) return
+        if (!offlineFile.exists() || offlineFile.length() <= 0L) return
+
+        var tempDecrypted: File? = null
+        try {
+            val exportSource = if (entity.isClientEncrypted) {
+                val decrypted = decryptIntoEphemeralTemp(entity, offlineFile).getOrNull() ?: return
+                tempDecrypted = decrypted
+                decrypted
+            } else {
+                offlineFile
+            }
+            PublicMediaStoreExporter.exportDownloadedFileToPublicStorage(
+                context = context,
+                sourceFile = exportSource,
+                displayName = entity.originalFilename,
+                mimeType = entity.mimeType
+            ).onFailure { err ->
+                Log.w(TAG, "Public export skipped/failed for ${entity.originalFilename}: ${err.message}")
+            }
+        } finally {
+            if (tempDecrypted != null) {
+                runCatching { tempDecrypted.delete() }
+            }
+        }
+    }
+
+    private suspend fun executeDownloadInternal(
+        internalId: String,
+        pinOffline: Boolean,
+        priority: Int,
+        trackInTransfers: Boolean = pinOffline,
+        exportToGallery: Boolean = false
+    ): Result<File> {
+        val dlTransferId = "dl_$internalId"
+        val now = System.currentTimeMillis()
+        val entity = cloudFileDao.getFileById(internalId)
+        if (entity == null) {
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, null, internalId, IllegalArgumentException("File not found"), now)
+            }
+            return Result.failure(IllegalArgumentException("File not found"))
+        }
+
+        val existingPath = entity.localCachedPath
+        if (!existingPath.isNullOrBlank()) {
+            val cached = File(existingPath)
+            val isValidCached = MediaIdentityUtils.doesCachePathMatchEntityVersion(existingPath, entity) &&
+                MediaIdentityUtils.validateCachedMediaFile(
+                    file = cached,
+                    expectedSize = entity.fileSize,
+                    expectedSha256 = entity.sha256Hash,
+                    verifySha256 = !entity.isClientEncrypted && entity.sha256Hash.isNotBlank() && entity.fileSize <= 32L * 1024L * 1024L
+                )
+            if (isValidCached) {
+                var finalTarget = cached
+                if (exportToGallery) {
+                    val exportSource = if (entity.isClientEncrypted) {
+                        decryptIntoEphemeralTemp(entity, cached).getOrElse { err ->
+                            if (trackInTransfers) {
+                                recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                            }
+                            return Result.failure(err)
+                        }
+                    } else cached
+                    MediaStoreExporter.exportToTeleVaultMediaStore(
+                        context = context,
+                        sourceFile = exportSource,
+                        displayName = entity.originalFilename,
+                        mimeType = entity.mimeType,
+                        isVideo = entity.isVideo
+                    ).onFailure { err ->
+                        if (trackInTransfers) {
+                            recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                        }
+                        return Result.failure(err)
+                    }
+                    clearDownloadIntent(internalId)
+                }
+                if (pinOffline) {
+                    val pinned = ensureFileInOfflineDir(entity, cached)
+                    cloudFileDao.updateLocalCachePath(internalId, pinned.absolutePath, entity.telegramFileId, pinned.length())
+                    if (!entity.isOfflinePinned) {
+                        cloudFileDao.setOfflinePinned(internalId, true)
+                    }
+                    finalTarget = pinned
+                    exportOfflineDownloadPubliclyIfApplicable(entity, pinned)
+                }
+                if (trackInTransfers) {
+                    val finalBytes = finalTarget.length().coerceAtLeast(entity.fileSize)
+                    val existingRec = transferRecordDao.findById(dlTransferId)
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = dlTransferId,
+                            fileInternalId = entity.internalId,
+                            fileName = entity.originalFilename,
+                            mimeType = entity.mimeType,
+                            direction = TransferDirection.DOWNLOAD.name,
+                            totalBytes = finalBytes,
+                            transferredBytes = finalBytes,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.COMPLETED.name,
+                            errorMessage = null,
+                            createdAt = existingRec?.createdAt ?: now,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    speedTracker.remove(dlTransferId)
+                    downloadDbThrottleMs.remove(dlTransferId)
+                }
+                return Result.success(finalTarget)
+            } else {
+                runCatching { cached.delete() }
+                cloudFileDao.updateLocalCachePath(internalId, null, null)
+            }
+        }
+
+        val initialRec = if (trackInTransfers) transferRecordDao.findById(dlTransferId) else null
+        if (trackInTransfers) {
+            trackedDownloadIds.add(entity.internalId)
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = dlTransferId,
+                    fileInternalId = entity.internalId,
+                    fileName = entity.originalFilename,
+                    mimeType = entity.mimeType,
+                    direction = TransferDirection.DOWNLOAD.name,
+                    totalBytes = entity.fileSize.coerceAtLeast(0L),
+                    transferredBytes = initialRec?.transferredBytes ?: 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.INITIALIZING.name,
+                    errorMessage = null,
+                    createdAt = initialRec?.createdAt ?: now,
+                    updatedAt = now
+                )
+            )
+        }
+
+        var resolvedFileId = entity.telegramFileId ?: entity.telegramRemoteFileId?.let { remoteId ->
+            tdLibGateway.resolveRemoteFileId(remoteId).getOrNull()
+        }
+        if (resolvedFileId == null && entity.telegramMessageId > 0L) {
+            val freshMsg = tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            if (freshMsg != null) {
+                cloudFileDao.updateTelegramHandles(
+                    internalId = entity.internalId,
+                    fileId = freshMsg.fileId,
+                    remoteFileId = freshMsg.remoteFileId,
+                    thumbFileId = freshMsg.thumbnailFileId,
+                    thumbRemoteFileId = freshMsg.thumbnailRemoteFileId,
+                    fileSize = freshMsg.fileSize
+                )
+                resolvedFileId = freshMsg.fileId ?: freshMsg.remoteFileId?.let {
+                    tdLibGateway.refreshRemoteFileId(it).getOrNull()
+                }
+            }
+        }
+
+        var activeFileId = resolvedFileId ?: run {
+            val missingErr = IllegalStateException("Telegram file reference unavailable")
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, entity, internalId, missingErr, now)
+            }
+            return Result.failure(missingErr)
+        }
+
+        if (trackInTransfers) {
+            val latestRec = transferRecordDao.findById(dlTransferId)
+            if (latestRec?.status == TransferStatus.PAUSED.name) {
+                return Result.failure(CancellationException("Download paused"))
+            }
+            if (latestRec?.status == TransferStatus.CANCELLED.name) {
+                return Result.failure(CancellationException("Download cancelled"))
+            }
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = dlTransferId,
+                    fileInternalId = entity.internalId,
+                    fileName = entity.originalFilename,
+                    mimeType = entity.mimeType,
+                    direction = TransferDirection.DOWNLOAD.name,
+                    totalBytes = entity.fileSize.coerceAtLeast(0L),
+                    transferredBytes = latestRec?.transferredBytes ?: 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.ACTIVE.name,
+                    errorMessage = null,
+                    createdAt = latestRec?.createdAt ?: now,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+
+        activeDownloadFileIds[entity.internalId] = activeFileId
+        downloadFileIdToInternalId[activeFileId] = entity.internalId
+        var downloadResult = tdLibGateway.downloadFile(activeFileId, priority = priority)
+
+        // If cached TDLib fileId or Telegram file reference expired, force-refresh from message & remoteFileId.
+        if (downloadResult.isFailure) {
+            val firstErr = downloadResult.exceptionOrNull()
+            Log.w(TAG, "Initial downloadFile failed for ${entity.internalId} (fileId=$activeFileId): ${firstErr?.message}")
+            val remoteRefreshedId = entity.telegramRemoteFileId?.let {
+                tdLibGateway.refreshRemoteFileId(it).getOrNull()
+            }
+            val messageRefreshed = if (entity.telegramMessageId > 0L) {
+                tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            } else null
+
+            val candidateId = messageRefreshed?.fileId
+                ?: remoteRefreshedId?.takeIf { it != activeFileId }
+                ?: messageRefreshed?.remoteFileId?.let { tdLibGateway.refreshRemoteFileId(it).getOrNull() }
+
+            if (messageRefreshed != null) {
+                cloudFileDao.updateTelegramHandles(
+                    internalId = entity.internalId,
+                    fileId = messageRefreshed.fileId ?: candidateId,
+                    remoteFileId = messageRefreshed.remoteFileId,
+                    thumbFileId = messageRefreshed.thumbnailFileId,
+                    thumbRemoteFileId = messageRefreshed.thumbnailRemoteFileId,
+                    fileSize = messageRefreshed.fileSize
+                )
+            }
+
+            if (candidateId != null) {
+                downloadFileIdToInternalId.remove(activeFileId)
+                activeFileId = candidateId
+                activeDownloadFileIds[entity.internalId] = activeFileId
+                downloadFileIdToInternalId[activeFileId] = entity.internalId
+                downloadResult = tdLibGateway.downloadFile(activeFileId, priority = priority)
+            }
+        }
+
+        val downloadedPath = downloadResult.getOrElse { err ->
+            Log.e(TAG, "downloadFile failed permanently for ${entity.internalId} (${entity.originalFilename}): ${err.message}", err)
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+            } else {
+                speedTracker.remove(dlTransferId)
+            }
+            return Result.failure(err)
+        }
+
+        var source = File(downloadedPath)
+        val hasExactSha = !entity.isClientEncrypted && entity.sha256Hash.isNotBlank()
+        val shouldCheckSha = hasExactSha && entity.fileSize <= 64L * 1024L * 1024L
+        var matchesIdentity = !MediaIdentityUtils.isLikelyCorruptTextErrorPayload(source) && if (hasExactSha) {
+            MediaIdentityUtils.validateCachedMediaFile(
+                file = source,
+                expectedSize = entity.fileSize,
+                expectedSha256 = entity.sha256Hash,
+                verifySha256 = shouldCheckSha
+            )
+        } else {
+            source.exists() && source.length() > 0L && (entity.fileSize <= 0L || source.length() == entity.fileSize)
+        }
+
+        if (!matchesIdentity && entity.telegramMessageId > 0L) {
+            Log.w(TAG, "Downloaded file ${source.name} failed identity/corruption check; refreshing TDLib reference for ${entity.internalId}")
+            runCatching { source.delete() }
+            val freshMsg = tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            val refreshedId = freshMsg?.fileId ?: freshMsg?.remoteFileId?.let {
+                tdLibGateway.refreshRemoteFileId(it).getOrNull()
+            }
+            if (freshMsg != null) {
+                cloudFileDao.updateTelegramHandles(
+                    internalId = entity.internalId,
+                    fileId = freshMsg.fileId ?: refreshedId,
+                    remoteFileId = freshMsg.remoteFileId,
+                    thumbFileId = freshMsg.thumbnailFileId,
+                    thumbRemoteFileId = freshMsg.thumbnailRemoteFileId,
+                    fileSize = freshMsg.fileSize
+                )
+            }
+            if (refreshedId != null && refreshedId != activeFileId) {
+                downloadFileIdToInternalId.remove(activeFileId)
+                activeFileId = refreshedId
+                activeDownloadFileIds[entity.internalId] = activeFileId
+                downloadFileIdToInternalId[activeFileId] = entity.internalId
+                val retryPath = tdLibGateway.downloadFile(activeFileId, priority = priority).getOrNull()
+                if (retryPath != null) {
+                    source = File(retryPath)
+                    matchesIdentity = !MediaIdentityUtils.isLikelyCorruptTextErrorPayload(source) && if (hasExactSha) {
+                        MediaIdentityUtils.validateCachedMediaFile(
+                            file = source,
+                            expectedSize = entity.fileSize,
+                            expectedSha256 = entity.sha256Hash,
+                            verifySha256 = shouldCheckSha
+                        )
+                    } else {
+                        source.exists() && source.length() > 0L
+                    }
+                }
+            } else if (!hasExactSha && freshMsg != null && refreshedId == activeFileId &&
+                source.exists() && source.length() > 0L && !MediaIdentityUtils.isLikelyCorruptTextErrorPayload(source)
+            ) {
+                matchesIdentity = true
+            }
+        }
+
+        if (!source.exists() || source.length() <= 0L) {
+            runCatching { source.delete() }
+            val err = IllegalStateException("Downloaded media file is empty")
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+            }
+            return Result.failure(err)
+        }
+        if (!matchesIdentity) {
+            runCatching { source.delete() }
+            val err = IllegalStateException("Downloaded file failed integrity verification")
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+            }
+            return Result.failure(err)
+        }
+
+        if (exportToGallery) {
+            val exportSource = if (entity.isClientEncrypted) {
+                decryptIntoEphemeralTemp(entity, source).getOrElse { err ->
+                    if (trackInTransfers) {
+                        recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                    }
+                    return Result.failure(err)
+                }
+            } else source
+            val exportRes = MediaStoreExporter.exportToTeleVaultMediaStore(
+                context = context,
+                sourceFile = exportSource,
+                displayName = entity.originalFilename,
+                mimeType = entity.mimeType,
+                isVideo = entity.isVideo
+            )
+            if (exportRes.isFailure) {
+                val err = exportRes.exceptionOrNull() ?: IllegalStateException("Unable to save to Gallery")
+                if (trackInTransfers) {
+                    recordDownloadFailure(dlTransferId, entity, internalId, err, now)
+                }
+                return Result.failure(err)
+            }
+            clearDownloadIntent(internalId)
+        }
+
+        val target: File
+        val finalSize: Long
+        if (pinOffline) {
+            val destTarget = File(offlineDir, MediaIdentityUtils.buildDiskCacheFilename(entity))
+            if (source.absolutePath != destTarget.absolutePath) {
+                val tempPart = File(offlineDir, "${destTarget.name}.${UUID.randomUUID().toString().take(8)}.part")
+                source.copyTo(tempPart, overwrite = true)
+                if (destTarget.exists()) destTarget.delete()
+                if (!tempPart.renameTo(destTarget)) {
+                    tempPart.copyTo(destTarget, overwrite = true)
+                    tempPart.delete()
+                }
+            }
+            target = destTarget
+            finalSize = target.length()
+            cloudFileDao.updateLocalCachePath(
+                internalId = entity.internalId,
+                localPath = target.absolutePath,
+                fileId = activeFileId,
+                resolvedSize = finalSize
+            )
+            cloudFileDao.setOfflinePinned(entity.internalId, true)
+            exportOfflineDownloadPubliclyIfApplicable(entity, target)
+            evictCacheIfExceedsLimit()
+        } else {
+            target = source
+            finalSize = source.length()
+            cloudFileDao.updateTelegramHandles(
+                internalId = entity.internalId,
+                fileId = activeFileId,
+                remoteFileId = entity.telegramRemoteFileId,
+                thumbFileId = entity.thumbnailFileId,
+                thumbRemoteFileId = entity.thumbnailRemoteFileId,
+                fileSize = finalSize
+            )
+        }
+
+        if (trackInTransfers) {
+            val existingRec = transferRecordDao.findById(dlTransferId)
+            val reportedTotal = finalSize.coerceAtLeast(entity.fileSize)
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = dlTransferId,
+                    fileInternalId = entity.internalId,
+                    fileName = entity.originalFilename,
+                    mimeType = entity.mimeType,
+                    direction = TransferDirection.DOWNLOAD.name,
+                    totalBytes = reportedTotal,
+                    transferredBytes = reportedTotal,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.COMPLETED.name,
+                    errorMessage = null,
+                    createdAt = existingRec?.createdAt ?: now,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            downloadDbThrottleMs.remove(dlTransferId)
+        }
+        speedTracker.remove(dlTransferId)
+        return Result.success(target)
+    }
+
+    private suspend fun resolveLiveTdLibFile(entity: CloudFileEntity): Pair<Int, Long>? {
+        var resolvedFileId = entity.telegramFileId ?: entity.telegramRemoteFileId?.let {
+            tdLibGateway.resolveRemoteFileId(it).getOrNull()
+        }
+        if (resolvedFileId == null && entity.telegramMessageId > 0L) {
+            val msg = tdLibGateway.getMessage(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            if (msg != null) {
+                cloudFileDao.updateTelegramHandles(
+                    internalId = entity.internalId,
+                    fileId = msg.fileId,
+                    remoteFileId = msg.remoteFileId,
+                    thumbFileId = msg.thumbnailFileId,
+                    thumbRemoteFileId = msg.thumbnailRemoteFileId,
+                    fileSize = msg.fileSize
+                )
+                resolvedFileId = msg.fileId ?: msg.remoteFileId?.let {
+                    tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                }
+            }
+        }
+        val liveId = resolvedFileId ?: return null
+        val status = tdLibGateway.getFileStatus(liveId).getOrNull()
+        val resolvedSize = maxOf(entity.fileSize, status?.size ?: 0L, status?.expectedSize ?: 0L)
+        if (resolvedSize > 0L && entity.fileSize <= 0L) {
+            cloudFileDao.updateTelegramHandles(
+                internalId = entity.internalId,
+                fileId = liveId,
+                remoteFileId = entity.telegramRemoteFileId,
+                thumbFileId = entity.thumbnailFileId,
+                thumbRemoteFileId = entity.thumbnailRemoteFileId,
+                fileSize = resolvedSize
+            )
+        }
+        return liveId to resolvedSize
+    }
+
+    private fun resolveViewerImageCacheFile(entity: CloudFileEntity): File? {
+        val candidate = File(viewerImageCacheDir, MediaIdentityUtils.buildViewerImageCacheFilename(entity))
+        val isValid = candidate.exists() &&
+            candidate.isFile &&
+            candidate.length() > 0L &&
+            (entity.fileSize <= 0L || candidate.length() == entity.fileSize) &&
+            !MediaIdentityUtils.isLikelyCorruptTextErrorPayload(candidate)
+        if (isValid) {
+            runCatching { candidate.setLastModified(System.currentTimeMillis()) }
+            return candidate
+        }
+        if (candidate.exists()) {
+            runCatching { candidate.delete() }
+        }
+        return null
+    }
+
+    private suspend fun storeInViewerImageCache(entity: CloudFileEntity, source: File): File {
+        val target = File(viewerImageCacheDir, MediaIdentityUtils.buildViewerImageCacheFilename(entity))
+        if (source.absolutePath == target.absolutePath && target.exists() && target.length() > 0L) {
+            runCatching { target.setLastModified(System.currentTimeMillis()) }
+            return target
+        }
+        val tempPart = File(viewerImageCacheDir, "${target.name}.${UUID.randomUUID().toString().take(8)}.part")
+        source.copyTo(tempPart, overwrite = true)
+        if (target.exists()) target.delete()
+        if (!tempPart.renameTo(target)) {
+            tempPart.copyTo(target, overwrite = true)
+            tempPart.delete()
+        }
+        runCatching { target.setLastModified(System.currentTimeMillis()) }
+        evictViewerImageCacheToLimit()
+        return target
+    }
+
+    private suspend fun evictViewerImageCacheToLimit() {
+        val maxBytes = settingsRepository.getSnapshot().maxCacheSizeMb.coerceIn(128, 2048) * 1024L * 1024L
+        val viewerBudget = minOf(160L * 1024L * 1024L, (maxBytes * 2L) / 3L)
+        val files = viewerImageCacheDir.listFiles()?.filter { it.isFile }.orEmpty()
+        var total = files.sumOf { it.length() }
+        if (total <= viewerBudget) return
+        val sortedOldestFirst = files.sortedBy { it.lastModified() }
+        for (f in sortedOldestFirst) {
+            if (total <= viewerBudget) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                total -= len
+            }
+        }
+    }
+
+    suspend fun invalidateViewerImageCache(internalId: String) = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId) ?: return@withContext
+        val viewerTarget = File(viewerImageCacheDir, MediaIdentityUtils.buildViewerImageCacheFilename(entity))
+        if (viewerTarget.exists()) {
+            runCatching { viewerTarget.delete() }
+        }
+        if (!entity.isOfflinePinned && !entity.localCachedPath.isNullOrBlank()) {
+            runCatching { File(entity.localCachedPath).delete() }
+            cloudFileDao.updateLocalCachePath(internalId, null, null)
+        }
+        entity.telegramFileId?.let { tdId ->
+            runCatching { tdLibGateway.deleteTdLibFile(tdId) }
+        }
+    }
+
+    /**
+     * Opens any file directly from Telegram Cloud without saving permanent copies to Downloads,
+     * Gallery, DCIM, or user storage:
+     * - Videos stream via [CloudViewTarget.CloudVideoStream] (`TdLibVideoDataSource`)
+     * - PDFs stream via [CloudViewTarget.CloudPdfStream] (`TdLibPdfProxyOpener`)
+     * - Unencrypted images cache by Telegram's unique file ID in `viewer_image_cache` and share
+     *   in-flight downloads across duplicate/repeated requests.
+     */
+    suspend fun openFileFromTelegramCloud(internalId: String): Result<CloudViewTarget> = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        cloudFileDao.updateLastViewedAt(internalId, System.currentTimeMillis())
+
+        val existingPath = entity.localCachedPath
+        if (entity.isOfflinePinned && !existingPath.isNullOrBlank()) {
+            val cached = File(existingPath)
+            val isValidPinned = MediaIdentityUtils.doesCachePathMatchEntityVersion(existingPath, entity) &&
+                !MediaIdentityUtils.isLikelyCorruptTextErrorPayload(cached) &&
+                MediaIdentityUtils.validateCachedMediaFile(
+                    file = cached,
+                    expectedSize = entity.fileSize,
+                    expectedSha256 = entity.sha256Hash,
+                    verifySha256 = false
+                )
+            if (isValidPinned) {
+                if (!entity.isClientEncrypted) {
+                    return@withContext Result.success(
+                        CloudViewTarget.LocalFileTarget(
+                            internalId = internalId,
+                            tdLibFileId = entity.telegramFileId,
+                            isOfflinePinned = true,
+                            file = cached,
+                            isEphemeralTemp = false
+                        )
+                    )
+                } else {
+                    val decrypted = decryptIntoEphemeralTemp(entity, cached).getOrElse { err ->
+                        Log.e(TAG, "Vault decryption failed for pinned $internalId: ${err.message}", err)
+                        return@withContext Result.failure(err)
+                    }
+                    return@withContext Result.success(
+                        CloudViewTarget.LocalFileTarget(
+                            internalId = internalId,
+                            tdLibFileId = entity.telegramFileId,
+                            isOfflinePinned = true,
+                            file = decrypted,
+                            isEphemeralTemp = true
+                        )
+                    )
+                }
+            }
+        }
+
+        val viewerKind = DocumentParsers.detectViewerKind(entity.mimeType, entity.originalFilename)
+        if (viewerKind == DocumentViewerKind.IMAGE && !entity.isClientEncrypted) {
+            resolveViewerImageCacheFile(entity)?.let { cachedViewerFile ->
+                return@withContext Result.success(
+                    CloudViewTarget.LocalFileTarget(
+                        internalId = internalId,
+                        tdLibFileId = entity.telegramFileId,
+                        isOfflinePinned = entity.isOfflinePinned,
+                        file = cachedViewerFile,
+                        isEphemeralTemp = false
+                    )
+                )
+            }
+
+            val uniqueCacheKey = MediaIdentityUtils.buildViewerImageCacheKey(entity)
+            val newDeferred = CompletableDeferred<Result<File>>()
+            val existingUnique = inFlightViewerUniqueDownloads.putIfAbsent(uniqueCacheKey, newDeferred)
+            if (existingUnique != null) {
+                val sharedResult = runCatching { existingUnique.await() }.getOrElse { Result.failure(it) }
+                return@withContext sharedResult.map { sharedFile ->
+                    CloudViewTarget.LocalFileTarget(
+                        internalId = internalId,
+                        tdLibFileId = entity.telegramFileId,
+                        isOfflinePinned = entity.isOfflinePinned,
+                        file = sharedFile,
+                        isEphemeralTemp = false
+                    )
+                }
+            }
+
+            try {
+                val fetchedFile = downloadFile(internalId, pinOffline = false, priority = 32)
+                    .getOrElse { err ->
+                        Log.e(TAG, "Image download failed for $internalId ($uniqueCacheKey): ${err.message}", err)
+                        newDeferred.complete(Result.failure(err))
+                        return@withContext Result.failure(err)
+                    }
+                val latestEntity = cloudFileDao.getFileById(internalId) ?: entity
+                val resolvedFileId = latestEntity.telegramFileId
+                val cachedViewerFile = storeInViewerImageCache(latestEntity, fetchedFile)
+                if (!latestEntity.isOfflinePinned &&
+                    resolvedFileId != null &&
+                    fetchedFile.absolutePath != cachedViewerFile.absolutePath
+                ) {
+                    runCatching { tdLibGateway.deleteTdLibFile(resolvedFileId) }
+                }
+                newDeferred.complete(Result.success(cachedViewerFile))
+                return@withContext Result.success(
+                    CloudViewTarget.LocalFileTarget(
+                        internalId = internalId,
+                        tdLibFileId = resolvedFileId,
+                        isOfflinePinned = latestEntity.isOfflinePinned,
+                        file = cachedViewerFile,
+                        isEphemeralTemp = false
+                    )
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unexpected viewer image load failure for $internalId: ${t.message}", t)
+                newDeferred.complete(Result.failure(t))
+                return@withContext Result.failure(t)
+            } finally {
+                inFlightViewerUniqueDownloads.remove(uniqueCacheKey, newDeferred)
+            }
+        }
+
+        val liveHandle = resolveLiveTdLibFile(entity)
+
+        if (!entity.isClientEncrypted && liveHandle != null) {
+            val (liveFileId, resolvedSize) = liveHandle
+            if (viewerKind == DocumentViewerKind.VIDEO) {
+                return@withContext Result.success(
+                    CloudViewTarget.CloudVideoStream(
+                        internalId = internalId,
+                        tdLibFileId = liveFileId,
+                        isOfflinePinned = false,
+                        fileSize = resolvedSize,
+                        mimeType = entity.mimeType,
+                        fileName = entity.originalFilename
+                    )
+                )
+            }
+            if (viewerKind == DocumentViewerKind.PDF && resolvedSize > 0L) {
+                return@withContext Result.success(
+                    CloudViewTarget.CloudPdfStream(
+                        internalId = internalId,
+                        tdLibFileId = liveFileId,
+                        isOfflinePinned = false,
+                        fileSize = resolvedSize,
+                        fileName = entity.originalFilename
+                    )
+                )
+            }
+        }
+
+        val fetchedFile = downloadFile(internalId, pinOffline = false, priority = 32)
+            .getOrElse { err ->
+                Log.e(TAG, "Cloud file open failed for $internalId: ${err.message}", err)
+                return@withContext Result.failure(err)
+            }
+        val latestEntity = cloudFileDao.getFileById(internalId) ?: entity
+        val resolvedFileId = latestEntity.telegramFileId ?: liveHandle?.first
+
+        if (latestEntity.isClientEncrypted) {
+            val decrypted = decryptIntoEphemeralTemp(latestEntity, fetchedFile).getOrElse { err ->
+                Log.e(TAG, "Vault decryption failed for $internalId: ${err.message}", err)
+                return@withContext Result.failure(err)
+            }
+            if (!latestEntity.isOfflinePinned && resolvedFileId != null) {
+                runCatching { tdLibGateway.deleteTdLibFile(resolvedFileId) }
+            }
+            return@withContext Result.success(
+                CloudViewTarget.LocalFileTarget(
+                    internalId = internalId,
+                    tdLibFileId = resolvedFileId,
+                    isOfflinePinned = latestEntity.isOfflinePinned,
+                    file = decrypted,
+                    isEphemeralTemp = true
+                )
+            )
+        }
+
+        Result.success(
+            CloudViewTarget.LocalFileTarget(
+                internalId = internalId,
+                tdLibFileId = resolvedFileId,
+                isOfflinePinned = latestEntity.isOfflinePinned,
+                file = fetchedFile,
+                isEphemeralTemp = !latestEntity.isOfflinePinned
+            )
+        )
+    }
+
+    /**
+     * Resolves a cloud video playback target: uses existing valid offline-pinned copy if present,
+     * decrypts encrypted Private Vault videos into ephemeral cache, or returns a [VideoPlayTarget.CloudStream]
+     * backed by TDLib progressive range streaming so unpinned cloud videos play immediately without saving
+     * permanent files to device storage.
+     */
+    suspend fun prepareVideoStreamTarget(internalId: String): Result<VideoPlayTarget> = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("Video not found"))
+        cloudFileDao.updateLastViewedAt(internalId, System.currentTimeMillis())
+
+        val existingPath = entity.localCachedPath
+        if (entity.isOfflinePinned && !existingPath.isNullOrBlank()) {
+            val cached = File(existingPath)
+            val isValidCached = MediaIdentityUtils.doesCachePathMatchEntityVersion(existingPath, entity) &&
+                MediaIdentityUtils.validateCachedMediaFile(
+                    file = cached,
+                    expectedSize = entity.fileSize,
+                    expectedSha256 = entity.sha256Hash,
+                    verifySha256 = false
+                )
+            if (isValidCached && !entity.isClientEncrypted) {
+                return@withContext Result.success(
+                    VideoPlayTarget.LocalFile(cached, isTemporaryUnpinned = false)
+                )
+            }
+        }
+
+        if (entity.isClientEncrypted) {
+            return@withContext prepareFileForViewing(internalId).map {
+                VideoPlayTarget.LocalFile(it, isTemporaryUnpinned = true)
+            }
+        }
+
+        val liveHandle = resolveLiveTdLibFile(entity)
+        if (liveHandle != null) {
+            val (liveFileId, resolvedSize) = liveHandle
+            return@withContext Result.success(
+                VideoPlayTarget.CloudStream(
+                    fileId = liveFileId,
+                    fileSize = resolvedSize,
+                    mimeType = entity.mimeType,
+                    fileName = entity.originalFilename
+                )
+            )
+        }
+
+        prepareFileForViewing(internalId).map {
+            VideoPlayTarget.LocalFile(it, isTemporaryUnpinned = !entity.isOfflinePinned)
+        }
+    }
+
+    /**
+     * Resolves a cloud audio streaming target so music/voice files stream directly via Media3 + TDLib
+     * without downloading full files into device storage before playback starts.
+     */
+    suspend fun prepareAudioStreamTarget(internalId: String): Result<VideoPlayTarget> =
+        prepareVideoStreamTarget(internalId)
+
+    /**
+     * Releases any unpinned temporary viewing cache and TDLib buffer after closing the viewer
+     * or moving away, respecting active background audio playback.
+     */
+    suspend fun releaseTemporaryViewCache(
+        internalId: String,
+        explicitTdLibFileId: Int? = null,
+        skipIfActiveAudio: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        if (skipIfActiveAudio && internalId == activeAudioStreamInternalId) {
+            return@withContext
+        }
+        val entity = cloudFileDao.getFileById(internalId)
+        if (entity != null) {
+            val decrypted = File(vaultDecryptedTempDir, MediaIdentityUtils.buildVaultDecryptedFilename(entity))
+            if (decrypted.exists()) {
+                runCatching { decrypted.delete() }
+            }
+            if (entity.isOfflinePinned) return@withContext
+
+            val cachedPath = entity.localCachedPath
+            if (!cachedPath.isNullOrBlank()) {
+                val file = File(cachedPath)
+                val isTempCache = file.absolutePath.startsWith(viewTempDir.absolutePath) ||
+                    file.absolutePath.startsWith(legacyCacheDir.absolutePath) ||
+                    file.absolutePath.startsWith(vaultDecryptedTempDir.absolutePath)
+                if (isTempCache) {
+                    runCatching { file.delete() }
+                }
+                cloudFileDao.updateLocalCachePath(internalId, null, null)
+            }
+        }
+
+        val activeDlId = activeDownloadFileIds.remove(internalId)
+        val tdFileId = explicitTdLibFileId ?: activeDlId ?: entity?.telegramFileId
+        if (activeDownloadJobs.containsKey(internalId)) {
+            cancelActiveDownload(internalId)
+        }
+        if (tdFileId != null && (entity == null || !entity.isOfflinePinned)) {
+            runCatching { tdLibGateway.cancelDownloadFile(tdFileId) }
+            runCatching { tdLibGateway.deleteTdLibFile(tdFileId) }
+        }
+    }
+
+    /**
+     * Cleans any leftover temporary viewing caches and unpinned TDLib cached files on app startup
+     * so device storage remains clear across app restarts.
+     */
+    suspend fun cleanupTemporaryViewingCachesOnStartup() = withContext(Dispatchers.IO) {
+        viewTempDir.listFiles()?.forEach { runCatching { it.delete() } }
+        vaultDecryptedTempDir.listFiles()?.forEach { runCatching { it.delete() } }
+        if (legacyCacheDir.exists()) {
+            legacyCacheDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        evictViewerImageCacheToLimit()
+        val evictable = cloudFileDao.getEvictableCachedFiles()
+        for (entity in evictable) {
+            val path = entity.localCachedPath
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.exists() && !f.absolutePath.startsWith(offlineDir.absolutePath)) {
+                    runCatching { f.delete() }
+                }
+            }
+            cloudFileDao.updateLocalCachePath(entity.internalId, null, null)
+            entity.telegramFileId?.let { tdId ->
+                runCatching { tdLibGateway.deleteTdLibFile(tdId) }
+            }
+        }
+    }
+
+    private suspend fun decryptIntoEphemeralTemp(entity: CloudFileEntity, source: File): Result<File> {
+        val decryptedTarget = File(vaultDecryptedTempDir, MediaIdentityUtils.buildVaultDecryptedFilename(entity))
+        return runCatching {
+            val tempOut = File(vaultDecryptedTempDir, "${decryptedTarget.name}.${UUID.randomUUID().toString().take(8)}.part")
+            source.inputStream().use { input ->
+                FileOutputStream(tempOut).use { out ->
+                    cryptoManager.decryptVaultStream(input, out)
+                }
+            }
+            if (decryptedTarget.exists()) decryptedTarget.delete()
+            if (!tempOut.renameTo(decryptedTarget)) {
+                tempOut.copyTo(decryptedTarget, overwrite = true)
+                tempOut.delete()
+            }
+            check(decryptedTarget.exists() && decryptedTarget.length() > 0L) {
+                "Decrypted file is empty"
+            }
+            decryptedTarget
+        }
+    }
+
+    /**
+     * Fetches a file ephemerally (without pinning offline) and decrypts it to
+     * ephemeral cache if [CloudFileEntity.isClientEncrypted] is true.
+     */
+    suspend fun prepareFileForViewing(internalId: String): Result<File> = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        cloudFileDao.updateLastViewedAt(internalId, System.currentTimeMillis())
+
+        val rawDownloaded = downloadFile(internalId, pinOffline = false, priority = 32)
+            .getOrElse { return@withContext Result.failure(it) }
+
+        if (!MediaIdentityUtils.validateCachedMediaFile(
+                file = rawDownloaded,
+                expectedSize = entity.fileSize,
+                expectedSha256 = entity.sha256Hash,
+                verifySha256 = false
+            )
+        ) {
+            return@withContext Result.failure(IllegalStateException("Cached file failed verification"))
+        }
+
+        if (!entity.isClientEncrypted) {
+            return@withContext Result.success(rawDownloaded)
+        }
+
+        decryptIntoEphemeralTemp(entity, rawDownloaded)
+    }
+
+    fun wipeDecryptedVaultCache() {
+        vaultDecryptedTempDir.listFiles()?.forEach { it.delete() }
+    }
+
+    suspend fun ensureThumbnail(entity: CloudFileEntity): String? = withContext(Dispatchers.IO) {
+        val freshEntity = cloudFileDao.getFileById(entity.internalId) ?: entity
+        val current = freshEntity.thumbnailLocalPath
+        if (!current.isNullOrBlank()) {
+            val f = File(current)
+            if (f.exists() && f.length() > 0L && MediaIdentityUtils.doesCachePathMatchEntityVersion(current, freshEntity)) {
+                if (freshEntity.isImage && (freshEntity.mediaWidth <= 0 || freshEntity.mediaHeight <= 0)) {
+                    val (w, h) = decodeOrientedImageDimensions(f)
+                    if (w > 0 && h > 0) {
+                        cloudFileDao.updateMediaDimensions(freshEntity.internalId, w, h)
+                    }
+                }
+                return@withContext current
+            }
+        }
+
+        val newDeferred = CompletableDeferred<String?>()
+        val inFlight = inFlightThumbs.putIfAbsent(freshEntity.internalId, newDeferred)
+        if (inFlight != null) {
+            return@withContext runCatching { inFlight.await() }.getOrNull()
+        }
+
+        try {
+            val latest = cloudFileDao.getFileById(freshEntity.internalId) ?: freshEntity
+            var thumbId = latest.thumbnailFileId ?: latest.thumbnailRemoteFileId?.let { remote ->
+                tdLibGateway.resolveRemoteFileId(remote).getOrNull()
+            }
+
+            if (thumbId == null && latest.telegramMessageId > 0L) {
+                val msg = tdLibGateway.getMessage(latest.telegramChannelId, latest.telegramMessageId).getOrNull()
+                if (msg != null) {
+                    cloudFileDao.updateTelegramHandles(
+                        internalId = latest.internalId,
+                        fileId = msg.fileId,
+                        remoteFileId = msg.remoteFileId,
+                        thumbFileId = msg.thumbnailFileId,
+                        thumbRemoteFileId = msg.thumbnailRemoteFileId,
+                        fileSize = msg.fileSize
+                    )
+                    thumbId = msg.thumbnailFileId ?: msg.thumbnailRemoteFileId?.let {
+                        tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                    }
+                }
+            }
+
+            val target = File(thumbDir, MediaIdentityUtils.buildThumbnailFilename(latest))
+
+            var resultPath: String? = null
+            // For audio files already cached locally, extract original embedded artwork FIRST so
+            // Telegram's compressed low-res thumbnail never replaces full-quality album art.
+            if (latest.isAudio && !latest.isClientEncrypted && !latest.localCachedPath.isNullOrBlank()) {
+                val cachedOriginal = File(latest.localCachedPath)
+                if (MediaIdentityUtils.validateCachedMediaFile(
+                        file = cachedOriginal,
+                        expectedSize = latest.fileSize,
+                        expectedSha256 = latest.sha256Hash,
+                        verifySha256 = false
+                    )
+                ) {
+                    val thumbPrefix = MediaIdentityUtils.buildThumbnailFilename(latest).substringBeforeLast("_thumb.")
+                    val extracted = extractMediaInfo(cachedOriginal, latest.mimeType, thumbPrefix)
+                    if (!extracted.thumbnailPath.isNullOrBlank()) {
+                        cloudFileDao.updateThumbnailPath(latest.internalId, extracted.thumbnailPath)
+                        resultPath = extracted.thumbnailPath
+                    }
+                }
+            }
+            if (resultPath == null && thumbId != null) {
+                var path = tdLibGateway.downloadFile(thumbId, priority = 8).getOrNull()
+                if (path == null && !latest.thumbnailRemoteFileId.isNullOrBlank()) {
+                    val resolved = tdLibGateway.resolveRemoteFileId(latest.thumbnailRemoteFileId).getOrNull()
+                    if (resolved != null && resolved != thumbId) {
+                        path = tdLibGateway.downloadFile(resolved, priority = 8).getOrNull()
+                    }
+                }
+                if (path != null) {
+                    val srcFile = File(path)
+                    if (srcFile.exists() && srcFile.length() > 0L) {
+                        resultPath = runCatching {
+                            val tempPart = File(thumbDir, "${target.name}.${UUID.randomUUID().toString().take(8)}.part")
+                            srcFile.copyTo(tempPart, overwrite = true)
+                            if (target.exists()) target.delete()
+                            if (!tempPart.renameTo(target)) {
+                                tempPart.copyTo(target, overwrite = true)
+                                tempPart.delete()
+                            }
+                            if (target.exists() && target.length() > 0L) {
+                                cloudFileDao.updateThumbnailPath(latest.internalId, target.absolutePath)
+                                target.absolutePath
+                            } else {
+                                null
+                            }
+                        }.getOrNull()
+                    }
+                }
+            }
+            if (resultPath == null && !latest.isClientEncrypted && !latest.localCachedPath.isNullOrBlank()) {
+                val cachedOriginal = File(latest.localCachedPath)
+                if (MediaIdentityUtils.validateCachedMediaFile(
+                        file = cachedOriginal,
+                        expectedSize = latest.fileSize,
+                        expectedSha256 = latest.sha256Hash,
+                        verifySha256 = false
+                    )
+                ) {
+                    val thumbPrefix = MediaIdentityUtils.buildThumbnailFilename(latest).substringBeforeLast("_thumb.")
+                    val extracted = extractMediaInfo(cachedOriginal, latest.mimeType, thumbPrefix)
+                    if (!extracted.thumbnailPath.isNullOrBlank()) {
+                        cloudFileDao.updateThumbnailPath(latest.internalId, extracted.thumbnailPath)
+                        resultPath = extracted.thumbnailPath
+                    }
+                }
+            }
+
+            if (resultPath != null && latest.isImage && (latest.mediaWidth <= 0 || latest.mediaHeight <= 0)) {
+                val (w, h) = decodeOrientedImageDimensions(File(resultPath))
+                if (w > 0 && h > 0) {
+                    cloudFileDao.updateMediaDimensions(latest.internalId, w, h)
+                }
+            }
+
+            newDeferred.complete(resultPath)
+            resultPath
+        } catch (t: Throwable) {
+            newDeferred.complete(null)
+            if (t is CancellationException) throw t
+            null
+        } finally {
+            inFlightThumbs.remove(freshEntity.internalId, newDeferred)
+        }
+    }
+
+    suspend fun toggleOfflinePin(internalId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        if (entity.isOfflinePinned) {
+            cloudFileDao.setOfflinePinned(internalId, false)
+            Result.success(false)
+        } else {
+            downloadFile(internalId, pinOffline = true).map { true }
+        }
+    }
+
+    suspend fun renameFile(internalId: String, newName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleaned = HashUtils.sanitizeFilename(newName)
+        val entity = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        val updatedRelPath = entity.relativePath?.let { rel ->
+            val parent = rel.substringBeforeLast('/', "")
+            if (parent.isBlank()) cleaned else "$parent/$cleaned"
+        }
+        val updated = entity.copy(originalFilename = cleaned, relativePath = updatedRelPath)
+        cloudFileDao.upsert(updated)
+        syncFileCaptionToTelegram(updated)
+    }
+
+    suspend fun moveFilesToFolder(ids: List<String>, folderId: String?): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            for (id in ids) {
+                val entity = cloudFileDao.getFileById(id) ?: continue
+                val updated = entity.copy(folderId = folderId)
+                cloudFileDao.upsert(updated)
+                syncFileCaptionToTelegram(updated)
+            }
+            Result.success(Unit)
+        }
+
+    suspend fun assignFilesToAlbum(ids: List<String>, albumId: String?): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            for (id in ids) {
+                val entity = cloudFileDao.getFileById(id) ?: continue
+                val updated = entity.copy(albumId = albumId)
+                cloudFileDao.upsert(updated)
+                syncFileCaptionToTelegram(updated)
+            }
+            if (albumId != null && ids.isNotEmpty()) {
+                val existingAlbums = photoAlbumDao.getAllAlbums()
+                val album = existingAlbums.find { it.albumId == albumId }
+                if (album != null && album.coverFileId == null) {
+                    photoAlbumDao.upsert(album.copy(coverFileId = ids.first()))
+                    publishCloudIndexToTelegram()
+                }
+            }
+            Result.success(Unit)
+        }
+
+    /**
+     * Downloads a cloud file into a caller-owned temporary directory for one-time hashing/fingerprinting.
+     * Always copies cached files into `destDir` so deleting the returned file never touches offline pinned copies.
+     */
+    suspend fun downloadCloudFileToTempDir(
+        internalId: String,
+        destDir: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        destDir.mkdirs()
+        val res = downloadFile(
+            internalId = internalId,
+            pinOffline = false,
+            priority = 12,
+            trackInTransfers = false,
+            exportToGallery = false
+        )
+        val source = res.getOrElse { return@withContext Result.failure(it) }
+        val tempCopy = File(destDir, "hash_${internalId}_${System.nanoTime()}.tmp")
+        return@withContext runCatching {
+            source.inputStream().use { input ->
+                FileOutputStream(tempCopy).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            tempCopy
+        }.onFailure {
+            runCatching { tempCopy.delete() }
+        }
+    }
+
+    /**
+     * Permanently deletes selected cloud duplicates ONLY after Telegram confirms message deletion.
+     * Guarantees:
+     * - Never deletes a Telegram message that a kept active row still uses.
+     * - Writes tombstones & removes Room rows ONLY for items whose Telegram deletion succeeded.
+     * - Reports per-item failures and rate-limit retries cleanly.
+     */
+    suspend fun deleteCloudDuplicatesConfirmed(
+        channelId: Long,
+        plan: com.example.backup.SafeCloudDeletionPlan
+    ): com.example.backup.CloudDuplicateDeleteSummary = withContext(Dispatchers.IO) {
+        if (plan.deletableEntities.isEmpty()) {
+            return@withContext com.example.backup.CloudDuplicateDeleteSummary(
+                skippedSharedMessageIds = plan.skippedSharedMessageIds,
+                protectedLastCopyIds = plan.protectedLastCopyIds
+            )
+        }
+
+        val skippedSharedSet = plan.skippedSharedMessageIds.toSet()
+        val confirmedDeletedIds = ArrayList<String>()
+        var freedBytes = 0L
+        val failedItems = LinkedHashMap<String, String>()
+
+        val candidates = plan.deletableEntities.filter { it.internalId !in skippedSharedSet }
+        val entitiesByMsgId = candidates.filter { it.telegramMessageId > 0L }.groupBy { it.telegramMessageId }
+        val unsharedMessageIds = plan.unsharedMessageIdsToDelete
+
+        suspend fun removeConfirmedEntity(entity: CloudFileEntity) {
+            val pair = if (entity.telegramChannelId != 0L && entity.telegramMessageId > 0L) {
+                listOf(entity.telegramChannelId to entity.telegramMessageId)
+            } else emptyList()
+            tombstoneStore.markCloudDeleted(
+                internalIds = listOf(entity.internalId),
+                channelMessagePairs = pair
+            )
+            entity.localCachedPath?.let { runCatching { File(it).delete() } }
+            entity.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+            cancelActiveDownload(entity.internalId)
+            cloudFileDao.deleteByIds(listOf(entity.internalId))
+            backupTrackedFileDao.clearCloudLinksForDeleted(listOf(entity.internalId))
+            attachedFingerprintDao?.deleteByIds(listOf(entity.internalId))
+            confirmedDeletedIds.add(entity.internalId)
+            freedBytes += entity.fileSize.coerceAtLeast(0L)
+        }
+
+        suspend fun deleteBatchWithRetry(msgIds: List<Long>): Result<Unit> {
+            var lastErr: Throwable? = null
+            for (attempt in 1..3) {
+                val res = tdLibGateway.deleteMessages(channelId, msgIds)
+                if (res.isSuccess) return res
+                val err = res.exceptionOrNull() ?: IllegalStateException("Telegram deletion failed")
+                lastErr = err
+                val waitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(429, err.message)
+                if (attempt < 3) {
+                    delay(if (waitSec != null) waitSec.coerceIn(1L, 30L) * 1000L else (800L * attempt))
+                }
+            }
+            return Result.failure(lastErr ?: IllegalStateException("Telegram deletion failed"))
+        }
+
+        // Delete unshared Telegram messages in batches; fall back to single-message retry to pinpoint failures
+        unsharedMessageIds.chunked(10).forEach { batchMsgIds ->
+            val batchRes = deleteBatchWithRetry(batchMsgIds)
+            if (batchRes.isSuccess) {
+                for (msgId in batchMsgIds) {
+                    entitiesByMsgId[msgId].orEmpty().forEach { removeConfirmedEntity(it) }
+                }
+            } else {
+                for (msgId in batchMsgIds) {
+                    val singleRes = deleteBatchWithRetry(listOf(msgId))
+                    if (singleRes.isSuccess) {
+                        entitiesByMsgId[msgId].orEmpty().forEach { removeConfirmedEntity(it) }
+                    } else {
+                        val reason = singleRes.exceptionOrNull()?.message ?: "Telegram did not confirm deletion"
+                        entitiesByMsgId[msgId].orEmpty().forEach { failedItems[it.internalId] = reason }
+                    }
+                }
+            }
+        }
+
+        com.example.backup.CloudDuplicateDeleteSummary(
+            deletedIds = confirmedDeletedIds,
+            freedBytes = freedBytes,
+            failedItems = failedItems,
+            skippedSharedMessageIds = plan.skippedSharedMessageIds,
+            protectedLastCopyIds = plan.protectedLastCopyIds
+        )
+    }
+
+    suspend fun deleteFiles(ids: List<String>): Result<Unit> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext Result.success(Unit)
+        val entities = ids.chunked(500).flatMap { cloudFileDao.getFilesByIds(it) }
+        val deletingIdSet = entities.map { it.internalId }.toSet()
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+        val candidateMessageIds = entities.map { it.telegramMessageId }.filter { it > 0L }.distinct()
+
+        // Guard: never delete a Telegram message that another non-deleted kept row still references
+        val sharedMessageIds = if (channelId != null && candidateMessageIds.isNotEmpty()) {
+            candidateMessageIds.chunked(500)
+                .flatMap { cloudFileDao.getActiveFilesByMessageIds(channelId, it) }
+                .filter { it.internalId !in deletingIdSet }
+                .map { it.telegramMessageId }
+                .toSet()
+        } else emptySet()
+
+        val messageIdsToDelete = candidateMessageIds.filter { it !in sharedMessageIds }
+        if (channelId != null && messageIdsToDelete.isNotEmpty()) {
+            tdLibGateway.deleteMessages(channelId, messageIdsToDelete).onFailure {
+                val rollbackPairs = entities.mapNotNull { e ->
+                    if (e.telegramChannelId != 0L && e.telegramMessageId > 0L) e.telegramChannelId to e.telegramMessageId else null
+                }
+                tombstoneStore.unmarkCloudDeleted(internalIds = ids, channelMessagePairs = rollbackPairs)
+                return@withContext Result.failure(it)
+            }
+        }
+
+        // Write durable tombstones and remove local/DB records ONLY after Telegram confirms deletion
+        val unsharedPairs = entities.mapNotNull { e ->
+            if (e.telegramChannelId != 0L && e.telegramMessageId > 0L && e.telegramMessageId !in sharedMessageIds) {
+                e.telegramChannelId to e.telegramMessageId
+            } else null
+        }
+        tombstoneStore.markCloudDeleted(internalIds = ids, channelMessagePairs = unsharedPairs)
+
+        entities.forEach { entity ->
+            entity.localCachedPath?.let { runCatching { File(it).delete() } }
+            entity.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+            cancelActiveDownload(entity.internalId)
+        }
+        ids.chunked(500).forEach { chunk ->
+            cloudFileDao.deleteByIds(chunk)
+            backupTrackedFileDao.clearCloudLinksForDeleted(chunk)
+            attachedFingerprintDao?.deleteByIds(chunk)
+        }
+        Result.success(Unit)
+    }
+
+    suspend fun createFolder(
+        name: String,
+        parentFolderId: String? = null,
+        colorHex: String = "#C9CCD6",
+        publishToCloud: Boolean = true
+    ): Result<VirtualFolderEntity> = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Folder name required"))
+        val existing = virtualFolderDao.findByNameAndParent(trimmed, parentFolderId)
+        if (existing != null) {
+            return@withContext Result.success(existing)
+        }
+        val folder = VirtualFolderEntity(
+            folderId = UUID.randomUUID().toString(),
+            name = trimmed,
+            parentFolderId = parentFolderId,
+            createdAt = System.currentTimeMillis(),
+            colorHex = colorHex
+        )
+        virtualFolderDao.upsert(folder)
+        if (publishToCloud) {
+            publishCloudIndexToTelegram()
+        }
+        Result.success(folder)
+    }
+
+    suspend fun renameFolder(
+        folderId: String,
+        newName: String
+    ): Result<VirtualFolderEntity> = withContext(Dispatchers.IO) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Folder name required"))
+        }
+        val folder = virtualFolderDao.getAllFolders().find { it.folderId == folderId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Folder not found"))
+        val duplicate = virtualFolderDao.findByNameAndParent(trimmed, folder.parentFolderId)
+        if (duplicate != null && duplicate.folderId != folderId) {
+            return@withContext Result.failure(IllegalArgumentException("A folder named \"$trimmed\" already exists"))
+        }
+        val updated = folder.copy(name = trimmed)
+        virtualFolderDao.upsert(updated)
+        publishCloudIndexToTelegram()
+        Result.success(updated)
+    }
+
+    suspend fun ensureFolderHierarchy(
+        pathSegments: List<String>,
+        publishToCloud: Boolean = true,
+        baseParentFolderId: String? = null
+    ): VirtualFolderEntity? = withContext(Dispatchers.IO) {
+        var parentId: String? = baseParentFolderId
+        var currentFolder: VirtualFolderEntity? = null
+        var createdAny = false
+        for (rawSegment in pathSegments) {
+            val segment = rawSegment.trim()
+            if (segment.isEmpty()) continue
+            val existing = virtualFolderDao.findByNameAndParent(segment, parentId)
+            if (existing != null) {
+                currentFolder = existing
+                parentId = existing.folderId
+            } else {
+                val created = VirtualFolderEntity(
+                    folderId = UUID.randomUUID().toString(),
+                    name = segment,
+                    parentFolderId = parentId,
+                    createdAt = System.currentTimeMillis(),
+                    colorHex = "#C9CCD6"
+                )
+                virtualFolderDao.upsert(created)
+                currentFolder = created
+                parentId = created.folderId
+                createdAny = true
+            }
+        }
+        if (createdAny && publishToCloud) {
+            publishCloudIndexToTelegram()
+        }
+        currentFolder
+    }
+
+    suspend fun moveFoldersToFolder(folderIds: List<String>, targetParentFolderId: String?): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val distinctIds = folderIds.distinct()
+            if (distinctIds.isEmpty()) return@withContext Result.success(Unit)
+            val allFolders = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+            val movingSet = distinctIds.toSet()
+
+            // Guard against moving a folder into itself or any of its descendants
+            var cursor = targetParentFolderId
+            val visited = mutableSetOf<String>()
+            while (cursor != null && visited.add(cursor)) {
+                if (cursor in movingSet) {
+                    return@withContext Result.failure(
+                        IllegalArgumentException("Cannot move a folder into itself or a subfolder.")
+                    )
+                }
+                cursor = allFolders[cursor]?.parentFolderId
+            }
+
+            var movedAny = false
+            for (folderId in distinctIds) {
+                val folder = allFolders[folderId] ?: continue
+                if (folder.parentFolderId != targetParentFolderId) {
+                    virtualFolderDao.upsert(folder.copy(parentFolderId = targetParentFolderId))
+                    movedAny = true
+                }
+            }
+            if (movedAny) {
+                publishCloudIndexToTelegram()
+            }
+            Result.success(Unit)
+        }
+
+    suspend fun deleteFoldersBulk(folderIds: List<String>): Result<Unit> = withContext(Dispatchers.IO) {
+        if (folderIds.isEmpty()) return@withContext Result.success(Unit)
+        val allFolders = virtualFolderDao.getAllFolders()
+        val toDelete = linkedSetOf<String>()
+        val queue = ArrayDeque<String>()
+        folderIds.forEach { id ->
+            if (toDelete.add(id)) queue.add(id)
+        }
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            allFolders.filter { it.parentFolderId == current }.forEach { child ->
+                if (toDelete.add(child.folderId)) {
+                    queue.add(child.folderId)
+                }
+            }
+        }
+
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+        if (channelId != null) {
+            val affectedFiles = cloudFileDao.getAllFilesForChannel(channelId)
+                .filter { it.folderId in toDelete && !it.isDeleted }
+            if (affectedFiles.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                val trashed = affectedFiles.map {
+                    it.copy(
+                        folderId = null,
+                        isDeleted = true,
+                        deletedAt = now
+                    )
+                }
+                cloudFileDao.upsertAll(trashed)
+                val pairs = affectedFiles.mapNotNull { file ->
+                    if (file.telegramChannelId != 0L && file.telegramMessageId > 0L) {
+                        file.telegramChannelId to file.telegramMessageId
+                    } else null
+                }
+                tombstoneStore.markCloudDeleted(
+                    internalIds = affectedFiles.map { it.internalId },
+                    channelMessagePairs = pairs
+                )
+                trashed.forEach { updated ->
+                    runCatching { syncFileCaptionToTelegram(updated) }
+                }
+            }
+        }
+
+        toDelete.forEach { virtualFolderDao.deleteFolder(it) }
+        publishCloudIndexToTelegram()
+        Result.success(Unit)
+    }
+
+    suspend fun deleteFolder(folderId: String): Result<Unit> = deleteFoldersBulk(listOf(folderId))
+
+    suspend fun createAlbum(name: String, initialFileIds: List<String> = emptyList()): Result<PhotoAlbumEntity> =
+        withContext(Dispatchers.IO) {
+            val trimmed = name.trim()
+            if (trimmed.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Album name required"))
+            val album = PhotoAlbumEntity(
+                albumId = UUID.randomUUID().toString(),
+                name = trimmed,
+                coverFileId = initialFileIds.firstOrNull(),
+                createdAt = System.currentTimeMillis()
+            )
+            photoAlbumDao.upsert(album)
+            if (initialFileIds.isNotEmpty()) {
+                assignFilesToAlbum(initialFileIds, album.albumId)
+            }
+            publishCloudIndexToTelegram()
+            Result.success(album)
+        }
+
+    suspend fun deleteAlbum(albumId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+        if (channelId != null) {
+            val filesInAlbum = cloudFileDao.getAllFilesForChannel(channelId).filter { it.albumId == albumId }
+            assignFilesToAlbum(filesInAlbum.map { it.internalId }, null)
+        }
+        photoAlbumDao.deleteAlbum(albumId)
+        publishCloudIndexToTelegram()
+        Result.success(Unit)
+    }
+
+    suspend fun retryFailedUpload(uploadId: String): Result<Int> {
+        val pending = pendingUploadDao.getActionableUploads().find { it.uploadId == uploadId }
+            ?: return Result.failure(IllegalArgumentException("Upload not found"))
+        pendingUploadDao.upsert(pending.copy(status = SyncStatus.PENDING.name, lastError = null))
+        transferRecordDao.findById("up_$uploadId")?.let { rec ->
+            transferRecordDao.upsert(
+                rec.copy(
+                    status = TransferStatus.PENDING.name,
+                    errorMessage = null,
+                    speedBytesPerSec = 0L,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        backupTrackedFileDao.findByPendingUploadId(uploadId)?.let { tracked ->
+            backupTrackedFileDao.upsert(
+                tracked.copy(
+                    status = BackupFileStatus.QUEUED.name,
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        return processPendingUploads()
+    }
+
+    suspend fun retryAllFailedUploads(): Result<Int> = withContext(Dispatchers.IO) {
+        val actionable = pendingUploadDao.getActionableUploads()
+            .filter { it.status == SyncStatus.FAILED.name }
+        for (pending in actionable) {
+            pendingUploadDao.upsert(pending.copy(status = SyncStatus.PENDING.name, lastError = null))
+            transferRecordDao.findById("up_${pending.uploadId}")?.let { rec ->
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        errorMessage = null,
+                        speedBytesPerSec = 0L,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            backupTrackedFileDao.findByPendingUploadId(pending.uploadId)?.let { tracked ->
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        status = BackupFileStatus.QUEUED.name,
+                        lastError = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        processPendingUploads()
+    }
+
+    suspend fun cancelPendingUpload(uploadId: String) = withContext(Dispatchers.IO) {
+        val pending = pendingUploadDao.findById(uploadId)
+            ?: pendingUploadDao.getActionableUploads().find { it.uploadId == uploadId }
+        val existingRecord = transferRecordDao.findById("up_$uploadId")
+        val now = System.currentTimeMillis()
+        if (pending != null || existingRecord != null) {
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = "up_$uploadId",
+                    fileInternalId = pending?.uploadId ?: existingRecord?.fileInternalId,
+                    fileName = pending?.originalFilename ?: existingRecord?.fileName ?: "Upload",
+                    mimeType = pending?.mimeType ?: existingRecord?.mimeType ?: "application/octet-stream",
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = pending?.fileSize ?: existingRecord?.totalBytes ?: 0L,
+                    transferredBytes = pending?.bytesUploaded ?: existingRecord?.transferredBytes ?: 0L,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.CANCELLED.name,
+                    errorMessage = null,
+                    createdAt = pending?.createdAt ?: existingRecord?.createdAt ?: now,
+                    updatedAt = now
+                )
+            )
+        }
+        speedTracker.remove("up_$uploadId")
+        clearActiveUploadProgress(uploadId, pending?.telegramFileId)
+        if (pending != null) cleanupPendingTempArtifacts(pending)
+        pendingUploadDao.deleteById(uploadId)
+        backupTrackedFileDao.findByPendingUploadId(uploadId)?.let { tracked ->
+            backupTrackedFileDao.upsert(
+                tracked.copy(
+                    pendingUploadId = null,
+                    status = BackupFileStatus.DETECTED.name,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    suspend fun cancelTransfer(transferId: String) = withContext(Dispatchers.IO) {
+        if (transferId.startsWith("up_")) {
+            cancelPendingUpload(transferId.removePrefix("up_"))
+        } else if (transferId.startsWith("dl_")) {
+            val rec = transferRecordDao.findById(transferId)
+            val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
+            cancelActiveDownload(internalId)
+            if (rec != null && rec.transferId != "dl_$internalId") {
+                transferRecordDao.upsert(
+                    rec.copy(
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.CANCELLED.name,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Permanently deletes selected transfer entries from the queue and database,
+     * cancelling active jobs and cleaning up staged artifacts so deleted items never reappear.
+     */
+    suspend fun deleteTransfers(transferIds: List<String>): Int = withContext(Dispatchers.IO) {
+        val uniqueIds = transferIds.filter { it.isNotBlank() }.distinct()
+        var deletedCount = 0
+        for (transferId in uniqueIds) {
+            if (transferId.startsWith("up_")) {
+                val uploadId = transferId.removePrefix("up_")
+                pausedUploadIds.remove(uploadId)
+                activeUploadIds.remove(uploadId)
+                speedTracker.remove(transferId)
+                val pending = pendingUploadDao.findById(uploadId)
+                if (pending != null) {
+                    cleanupPendingTempArtifacts(pending)
+                    pendingUploadDao.deleteById(uploadId)
+                }
+                clearActiveUploadProgress(uploadId, pending?.telegramFileId)
+                transferRecordDao.deleteById(transferId)
+                deletedCount++
+            } else {
+                val rec = transferRecordDao.findById(transferId)
+                val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
+                cancelActiveDownload(internalId)
+                speedTracker.remove(transferId)
+                trackedDownloadIds.remove(internalId)
+                transferRecordDao.deleteById(transferId)
+                if (transferId != "dl_$internalId") {
+                    transferRecordDao.deleteById("dl_$internalId")
+                }
+                deletedCount++
+            }
+        }
+        deletedCount
+    }
+
+    /**
+     * Re-enqueues selected download transfers into the central Transfer Manager,
+     * deduplicating already active jobs and preserving original filename & intent.
+     */
+    suspend fun redownloadTransfers(transferIds: List<String>): EnqueueDownloadResult = withContext(Dispatchers.IO) {
+        val internalIds = mutableListOf<String>()
+        for (transferId in transferIds.distinct()) {
+            if (transferId.startsWith("up_")) continue
+            val rec = transferRecordDao.findById(transferId)
+            val internalId = rec?.fileInternalId?.takeIf { it.isNotBlank() }
+                ?: transferId.removePrefix("dl_").takeIf { it.isNotBlank() }
+                ?: continue
+            internalIds.add(internalId)
+        }
+        enqueueDownloads(
+            internalIds = internalIds.distinct(),
+            exportToGallery = false,
+            pinOffline = true
+        )
+    }
+
+    suspend fun retryTransfer(transferId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (transferId.startsWith("up_")) {
+            val uploadId = transferId.removePrefix("up_")
+            pausedUploadIds.remove(uploadId)
+            retryFailedUpload(uploadId).map { }
+        } else {
+            val rec = transferRecordDao.findById(transferId)
+            val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
+            val intent = getDownloadIntent(internalId)
+            val pinOffline = intent != INTENT_GALLERY
+            val exportGallery = intent == INTENT_GALLERY || intent == INTENT_BOTH
+            enqueueDownloads(
+                internalIds = listOf(internalId),
+                exportToGallery = exportGallery,
+                pinOffline = pinOffline
+            )
+            Result.success(Unit)
+        }
+    }
+
+    suspend fun pauseTransfer(transferId: String) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (transferId.startsWith("up_")) {
+            val uploadId = transferId.removePrefix("up_")
+            pausedUploadIds.add(uploadId)
+            speedTracker.remove(transferId)
+            val pending = pendingUploadDao.findById(uploadId)
+            val existingRec = transferRecordDao.findById(transferId)
+            val keptBytes = maxOf(pending?.bytesUploaded ?: 0L, existingRec?.transferredBytes ?: 0L)
+            if (pending != null) {
+                pendingUploadDao.upsert(
+                    pending.copy(
+                        bytesUploaded = keptBytes.coerceAtMost(pending.fileSize.coerceAtLeast(keptBytes)),
+                        status = SyncStatus.PENDING.name,
+                        lastError = null
+                    )
+                )
+            }
+            if (pending != null || existingRec != null) {
+                transferRecordDao.upsert(
+                    TransferRecordEntity(
+                        transferId = transferId,
+                        fileInternalId = pending?.uploadId ?: existingRec?.fileInternalId,
+                        fileName = pending?.originalFilename ?: existingRec?.fileName ?: "Upload",
+                        mimeType = pending?.mimeType ?: existingRec?.mimeType ?: "application/octet-stream",
+                        direction = TransferDirection.UPLOAD.name,
+                        totalBytes = pending?.fileSize ?: existingRec?.totalBytes ?: 0L,
+                        transferredBytes = keptBytes,
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.PAUSED.name,
+                        errorMessage = null,
+                        createdAt = pending?.createdAt ?: existingRec?.createdAt ?: now,
+                        updatedAt = now
+                    )
+                )
+            }
+            clearActiveUploadProgress(uploadId, pending?.telegramFileId)
+        } else if (transferId.startsWith("dl_")) {
+            val rec = transferRecordDao.findById(transferId)
+            val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
+            if (rec != null) {
+                transferRecordDao.upsert(
+                    rec.copy(
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.PAUSED.name,
+                        errorMessage = null,
+                        updatedAt = now
+                    )
+                )
+            }
+            speedTracker.remove(transferId)
+            downloadDbThrottleMs.remove(transferId)
+            trackedDownloadIds.remove(internalId)
+            val fileId = activeDownloadFileIds.remove(internalId)
+            if (fileId != null) {
+                downloadFileIdToInternalId.remove(fileId)
+                runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+                val current = _activeDownloadProgress.value.toMutableMap()
+                current.remove(fileId)
+                _activeDownloadProgress.value = current
+            }
+            activeDownloadJobs.remove(internalId)?.cancel()
+            inFlightDownloads.remove(internalId)?.complete(
+                Result.failure(CancellationException("Download paused"))
+            )
+        }
+    }
+
+    suspend fun resumeTransfer(transferId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (transferId.startsWith("up_")) {
+            val uploadId = transferId.removePrefix("up_")
+            pausedUploadIds.remove(uploadId)
+            val pending = pendingUploadDao.findById(uploadId)
+            if (pending != null) {
+                pendingUploadDao.upsert(pending.copy(status = SyncStatus.PENDING.name, lastError = null))
+            }
+            transferRecordDao.findById(transferId)?.let { rec ->
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        speedBytesPerSec = 0L,
+                        errorMessage = null,
+                        updatedAt = now
+                    )
+                )
+            }
+            processPendingUploads().map { }
+        } else if (transferId.startsWith("dl_")) {
+            val rec = transferRecordDao.findById(transferId)
+            val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
+            val intent = getDownloadIntent(internalId)
+            val pinOffline = intent != INTENT_GALLERY
+            val exportGallery = intent == INTENT_GALLERY || intent == INTENT_BOTH
+            enqueueDownloads(
+                internalIds = listOf(internalId),
+                exportToGallery = exportGallery,
+                pinOffline = pinOffline
+            )
+            Result.success(Unit)
+        } else {
+            Result.success(Unit)
+        }
+    }
+
+    suspend fun pauseAllTransfers() = withContext(Dispatchers.IO) {
+        val pendingActive = pendingUploadDao.getActionableUploads()
+            .filter { it.status == SyncStatus.UPLOADING.name }
+        for (item in pendingActive) {
+            pauseTransfer("up_${item.uploadId}")
+        }
+        val records = transferRecordDao.getAllTransfers()
+            .filter {
+                it.status == TransferStatus.ACTIVE.name ||
+                    it.status == TransferStatus.INITIALIZING.name
+            }
+        for (rec in records) {
+            pauseTransfer(rec.transferId)
+        }
+    }
+
+    suspend fun resumeAllTransfers(): Result<Unit> = withContext(Dispatchers.IO) {
+        val paused = transferRecordDao.getAllTransfers()
+            .filter { it.status == TransferStatus.PAUSED.name }
+        var hasPausedUpload = false
+        val downloadIdsToResume = mutableListOf<String>()
+        for (rec in paused) {
+            if (rec.direction == TransferDirection.UPLOAD.name && rec.transferId.startsWith("up_")) {
+                val uploadId = rec.transferId.removePrefix("up_")
+                pausedUploadIds.remove(uploadId)
+                pendingUploadDao.findById(uploadId)?.let { p ->
+                    pendingUploadDao.upsert(p.copy(status = SyncStatus.PENDING.name, lastError = null))
+                }
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        speedBytesPerSec = 0L,
+                        errorMessage = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                hasPausedUpload = true
+            } else if (rec.direction == TransferDirection.DOWNLOAD.name && rec.transferId.startsWith("dl_")) {
+                val internalId = rec.fileInternalId ?: rec.transferId.removePrefix("dl_")
+                downloadIdsToResume.add(internalId)
+            }
+        }
+        if (downloadIdsToResume.isNotEmpty()) {
+            for (internalId in downloadIdsToResume) {
+                resumeTransfer("dl_$internalId")
+            }
+        }
+        if (hasPausedUpload) {
+            processPendingUploads().map { }
+        } else {
+            Result.success(Unit)
+        }
+    }
+
+    private fun coilCacheDir(): File = File(context.cacheDir, "coil_image_cache")
+
+    private fun computeDirectorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return runCatching {
+            dir.walkTopDown()
+                .filter { it.isFile && it.name != ".nomedia" }
+                .sumOf { it.length() }
+        }.getOrDefault(0L)
+    }
+
+    private fun isProtectedFromCacheEviction(entity: CloudFileEntity): Boolean {
+        if (entity.isOfflinePinned) return true
+        if (entity.internalId == activeAudioStreamInternalId) return true
+        if (entity.internalId == activeVideoStreamInternalId) return true
+        if (activeDownloadJobs.containsKey(entity.internalId)) return true
+        return false
+    }
+
+    private suspend fun getCacheSizeBytesInternal(): Long {
+        val cacheDirs = listOf(
+            viewTempDir,
+            viewerImageCacheDir,
+            vaultDecryptedTempDir,
+            legacyCacheDir,
+            coilCacheDir(),
+            thumbDir
+        )
+        var total = 0L
+        val countedRoots = mutableListOf<String>()
+        for (dir in cacheDirs) {
+            total += computeDirectorySizeBytes(dir)
+            runCatching { dir.canonicalPath }.getOrNull()?.let { countedRoots.add(it) }
+        }
+        val offlineRoot = runCatching { offlineDir.canonicalPath }.getOrNull() ?: offlineDir.absolutePath
+        val evictable = cloudFileDao.getEvictableCachedFiles()
+        for (entity in evictable) {
+            if (entity.isOfflinePinned) continue
+            val path = entity.localCachedPath ?: continue
+            val file = File(path)
+            if (!file.exists() || !file.isFile) continue
+            val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            if (canonical.startsWith(offlineRoot)) continue
+            if (countedRoots.none { canonical.startsWith(it) }) {
+                total += file.length()
+            }
+        }
+        return total.coerceAtLeast(0L)
+    }
+
+    suspend fun getCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
+        getCacheSizeBytesInternal()
+    }
+
+    suspend fun clearNonPinnedCache(): Long = withContext(Dispatchers.IO) {
+        cacheMaintenanceMutex.withLock {
+            var freed = 0L
+            val offlineRoot = runCatching { offlineDir.canonicalPath }.getOrNull() ?: offlineDir.absolutePath
+            val evictable = cloudFileDao.getEvictableCachedFiles()
+            for (entity in evictable) {
+                if (isProtectedFromCacheEviction(entity)) continue
+                val path = entity.localCachedPath
+                if (!path.isNullOrBlank()) {
+                    val file = File(path)
+                    val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                    if (file.exists() && !canonical.startsWith(offlineRoot)) {
+                        val len = file.length()
+                        if (runCatching { file.delete() }.getOrDefault(false)) {
+                            freed += len
+                        }
+                    }
+                    cloudFileDao.updateLocalCachePath(entity.internalId, null, null)
+                }
+                val tdId = entity.telegramFileId
+                if (tdId != null && tdId != activeVideoStreamTdLibFileId) {
+                    runCatching { tdLibGateway.deleteTdLibFile(tdId) }
+                }
+            }
+
+            fun deleteDirectoryFiles(dir: File, keepJournal: Boolean = false) {
+                if (!dir.exists()) return
+                dir.listFiles()?.forEach { child ->
+                    if (child.isDirectory) {
+                        deleteDirectoryFiles(child, keepJournal = keepJournal)
+                        if (child.listFiles().isNullOrEmpty()) {
+                            runCatching { child.delete() }
+                        }
+                    } else if (child.isFile && child.name != ".nomedia" && !(keepJournal && child.name == "journal")) {
+                        val len = child.length()
+                        if (runCatching { child.delete() }.getOrDefault(false)) {
+                            freed += len
+                        }
+                    }
+                }
+            }
+
+            deleteDirectoryFiles(viewTempDir)
+            deleteDirectoryFiles(viewerImageCacheDir)
+            deleteDirectoryFiles(vaultDecryptedTempDir)
+            if (legacyCacheDir.exists()) {
+                deleteDirectoryFiles(legacyCacheDir)
+            }
+            deleteDirectoryFiles(thumbDir)
+            CloudHiddenFilter.ensureNoMediaFile(thumbDir)
+            deleteDirectoryFiles(coilCacheDir(), keepJournal = true)
+            cleanupOrphanedUploadTempFiles()
+            freed.coerceAtLeast(0L)
+        }
+    }
+
+    /**
+     * Trims only the cloud thumbnail cache directory (`vault_thumbs`) when it exceeds [maxBytes],
+     * removing oldest thumbnails first without touching offline-pinned media or user files.
+     */
+    suspend fun evictThumbnailsIfExceedsCap(maxBytes: Long = 96L * 1024L * 1024L): Long = withContext(Dispatchers.IO) {
+        if (maxBytes <= 0L || !thumbDir.exists()) return@withContext 0L
+        cacheMaintenanceMutex.withLock {
+            val files = runCatching {
+                thumbDir.listFiles()?.filter { it.isFile && it.name != ".nomedia" }.orEmpty()
+            }.getOrDefault(emptyList())
+            var total = files.sumOf { it.length().coerceAtLeast(0L) }
+            if (total <= maxBytes) return@withLock 0L
+            var freed = 0L
+            for (file in files.sortedBy { it.lastModified() }) {
+                if (total <= maxBytes) break
+                val len = file.length().coerceAtLeast(0L)
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    total -= len
+                    freed += len
+                }
+            }
+            freed.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun evictCacheIfExceedsLimit(maxSizeMbOverride: Int? = null): Long = withContext(Dispatchers.IO) {
+        cacheMaintenanceMutex.withLock {
+            val targetMb = (maxSizeMbOverride ?: settingsRepository.getSnapshot().maxCacheSizeMb)
+                .coerceIn(128, 2048)
+            val maxBytes = targetMb.toLong() * 1024L * 1024L
+            var currentSize = getCacheSizeBytesInternal()
+            if (currentSize <= maxBytes) return@withLock 0L
+
+            var freed = 0L
+            val offlineRoot = runCatching { offlineDir.canonicalPath }.getOrNull() ?: offlineDir.absolutePath
+
+            // Stage 1: Evict oldest viewed non-pinned DB cached media files
+            val evictable = cloudFileDao.getEvictableCachedFiles()
+            for (entity in evictable) {
+                if (currentSize <= maxBytes) break
+                if (isProtectedFromCacheEviction(entity)) continue
+                val path = entity.localCachedPath ?: continue
+                val f = File(path)
+                val canonical = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                if (f.exists() && !canonical.startsWith(offlineRoot)) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        currentSize -= len
+                        freed += len
+                    }
+                }
+                cloudFileDao.updateLocalCachePath(entity.internalId, null, null)
+                val tdId = entity.telegramFileId
+                if (tdId != null && tdId != activeVideoStreamTdLibFileId) {
+                    runCatching { tdLibGateway.deleteTdLibFile(tdId) }
+                }
+            }
+
+            // Stage 2: Evict oldest files in disposable temp/viewer/legacy/coil/thumb directories
+            fun collectEvictableFiles(dir: File, keepJournal: Boolean): List<File> {
+                if (!dir.exists()) return emptyList()
+                return runCatching {
+                    dir.walkTopDown()
+                        .filter { it.isFile && it.name != ".nomedia" && !(keepJournal && it.name == "journal") }
+                        .toList()
+                }.getOrDefault(emptyList())
+            }
+
+            val stageDirs = listOf(
+                collectEvictableFiles(viewerImageCacheDir, keepJournal = false),
+                collectEvictableFiles(viewTempDir, keepJournal = false),
+                collectEvictableFiles(vaultDecryptedTempDir, keepJournal = false),
+                collectEvictableFiles(legacyCacheDir, keepJournal = false),
+                collectEvictableFiles(coilCacheDir(), keepJournal = true),
+                collectEvictableFiles(thumbDir, keepJournal = false)
+            )
+            for (stageFiles in stageDirs) {
+                if (currentSize <= maxBytes) break
+                val sortedOldest = stageFiles.sortedBy { it.lastModified() }
+                for (file in sortedOldest) {
+                    if (currentSize <= maxBytes) break
+                    val len = file.length()
+                    if (runCatching { file.delete() }.getOrDefault(false)) {
+                        currentSize -= len
+                        freed += len
+                    }
+                }
+            }
+            freed.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun syncFileCaptionToTelegram(entity: CloudFileEntity): Result<Unit> {
+        val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+        val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+        val payload = FileMetadataPayload(
+            internalId = entity.internalId,
+            originalFilename = entity.originalFilename,
+            mimeType = entity.mimeType,
+            fileSize = entity.fileSize,
+            sha256Hash = entity.sha256Hash,
+            uploadTimestamp = entity.uploadTimestamp,
+            folderId = entity.folderId,
+            folderName = entity.folderId?.let { foldersMap[it]?.name },
+            relativePath = entity.relativePath,
+            albumId = entity.albumId,
+            albumName = entity.albumId?.let { albumsMap[it]?.name },
+            mediaWidth = entity.mediaWidth,
+            mediaHeight = entity.mediaHeight,
+            durationSeconds = entity.durationSeconds,
+            isFavorite = entity.isFavorite,
+            isDeleted = entity.isDeleted,
+            deletedAt = entity.deletedAt,
+            isVaultLocked = entity.isVaultLocked,
+            isClientEncrypted = entity.isClientEncrypted,
+            versionNumber = entity.versionNumber,
+            aiLabels = entity.aiLabels,
+            capturedTimestamp = MediaViewerMetadataHelper.extractCapturedTimestampMs(entity.exifSummary)
+        )
+        return tdLibGateway.editMessageCaption(
+            chatId = entity.telegramChannelId,
+            messageId = entity.telegramMessageId,
+            newCaption = CloudMetadataCodec.encodeFileCaption(payload)
+        )
+    }
+
+    suspend fun publishCloudIndexToTelegram() = indexPublishMutex.withLock {
+        val channelId = settingsRepository.getSnapshot().selectedChannelId ?: return@withLock
+        val folders = virtualFolderDao.getAllFolders()
+        val albums = photoAlbumDao.getAllAlbums()
+        val indexText = CloudMetadataCodec.encodeIndexMessage(folders, albums)
+
+        val existingIndexMsgId = folders.firstOrNull { it.telegramIndexMessageId != null }?.telegramIndexMessageId
+            ?: albums.firstOrNull { it.telegramIndexMessageId != null }?.telegramIndexMessageId
+
+        if (existingIndexMsgId != null) {
+            val editRes = tdLibGateway.editTextMessage(channelId, existingIndexMsgId, indexText)
+            if (editRes.isSuccess) return@withLock
+        }
+
+        val sent = tdLibGateway.uploadTextMessage(channelId, indexText).getOrNull() ?: return@withLock
+        if (folders.isNotEmpty()) {
+            virtualFolderDao.upsertAll(folders.map { it.copy(telegramIndexMessageId = sent.messageId) })
+        }
+        if (albums.isNotEmpty()) {
+            photoAlbumDao.upsertAll(albums.map { it.copy(telegramIndexMessageId = sent.messageId) })
+        }
+    }
+
+    suspend fun ingestRemoteChannelMessage(record: TelegramMessageRecord) {
+        val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(record.caption)
+        if (indexSnapshot != null) {
+            val folders = indexSnapshot.folders
+                .filterNot { CloudHiddenFilter.isHiddenDotEntry(it.name) }
+                .map {
+                    VirtualFolderEntity(
+                        folderId = it.folderId,
+                        name = it.name,
+                        parentFolderId = it.parentFolderId,
+                        createdAt = it.createdAt,
+                        colorHex = it.colorHex,
+                        telegramIndexMessageId = record.messageId
+                    )
+                }
+            val albums = indexSnapshot.albums.map {
+                PhotoAlbumEntity(
+                    albumId = it.albumId,
+                    name = it.name,
+                    coverFileId = it.coverFileId,
+                    createdAt = it.createdAt,
+                    telegramIndexMessageId = record.messageId
+                )
+            }
+            if (folders.isNotEmpty()) virtualFolderDao.upsertAll(folders)
+            if (albums.isNotEmpty()) photoAlbumDao.upsertAll(albums)
+            return
+        }
+
+        if (record.fileId == null && record.remoteFileId == null) return
+
+        val meta = CloudMetadataCodec.decodeFileCaption(record.caption)
+        val existingByMsg = cloudFileDao.findByMessageId(record.chatId, record.messageId)
+        val preferredId = meta?.internalId ?: existingByMsg?.internalId
+        if (tombstoneStore.isCloudDeleted(preferredId, record.chatId, record.messageId)) {
+            return
+        }
+        val existingOwnerById = preferredId?.let { cloudFileDao.getFileById(it) }
+        val internalId = MediaIdentityUtils.resolveUniqueInternalId(
+            preferredId = preferredId,
+            channelId = record.chatId,
+            messageId = record.messageId,
+            existingOwner = existingOwnerById
+        )
+
+        if (tombstoneStore.isCloudDeleted(internalId, record.chatId, record.messageId)) {
+            return
+        }
+
+        if (existingByMsg != null && existingByMsg.internalId != internalId) {
+            cloudFileDao.deleteByIds(listOf(existingByMsg.internalId))
+        }
+        val existing = existingByMsg ?: cloudFileDao.getFileById(internalId)?.takeIf {
+            it.telegramChannelId == record.chatId && it.telegramMessageId == record.messageId
+        }
+
+        val resolvedFilename = meta?.originalFilename ?: record.fileName ?: "file_${record.messageId}"
+        val rawMime = meta?.mimeType ?: record.mimeType ?: "application/octet-stream"
+        val resolvedMime = CloudHiddenFilter.inferMimeType(mimeType = rawMime, fileName = resolvedFilename)
+        val resolvedSize = (meta?.fileSize?.takeIf { it > 0L })
+            ?: record.fileSize.takeIf { it > 0L }
+            ?: existing?.fileSize
+            ?: 0L
+        val resolvedSha = meta?.sha256Hash?.takeIf { it.isNotBlank() } ?: existing?.sha256Hash.orEmpty()
+        val resolvedVersion = meta?.versionNumber ?: existing?.versionNumber ?: 1
+        val resolvedRelPath = meta?.relativePath ?: existing?.relativePath
+
+        if (CloudHiddenFilter.isHiddenDotEntry(resolvedFilename, resolvedRelPath)) {
+            return
+        }
+
+        val contentChanged = existing != null && MediaIdentityUtils.hasContentIdentityChanged(
+            old = existing,
+            newSize = resolvedSize,
+            newSha256 = resolvedSha,
+            newVersion = resolvedVersion,
+            newMessageId = record.messageId
+        )
+        if (contentChanged) {
+            existing?.localCachedPath?.let { runCatching { File(it).delete() } }
+            existing?.thumbnailLocalPath?.let { runCatching { File(it).delete() } }
+        }
+        val retainedCachePath = if (contentChanged) null else existing?.localCachedPath
+        val retainedThumbPath = if (contentChanged) null else existing?.thumbnailLocalPath
+
+        val entity = CloudFileEntity(
+            internalId = internalId,
+            telegramChannelId = record.chatId,
+            telegramMessageId = record.messageId,
+            telegramFileId = record.fileId ?: existing?.telegramFileId,
+            telegramRemoteFileId = record.remoteFileId ?: existing?.telegramRemoteFileId,
+            originalFilename = resolvedFilename,
+            mimeType = resolvedMime,
+            fileSize = resolvedSize,
+            sha256Hash = resolvedSha,
+            uploadTimestamp = meta?.uploadTimestamp ?: existing?.uploadTimestamp ?: (record.dateEpochSeconds * 1000L),
+            folderId = meta?.folderId ?: existing?.folderId,
+            relativePath = resolvedRelPath,
+            albumId = meta?.albumId ?: existing?.albumId,
+            thumbnailLocalPath = retainedThumbPath,
+            thumbnailFileId = record.thumbnailFileId ?: existing?.thumbnailFileId,
+            thumbnailRemoteFileId = record.thumbnailRemoteFileId ?: existing?.thumbnailRemoteFileId,
+            localCachedPath = retainedCachePath,
+            isOfflinePinned = existing?.isOfflinePinned ?: false,
+            lastViewedAt = existing?.lastViewedAt ?: 0L,
+            mediaWidth = meta?.mediaWidth?.takeIf { it > 0 } ?: record.width.takeIf { it > 0 } ?: existing?.mediaWidth ?: 0,
+            mediaHeight = meta?.mediaHeight?.takeIf { it > 0 } ?: record.height.takeIf { it > 0 } ?: existing?.mediaHeight ?: 0,
+            durationSeconds = meta?.durationSeconds?.takeIf { it > 0 } ?: record.durationSeconds.takeIf { it > 0 } ?: existing?.durationSeconds ?: 0,
+            syncStatus = SyncStatus.SYNCED.name,
+            isFavorite = meta?.isFavorite ?: existing?.isFavorite ?: false,
+            isDeleted = meta?.isDeleted ?: existing?.isDeleted ?: false,
+            deletedAt = meta?.deletedAt ?: existing?.deletedAt,
+            isVaultLocked = meta?.isVaultLocked ?: existing?.isVaultLocked ?: false,
+            isClientEncrypted = meta?.isClientEncrypted ?: existing?.isClientEncrypted ?: false,
+            ocrText = existing?.ocrText,
+            exifSummary = MediaViewerMetadataHelper.appendCapturedTimestampIfMissing(
+                existing?.exifSummary,
+                meta?.capturedTimestamp ?: 0L
+            ),
+            aiLabels = meta?.aiLabels ?: existing?.aiLabels,
+            conflictNote = existing?.conflictNote,
+            versionNumber = resolvedVersion
+        )
+        cloudFileDao.upsert(entity)
+    }
+
+    suspend fun clearAllLocalUserData() = withContext(Dispatchers.IO) {
+        activeDownloadJobs.values.forEach { it.cancel() }
+        activeDownloadJobs.clear()
+        activeDownloadFileIds.clear()
+        downloadFileIdToInternalId.clear()
+        activeUploadIds.clear()
+        speedTracker.clear()
+        downloadDbThrottleMs.clear()
+        trackedDownloadIds.clear()
+        inFlightDownloads.clear()
+        inFlightViewerUniqueDownloads.clear()
+        inFlightThumbs.clear()
+        tombstoneStore.clearAll()
+        galleryExportPrefs.edit().clear().apply()
+
+        cloudFileDao.clearAll()
+        virtualFolderDao.clearAll()
+        photoAlbumDao.clearAll()
+        pendingUploadDao.clearAll()
+        fileVersionDao.clearAll()
+        transferRecordDao.clearAll()
+        backupTrackedFileDao.clearAll()
+        backupHistoryDao.clearAll()
+        attachedFingerprintDao?.clearAll()
+
+        runCatching {
+            com.example.core.util.VerifiedMediaPathCache.clear()
+            com.example.gallery.DeviceMediaThumbnailFetcher.clearInMemoryCaches()
+            context.imageLoader.memoryCache?.clear()
+        }
+
+        listOf(
+            offlineDir,
+            viewTempDir,
+            viewerImageCacheDir,
+            legacyCacheDir,
+            thumbDir,
+            vaultDecryptedTempDir,
+            uploadTempDir,
+            File(context.cacheDir, "duplicate_scan_tmp"),
+            File(context.cacheDir, "audio_meta"),
+            File(context.cacheDir, "coil_image_cache")
+        ).forEach { dir ->
+            runCatching {
+                if (dir.exists()) {
+                    dir.listFiles()?.forEach { child -> child.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Clears the previous channel's cached cloud index, folders, albums, thumbnails, and Coil cache
+     * when switching storage channels/accounts so stale files never bleed across accounts.
+     */
+    suspend fun clearChannelCloudCaches() = withContext(Dispatchers.IO) {
+        inFlightThumbs.clear()
+        cloudFileDao.clearAll()
+        virtualFolderDao.clearAll()
+        photoAlbumDao.clearAll()
+        pendingUploadDao.clearAll()
+        fileVersionDao.clearAll()
+        transferRecordDao.clearAll()
+        backupTrackedFileDao.clearAll()
+        backupHistoryDao.clearAll()
+        attachedFingerprintDao?.clearAll()
+
+        runCatching {
+            com.example.core.util.VerifiedMediaPathCache.clear()
+            com.example.gallery.DeviceMediaThumbnailFetcher.clearInMemoryCaches()
+            context.imageLoader.memoryCache?.clear()
+        }
+
+        listOf(
+            viewTempDir,
+            viewerImageCacheDir,
+            thumbDir,
+            vaultDecryptedTempDir,
+            File(context.cacheDir, "duplicate_scan_tmp"),
+            File(context.cacheDir, "coil_image_cache")
+        ).forEach { dir ->
+            runCatching {
+                if (dir.exists()) {
+                    dir.listFiles()?.forEach { child -> child.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private data class ExtractedMediaInfo(
+        val width: Int,
+        val height: Int,
+        val durationSeconds: Int,
+        val thumbnailPath: String?
+    )
+
+    private fun extractMediaInfo(file: File, mimeType: String, uploadId: String): ExtractedMediaInfo {
+        var width = 0
+        var height = 0
+        var duration = 0
+        var thumbPath: String? = null
+
+        runCatching {
+            if (CloudHiddenFilter.isImageMimeOrExtension(mimeType, file.name)) {
+                val (orientedW, orientedH) = decodeOrientedImageDimensions(file)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                val rawW = bounds.outWidth.coerceAtLeast(0)
+                val rawH = bounds.outHeight.coerceAtLeast(0)
+                width = orientedW.takeIf { it > 0 } ?: rawW
+                height = orientedH.takeIf { it > 0 } ?: rawH
+
+                val sample = calculateInSampleSize(rawW, rawH, 320, 320)
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+                if (bmp != null) {
+                    val out = File(thumbDir, "${uploadId}_thumb.jpg")
+                    FileOutputStream(out).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 80, fos)
+                    }
+                    bmp.recycle()
+                    thumbPath = out.absolutePath
+                }
+            } else if (CloudHiddenFilter.isVideoMimeOrExtension(mimeType, file.name)) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    duration = (durMs / 1000L).toInt()
+                    val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.frameAtTime
+                    if (frame != null) {
+                        val out = File(thumbDir, "${uploadId}_thumb.jpg")
+                        val scaled = scaleBitmapMax(frame, 320)
+                        FileOutputStream(out).use { fos ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 80, fos)
+                        }
+                        if (scaled !== frame) scaled.recycle()
+                        frame.recycle()
+                        thumbPath = out.absolutePath
+                    }
+                } finally {
+                    retriever.release()
+                }
+            } else if (CloudHiddenFilter.isAudioMimeOrExtension(mimeType, file.name)) {
+                val retriever = MediaMetadataRetriever()
+                var retrieverArt: ByteArray? = null
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    duration = (durMs / 1000L).toInt()
+                    retrieverArt = retriever.embeddedPicture?.takeIf {
+                        com.example.audio.AudioMetadataNormalizer.isValidImageBytes(it)
+                    }
+                } finally {
+                    retriever.release()
+                }
+                val parsed = com.example.audio.AudioTagParser.parseFromFile(file)
+                if (duration <= 0 && parsed.durationMs > 0L) {
+                    duration = (parsed.durationMs / 1000L).toInt()
+                }
+                val artBytes = parsed.artworkBytes?.takeIf {
+                    com.example.audio.AudioMetadataNormalizer.isValidImageBytes(it)
+                } ?: retrieverArt
+                if (artBytes != null && artBytes.isNotEmpty()) {
+                    val ext = com.example.audio.AudioMetadataNormalizer.extensionForImage(parsed.artworkMimeType, artBytes)
+                    val out = File(thumbDir, "${uploadId}_thumb.$ext")
+                    val tempOut = File(thumbDir, "${uploadId}_thumb.$ext.tmp")
+                    if (artBytes.size <= 12 * 1024 * 1024 && ext in setOf("jpg", "png", "webp", "gif")) {
+                        FileOutputStream(tempOut).use { fos -> fos.write(artBytes) }
+                        if (tempOut.exists() && tempOut.length() > 0L) {
+                            if (out.exists()) out.delete()
+                            if (!tempOut.renameTo(out)) {
+                                tempOut.copyTo(out, overwrite = true)
+                                tempOut.delete()
+                            }
+                            thumbPath = out.absolutePath
+                        }
+                    } else {
+                        val decodeOpts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inScaled = false
+                        }
+                        val artBmp = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size, decodeOpts)
+                        if (artBmp != null) {
+                            val usePng = ext == "png" || ext == "bmp" || artBmp.hasAlpha()
+                            val outExt = if (usePng) "png" else "jpg"
+                            val finalOut = File(thumbDir, "${uploadId}_thumb.$outExt")
+                            val finalTmp = File(thumbDir, "${uploadId}_thumb.$outExt.tmp")
+                            val scaled = scaleBitmapMax(artBmp, 4096)
+                            FileOutputStream(finalTmp).use { fos ->
+                                if (usePng) {
+                                    scaled.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                                } else {
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, 96, fos)
+                                }
+                            }
+                            if (scaled !== artBmp) scaled.recycle()
+                            artBmp.recycle()
+                            if (finalTmp.exists() && finalTmp.length() > 0L) {
+                                if (finalOut.exists()) finalOut.delete()
+                                if (!finalTmp.renameTo(finalOut)) {
+                                    finalTmp.copyTo(finalOut, overwrite = true)
+                                    finalTmp.delete()
+                                }
+                                thumbPath = finalOut.absolutePath
+                            }
+                        }
+                    }
+                }
+            }
+        }.onFailure {
+            Log.w("StorageRepository", "Media extraction warning: ${it.message}")
+        }
+
+        return ExtractedMediaInfo(width, height, duration, thumbPath)
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, reqW: Int, reqH: Int): Int {
+        var inSampleSize = 1
+        if (height > reqH || width > reqW) {
+            val halfH = height / 2
+            val halfW = width / 2
+            while ((halfH / inSampleSize) >= reqH && (halfW / inSampleSize) >= reqW) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize
+    }
+
+    private fun scaleBitmapMax(bmp: Bitmap, maxDim: Int): Bitmap {
+        val ratio = minOf(maxDim.toFloat() / bmp.width, maxDim.toFloat() / bmp.height)
+        if (ratio >= 1f) return bmp
+        return Bitmap.createScaledBitmap(
+            bmp,
+            (bmp.width * ratio).toInt().coerceAtLeast(1),
+            (bmp.height * ratio).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
+    private fun decodeOrientedImageDimensions(file: File): Pair<Int, Int> {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val rawW = bounds.outWidth.coerceAtLeast(0)
+            val rawH = bounds.outHeight.coerceAtLeast(0)
+            if (rawW <= 0 || rawH <= 0) return 0 to 0
+            val orientation = ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90,
+                ExifInterface.ORIENTATION_ROTATE_270,
+                ExifInterface.ORIENTATION_TRANSPOSE,
+                ExifInterface.ORIENTATION_TRANSVERSE -> rawH to rawW
+                else -> rawW to rawH
+            }
+        }.getOrDefault(0 to 0)
+    }
+
+    private fun resolveExifSummaryWithCaptureDate(uri: Uri, baseSummary: String?): String? {
+        if (MediaViewerMetadataHelper.extractCapturedTimestampMs(baseSummary) != null) {
+            return baseSummary
+        }
+        val uriTimestampMs = queryOriginalTimestampForUri(uri)
+        return if (uriTimestampMs > 0L) {
+            MediaViewerMetadataHelper.appendCapturedTimestampIfMissing(baseSummary, uriTimestampMs)
+        } else {
+            baseSummary
+        }
+    }
+
+    private fun queryOriginalTimestampForUri(uri: Uri): Long {
+        val nowUpper = System.currentTimeMillis() + 86_400_000L
+        runCatching {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DATE_TAKEN,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            )
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val takenIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+                    if (takenIdx >= 0 && !cursor.isNull(takenIdx)) {
+                        val raw = cursor.getLong(takenIdx)
+                        val ms = if (raw in 1L until 100_000_000_000L) raw * 1000L else raw
+                        if (ms in 1L..nowUpper) return ms
+                    }
+                    val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) {
+                        val raw = cursor.getLong(modIdx)
+                        val ms = if (raw in 1L until 100_000_000_000L) raw * 1000L else raw
+                        if (ms in 1L..nowUpper) return ms
+                    }
+                    val docModIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (docModIdx >= 0 && !cursor.isNull(docModIdx)) {
+                        val ms = cursor.getLong(docModIdx)
+                        if (ms in 1L..nowUpper) return ms
+                    }
+                }
+            }
+        }
+        return runCatching {
+            DocumentFile.fromSingleUri(context, uri)?.lastModified()?.takeIf { it in 1L..nowUpper } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    companion object {
+        private const val TAG = "StorageRepository"
+        private const val MAX_IN_MEMORY_IMAGE_BYTES = 20L * 1024L * 1024L
+        const val MAX_TELEGRAM_UPLOAD_BYTES = 2_000L * 1024L * 1024L
+        private const val INTENT_GALLERY = "GALLERY"
+        private const val INTENT_OFFLINE = "OFFLINE"
+        private const val INTENT_BOTH = "BOTH"
+    }
+}
