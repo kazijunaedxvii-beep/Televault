@@ -299,7 +299,15 @@ fun TeleVaultPhotoViewer(
         NetworkAdaptiveImagePolicy.detectNetworkTier(context)
     }
 
-    // Fast debounced 1-page Coil prefetch with automatic cancellation on rapid consecutive swipes
+    // Keep adjacent preload requests alive until pages leave the [current-1, current+1] window
+    // or the viewer exits composition (prevents cancelling Coil prefetches right after enqueue).
+    val activePreloadHandles = remember { mutableMapOf<String, Disposable>() }
+    DisposableEffect(Unit) {
+        onDispose {
+            activePreloadHandles.values.forEach { it.dispose() }
+            activePreloadHandles.clear()
+        }
+    }
     LaunchedEffect(pagerState.currentPage, pagerPhotos.size, hasAlignedInitialPage, networkTier) {
         if (!hasAlignedInitialPage || pagerPhotos.isEmpty()) return@LaunchedEffect
         delay(40L)
@@ -311,66 +319,78 @@ fun TeleVaultPhotoViewer(
             isZoomedOrFullRequested = false
         )
         val currentIdx = pagerState.currentPage
-        val handles = mutableListOf<Disposable>()
-        try {
-            for (idx in listOf(currentIdx + 1, currentIdx - 1)) {
-                currentCoroutineContext().ensureActive()
-                val adj = pagerPhotos.getOrNull(idx) ?: continue
-                val verifiedLocal = if (onVerifyOrRecoverLocalUri != null && !adj.localUri.isNullOrBlank()) {
-                    when (val recovery = onVerifyOrRecoverLocalUri(adj, false)) {
-                        is UriRecoveryResult.Valid -> recovery.uriString
-                        is UriRecoveryResult.Recovered -> recovery.uriString
-                        is UriRecoveryResult.Unavailable -> null
-                    }
-                } else {
-                    withContext(Dispatchers.IO) {
-                        checkBasicLocalUriReadable(context, adj.localUri)
-                    }
+        val desiredIndices = listOf(currentIdx + 1, currentIdx - 1).filter { it in pagerPhotos.indices }
+        val desiredIds = desiredIndices.map { pagerPhotos[it].id }.toSet()
+
+        val iter = activePreloadHandles.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in desiredIds) {
+                entry.value.dispose()
+                iter.remove()
+            }
+        }
+
+        for (idx in desiredIndices) {
+            currentCoroutineContext().ensureActive()
+            val adj = pagerPhotos.getOrNull(idx) ?: continue
+            if (activePreloadHandles.containsKey(adj.id)) continue
+            val verifiedLocal = if (onVerifyOrRecoverLocalUri != null && !adj.localUri.isNullOrBlank()) {
+                when (val recovery = onVerifyOrRecoverLocalUri(adj, false)) {
+                    is UriRecoveryResult.Valid -> recovery.uriString
+                    is UriRecoveryResult.Recovered -> recovery.uriString
+                    is UriRecoveryResult.Unavailable -> null
                 }
-                currentCoroutineContext().ensureActive()
-                val baseKey = buildStablePhotoCacheKey(
-                    item = adj,
-                    resolvedUri = verifiedLocal ?: adj.localUri,
-                    cloudUniqueId = adj.cloudInternalId?.let { cloudUniqueIdsById[it] }
+            } else {
+                withContext(Dispatchers.IO) {
+                    checkBasicLocalUriReadable(context, adj.localUri)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            val baseKey = buildStablePhotoCacheKey(
+                item = adj,
+                resolvedUri = verifiedLocal ?: adj.localUri,
+                cloudUniqueId = adj.cloudInternalId?.let { cloudUniqueIdsById[it] }
+            )
+            val adjUri = verifiedLocal?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val handle = if (adjUri != null) {
+                ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                    context = context,
+                    imageUri = adjUri,
+                    baseCacheKey = baseKey,
+                    targetPx = prefetchPx,
+                    disableDiskCache = true
                 )
-                val adjUri = verifiedLocal?.let { runCatching { Uri.parse(it) }.getOrNull() }
-                if (adjUri != null) {
-                    ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+            } else {
+                val cloudSource = (cloudResolveStates[adj.id] as? CloudImageResolveState.Ready)?.source
+                when (cloudSource) {
+                    is File -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
                         context = context,
-                        imageUri = adjUri,
+                        imageFile = cloudSource,
                         baseCacheKey = baseKey,
                         targetPx = prefetchPx,
                         disableDiskCache = true
-                    )?.let { handles.add(it) }
-                } else {
-                    val cloudSource = (cloudResolveStates[adj.id] as? CloudImageResolveState.Ready)?.source
-                    when (cloudSource) {
-                        is File -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
-                            context = context,
-                            imageFile = cloudSource,
-                            baseCacheKey = baseKey,
-                            targetPx = prefetchPx,
-                            disableDiskCache = true
-                        )?.let { handles.add(it) }
-                        is ByteArray -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
-                            context = context,
-                            imageBytes = cloudSource,
-                            baseCacheKey = baseKey,
-                            targetPx = prefetchPx,
-                            disableDiskCache = true
-                        )?.let { handles.add(it) }
-                        is Uri -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
-                            context = context,
-                            imageUri = cloudSource,
-                            baseCacheKey = baseKey,
-                            targetPx = prefetchPx,
-                            disableDiskCache = true
-                        )?.let { handles.add(it) }
-                    }
+                    )
+                    is ByteArray -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                        context = context,
+                        imageBytes = cloudSource,
+                        baseCacheKey = baseKey,
+                        targetPx = prefetchPx,
+                        disableDiskCache = true
+                    )
+                    is Uri -> ViewerImageCacheHelper.preloadLocalOrBytePhoto(
+                        context = context,
+                        imageUri = cloudSource,
+                        baseCacheKey = baseKey,
+                        targetPx = prefetchPx,
+                        disableDiskCache = true
+                    )
+                    else -> null
                 }
             }
-        } finally {
-            handles.forEach { it.dispose() }
+            if (handle != null) {
+                activePreloadHandles[adj.id] = handle
+            }
         }
     }
 
@@ -713,20 +733,31 @@ fun TeleVaultPhotoViewer(
                 }
 
                 val cloudThumbFile = pageItem.cloudInternalId?.let { thumbnailFilesById[it] }
-                val memThumbBitmap = remember(
+                val memThumbMemoryKey = remember(
                     pageItem.id,
                     pageItem.deviceUniqueKey,
                     pageItem.dateModifiedSec,
                     pageItem.size,
                     pageItem.volumeName
                 ) {
-                    ViewerImageCacheHelper.resolveCachedThumbnailBitmapForItem(
+                    ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                         context = context,
                         deviceUniqueKey = pageItem.deviceUniqueKey,
                         sizeBytes = pageItem.size,
                         dateModifiedSec = pageItem.dateModifiedSec,
                         volumeName = pageItem.volumeName
                     )
+                }
+                val memThumbBitmap = remember(
+                    pageItem.id,
+                    memThumbMemoryKey
+                ) {
+                    memThumbMemoryKey?.let { key ->
+                        context.imageLoader.memoryCache
+                            ?.get(coil.memory.MemoryCache.Key(key))
+                            ?.bitmap
+                            ?.takeIf { !it.isRecycled }
+                    }
                 }
                 val diskThumbFile by produceState<File?>(
                     initialValue = cloudThumbFile,
@@ -771,6 +802,7 @@ fun TeleVaultPhotoViewer(
                         localUriForRegion = verifiedLocalUri,
                         thumbnailPreviewFile = cloudThumbFile,
                         thumbnailPreviewData = resolvedThumbPreview,
+                        placeholderMemoryCacheKey = memThumbMemoryKey,
                         cacheKey = stableCacheKey,
                         contentDescription = pageItem.displayName,
                         resetKey = viewerResetKey,

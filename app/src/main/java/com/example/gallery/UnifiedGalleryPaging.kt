@@ -114,7 +114,7 @@ class UnifiedGalleryGridPagingSource(
 object UnifiedGalleryPagerFactory {
     const val DEFAULT_PAGE_SIZE = 60
     const val DEFAULT_PREFETCH_DISTANCE = 30
-    const val DEFAULT_INITIAL_LOAD_SIZE = 90
+    const val DEFAULT_INITIAL_LOAD_SIZE = 120
     const val DEFAULT_MAX_SIZE = 360
 
     fun createGridPager(

@@ -3016,10 +3016,27 @@ private fun GalleryAlbumsContent(
 
                 items(
                     items = deviceAlbums,
-                    key = { "dev_album_${it.bucketId}_${it.bucketName}" }
+                    key = { "dev_album_${it.bucketId}_${it.bucketName}" },
+                    contentType = { "device_album_card" }
                 ) { album ->
                     val cover = album.coverItem
-                    val coverCacheKey = "album_cover_${cover.uniqueKey}_${cover.dateModifiedSec}_${cover.sizeBytes}_320"
+                    val coverCacheKey = remember(
+                        cover.uniqueKey,
+                        cover.contentUriString,
+                        cover.dateModifiedSec,
+                        cover.sizeBytes,
+                        cover.volumeName
+                    ) {
+                        DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
+                            uniqueKey = cover.uniqueKey,
+                            contentUriString = cover.contentUriString,
+                            dateModifiedSec = cover.dateModifiedSec,
+                            sizeBytes = cover.sizeBytes,
+                            volumeName = cover.volumeName,
+                            widthPx = 320,
+                            heightPx = 320
+                        )
+                    }
                     val thumbReq = remember(coverCacheKey, context) {
                         ImageRequest.Builder(context)
                             .data(
@@ -3030,6 +3047,7 @@ private fun GalleryAlbumsContent(
                                     isVideo = cover.isVideo,
                                     dateModifiedSec = cover.dateModifiedSec,
                                     sizeBytes = cover.sizeBytes,
+                                    volumeName = cover.volumeName,
                                     widthPx = 320,
                                     heightPx = 320
                                 )
@@ -3186,7 +3204,8 @@ private fun GalleryAlbumsContent(
             } else {
                 items(
                     items = cloudAlbums,
-                    key = { "cloud_album_${it.albumId}" }
+                    key = { "cloud_album_${it.albumId}" },
+                    contentType = { "cloud_album_card" }
                 ) { album ->
                     val itemsInAlbum = cloudFilesByAlbumId[album.albumId].orEmpty()
                     val cover = album.coverFileId?.let { filesById[it] } ?: itemsInAlbum.firstOrNull()

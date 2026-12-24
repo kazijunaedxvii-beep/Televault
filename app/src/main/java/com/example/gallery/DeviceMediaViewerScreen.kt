@@ -441,19 +441,30 @@ fun DeviceMediaViewerScreen(
                             uriStatesByKey[pageItem.uniqueKey] = nextState
                         }
 
-                        val memThumbBitmap = remember(
+                        val memThumbMemoryKey = remember(
                             pageItem.uniqueKey,
                             pageItem.dateModifiedSec,
                             pageItem.sizeBytes,
                             pageItem.volumeName
                         ) {
-                            ViewerImageCacheHelper.resolveCachedThumbnailBitmapForItem(
+                            ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                                 context = context,
                                 deviceUniqueKey = pageItem.uniqueKey,
                                 sizeBytes = pageItem.sizeBytes,
                                 dateModifiedSec = pageItem.dateModifiedSec,
                                 volumeName = pageItem.volumeName
                             )
+                        }
+                        val memThumbBitmap: android.graphics.Bitmap? = remember(
+                            pageItem.uniqueKey,
+                            memThumbMemoryKey
+                        ) {
+                            memThumbMemoryKey?.let { key ->
+                                coil.Coil.imageLoader(context).memoryCache
+                                    ?.get(coil.memory.MemoryCache.Key(key))
+                                    ?.bitmap
+                                    ?.takeIf { !it.isRecycled }
+                            }
                         }
                         val diskThumbFile by produceState<File?>(
                             initialValue = null,
@@ -497,6 +508,7 @@ fun DeviceMediaViewerScreen(
                                 imageData = resolvedUri,
                                 localUriForRegion = resolvedUri?.toString(),
                                 thumbnailPreviewData = thumbPreviewData,
+                                placeholderMemoryCacheKey = memThumbMemoryKey,
                                 cacheKey = viewerKey,
                                 contentDescription = pageItem.displayName,
                                 resetKey = viewerKey,

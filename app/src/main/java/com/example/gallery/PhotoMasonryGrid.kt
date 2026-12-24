@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import coil.size.Scale
 import com.example.core.util.MediaIdentityUtils
 import com.example.core.util.pressScale
@@ -438,6 +439,8 @@ private fun PhotoMasonryTile(
                 ImageRequest.Builder(context)
                     .data(thumbFile)
                     .size(420, 420)
+                    .precision(Precision.INEXACT)
+                    .allowRgb565(true)
                     .scale(Scale.FILL)
                     .memoryCacheKey(thumbKey)
                     .diskCacheKey(thumbKey)

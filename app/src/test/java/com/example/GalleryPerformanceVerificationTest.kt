@@ -324,4 +324,82 @@ class GalleryPerformanceVerificationTest {
         val viewerKey = ViewerImageCacheHelper.buildViewerCacheKey("dev_photo_img_10_100_50000", px1080)
         assertTrue(viewerKey.endsWith("_v$px1080"))
     }
+
+    @Test
+    fun viewerPlaceholderMemoryCacheKey_andPagingDefaults_areWiredCorrectly() {
+        assertEquals(60, com.example.gallery.UnifiedGalleryPagerFactory.DEFAULT_PAGE_SIZE)
+        assertEquals(30, com.example.gallery.UnifiedGalleryPagerFactory.DEFAULT_PREFETCH_DISTANCE)
+        assertEquals(120, com.example.gallery.UnifiedGalleryPagerFactory.DEFAULT_INITIAL_LOAD_SIZE)
+
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val withPlaceholder = ViewerImageCacheHelper.buildViewerPhotoRequest(
+            context = context,
+            data = "content://media/external/images/media/42",
+            cacheKey = "dev_photo_42_v1600",
+            targetPx = 1600,
+            disableDiskCache = true,
+            placeholderMemoryCacheKey = "grid_thumb_42_288"
+        )
+        assertEquals(
+            coil.memory.MemoryCache.Key("grid_thumb_42_288"),
+            withPlaceholder.placeholderMemoryCacheKey
+        )
+
+        val withoutPlaceholder = ViewerImageCacheHelper.buildViewerPhotoRequest(
+            context = context,
+            data = "content://media/external/images/media/42",
+            cacheKey = "dev_photo_42_v1600",
+            targetPx = 1600,
+            disableDiskCache = true
+        )
+        org.junit.Assert.assertNull(withoutPlaceholder.placeholderMemoryCacheKey)
+
+        // Verify cached thumbnail memory key resolution hits both device and cloud candidates
+        val memCache = coil.Coil.imageLoader(context).memoryCache
+        assertNotNull(memCache)
+        val bmp = Bitmap.createBitmap(288, 288, Bitmap.Config.RGB_565)
+        try {
+            val deviceThumbKey = DeviceMediaThumbnailFetcher.buildThumbnailCacheKey(
+                uniqueKey = "u_ph_42",
+                contentUriString = "content://media/external/images/media/42",
+                dateModifiedSec = 1_700_000_000L,
+                sizeBytes = 64_000L,
+                volumeName = "external_primary",
+                widthPx = 288,
+                heightPx = 288
+            )
+            memCache!!.set(
+                coil.memory.MemoryCache.Key(deviceThumbKey),
+                coil.memory.MemoryCache.Value(bmp)
+            )
+            assertEquals(
+                deviceThumbKey,
+                ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
+                    context = context,
+                    deviceUniqueKey = "u_ph_42",
+                    sizeBytes = 64_000L,
+                    dateModifiedSec = 1_700_000_000L,
+                    volumeName = "external_primary"
+                )
+            )
+
+            val cloudThumbKey = "unified_gallery_cloud_sample_288"
+            memCache.set(
+                coil.memory.MemoryCache.Key(cloudThumbKey),
+                coil.memory.MemoryCache.Value(bmp)
+            )
+            assertEquals(
+                cloudThumbKey,
+                ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
+                    context = context,
+                    deviceUniqueKey = null,
+                    sizeBytes = 128_000L,
+                    additionalKeyCandidates = listOf("miss_1", cloudThumbKey)
+                )
+            )
+        } finally {
+            memCache?.clear()
+            bmp.recycle()
+        }
+    }
 }

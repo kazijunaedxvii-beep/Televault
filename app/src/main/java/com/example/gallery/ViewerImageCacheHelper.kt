@@ -92,7 +92,8 @@ object ViewerImageCacheHelper {
         cacheKey: String,
         targetPx: Int,
         disableDiskCache: Boolean,
-        allowHardware: Boolean = true
+        allowHardware: Boolean = true,
+        placeholderMemoryCacheKey: String? = null
     ): ImageRequest {
         val isVolatileLocalPayload = data is Uri ||
             data is ByteArray ||
@@ -111,10 +112,16 @@ object ViewerImageCacheHelper {
             .allowRgb565(false)
             .memoryCacheKey(cacheKey)
             .diskCacheKey(cacheKey)
+            .apply {
+                if (!placeholderMemoryCacheKey.isNullOrBlank()) {
+                    placeholderMemoryCacheKey(MemoryCache.Key(placeholderMemoryCacheKey))
+                } else {
+                    placeholder(null)
+                }
+            }
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(if (effectiveDisableDiskCache) CachePolicy.DISABLED else CachePolicy.ENABLED)
             .crossfade(false)
-            .placeholder(null)
             .error(null)
             .build()
     }
@@ -232,33 +239,74 @@ object ViewerImageCacheHelper {
         )
     }
 
+    private val THUMB_LOOKUP_BUCKETS = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420)
+
+    /**
+     * Resolves an already-cached grid thumbnail's Coil memory cache key so full-screen viewers
+     * can pass it as `placeholderMemoryCacheKey` for zero-flash, instant transitions.
+     */
+    fun resolveCachedThumbnailMemoryCacheKeyForItem(
+        context: Context,
+        deviceUniqueKey: String?,
+        sizeBytes: Long,
+        dateModifiedSec: Long = -1L,
+        volumeName: String? = null,
+        additionalKeyCandidates: List<String> = emptyList()
+    ): String? {
+        val memCache = context.imageLoader.memoryCache ?: return null
+        if (!deviceUniqueKey.isNullOrBlank()) {
+            DeviceMediaThumbnailFetcher.getKnownDiskKey(
+                uniqueKey = deviceUniqueKey,
+                dateModifiedSec = dateModifiedSec,
+                sizeBytes = sizeBytes,
+                volumeName = volumeName
+            )?.let { knownKey ->
+                if (memCache[MemoryCache.Key(knownKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                    return knownKey
+                }
+            }
+            val normalizedVol = DeviceMediaThumbnailFetcher.normalizeVolume(volumeName)
+            for (px in THUMB_LOOKUP_BUCKETS) {
+                val galleryKey = "device_gallery_${deviceUniqueKey}_${normalizedVol}_${dateModifiedSec}_${sizeBytes}_$px"
+                if (memCache[MemoryCache.Key(galleryKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                    return galleryKey
+                }
+                val legacyGalleryKey = "device_gallery_${deviceUniqueKey}_${dateModifiedSec}_${sizeBytes}_$px"
+                if (memCache[MemoryCache.Key(legacyGalleryKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                    return legacyGalleryKey
+                }
+                val thumbKey = "mediastore_thumb_${deviceUniqueKey}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
+                if (memCache[MemoryCache.Key(thumbKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                    return thumbKey
+                }
+            }
+        }
+        for (candidate in additionalKeyCandidates) {
+            if (candidate.isBlank()) continue
+            if (memCache[MemoryCache.Key(candidate)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                return candidate
+            }
+        }
+        return null
+    }
+
     fun resolveCachedThumbnailBitmapForItem(
         context: Context,
         deviceUniqueKey: String?,
         sizeBytes: Long,
         dateModifiedSec: Long = -1L,
-        volumeName: String? = null
+        volumeName: String? = null,
+        additionalKeyCandidates: List<String> = emptyList()
     ): android.graphics.Bitmap? {
-        val unique = deviceUniqueKey?.takeIf { it.isNotBlank() } ?: return null
         val memCache = context.imageLoader.memoryCache ?: return null
-        DeviceMediaThumbnailFetcher.getKnownDiskKey(
-            uniqueKey = unique,
-            dateModifiedSec = dateModifiedSec,
+        val key = resolveCachedThumbnailMemoryCacheKeyForItem(
+            context = context,
+            deviceUniqueKey = deviceUniqueKey,
             sizeBytes = sizeBytes,
-            volumeName = volumeName
-        )?.let { knownKey ->
-            memCache[MemoryCache.Key(knownKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
-        }
-        val normalizedVol = DeviceMediaThumbnailFetcher.normalizeVolume(volumeName)
-        val candidatePx = listOf(240, 280, 320, 360, 420)
-        for (px in candidatePx) {
-            val galleryKey = "device_gallery_${unique}_${normalizedVol}_${dateModifiedSec}_${sizeBytes}_$px"
-            memCache[MemoryCache.Key(galleryKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
-            val legacyGalleryKey = "device_gallery_${unique}_${dateModifiedSec}_${sizeBytes}_$px"
-            memCache[MemoryCache.Key(legacyGalleryKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
-            val thumbKey = "mediastore_thumb_${unique}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
-            memCache[MemoryCache.Key(thumbKey)]?.bitmap?.takeIf { !it.isRecycled }?.let { return it }
-        }
-        return null
+            dateModifiedSec = dateModifiedSec,
+            volumeName = volumeName,
+            additionalKeyCandidates = additionalKeyCandidates
+        ) ?: return null
+        return memCache[MemoryCache.Key(key)]?.bitmap?.takeIf { !it.isRecycled }
     }
 }

@@ -111,6 +111,7 @@ fun SubsampledPhotoCanvas(
     localUriForRegion: String? = null,
     thumbnailPreviewFile: File? = null,
     thumbnailPreviewData: Any? = null,
+    placeholderMemoryCacheKey: String? = null,
     cacheKey: String,
     contentDescription: String,
     resetKey: String,
@@ -219,7 +220,14 @@ fun SubsampledPhotoCanvas(
         }
 
         var allowHardwareDecode by remember(fullCacheKey, imageData) { mutableStateOf(true) }
-        val fullRequest = remember(fullCacheKey, imageData, viewerTargetPx, allowHardwareDecode, context) {
+        val fullRequest = remember(
+            fullCacheKey,
+            imageData,
+            viewerTargetPx,
+            allowHardwareDecode,
+            placeholderMemoryCacheKey,
+            context
+        ) {
             imageData?.let {
                 ViewerImageCacheHelper.buildViewerPhotoRequest(
                     context = context,
@@ -227,7 +235,8 @@ fun SubsampledPhotoCanvas(
                     cacheKey = if (allowHardwareDecode) fullCacheKey else "${fullCacheKey}_sw",
                     targetPx = viewerTargetPx,
                     disableDiskCache = true,
-                    allowHardware = allowHardwareDecode
+                    allowHardware = allowHardwareDecode,
+                    placeholderMemoryCacheKey = placeholderMemoryCacheKey
                 )
             }
         }

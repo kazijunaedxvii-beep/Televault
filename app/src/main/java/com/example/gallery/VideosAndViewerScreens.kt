@@ -888,6 +888,8 @@ fun VideosScreen(
                                 ImageRequest.Builder(tileContext)
                                     .data(thumbFile)
                                     .size(360, 360)
+                                    .precision(Precision.INEXACT)
+                                    .allowRgb565(true)
                                     .memoryCacheKey(videoThumbKey)
                                     .diskCacheKey(videoThumbKey)
                                     .placeholder(null)
@@ -1728,9 +1730,20 @@ fun MediaViewerScreen(
                             val viewerImageKey = remember(pageIdentityKey, memImageBytes.size) {
                                 MediaIdentityUtils.coilCacheKey("viewer_cloud_mem_${memImageBytes.size}", pageFile, null)
                             }
+                            val cloudThumbPlaceholderKey = remember(pageIdentityKey, pageFile.thumbnailLocalPath) {
+                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: return@remember null
+                                val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                                ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
+                                    context = viewerContext,
+                                    deviceUniqueKey = null,
+                                    sizeBytes = pageFile.fileSize,
+                                    additionalKeyCandidates = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420).map { "${base}_$it" }
+                                )
+                            }
                             key(viewerImageKey) {
                                 ZoomablePhotoView(
                                     imageBytes = memImageBytes,
+                                    placeholderMemoryCacheKey = cloudThumbPlaceholderKey,
                                     imageCacheKey = viewerImageKey,
                                     disableDiskCache = !pageFile.isOfflinePinned,
                                     contentDescription = pageFile.originalFilename,
@@ -1754,9 +1767,20 @@ fun MediaViewerScreen(
                             ) {
                                 MediaIdentityUtils.coilCacheKey("viewer_orig", pageFile, cachedLocal)
                             }
+                            val cloudThumbPlaceholderKey = remember(pageIdentityKey, pageFile.thumbnailLocalPath) {
+                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: return@remember null
+                                val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                                ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
+                                    context = viewerContext,
+                                    deviceUniqueKey = null,
+                                    sizeBytes = pageFile.fileSize,
+                                    additionalKeyCandidates = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420).map { "${base}_$it" }
+                                )
+                            }
                             key(viewerImageKey) {
                                 ZoomablePhotoView(
                                     imageFile = cachedLocal,
+                                    placeholderMemoryCacheKey = cloudThumbPlaceholderKey,
                                     imageCacheKey = viewerImageKey,
                                     disableDiskCache = !pageFile.isOfflinePinned,
                                     contentDescription = pageFile.originalFilename,
@@ -2486,6 +2510,7 @@ internal fun ZoomablePhotoView(
     imageBytes: ByteArray? = null,
     imageUri: Uri? = null,
     thumbnailPreviewData: Any? = null,
+    placeholderMemoryCacheKey: String? = null,
     imageCacheKey: String,
     disableDiskCache: Boolean = true,
     contentDescription: String,
@@ -2558,7 +2583,15 @@ internal fun ZoomablePhotoView(
             if (dataPayload is ByteArray) System.identityHashCode(dataPayload) else dataPayload?.toString().orEmpty()
         }
         var allowHardwareDecode by remember(fullCacheKey, payloadIdentity) { mutableStateOf(true) }
-        val viewerRequest = remember(fullCacheKey, dataPayload, viewerTargetPx, disableDiskCache, allowHardwareDecode, context) {
+        val viewerRequest = remember(
+            fullCacheKey,
+            dataPayload,
+            viewerTargetPx,
+            disableDiskCache,
+            allowHardwareDecode,
+            placeholderMemoryCacheKey,
+            context
+        ) {
             dataPayload?.let {
                 ViewerImageCacheHelper.buildViewerPhotoRequest(
                     context = context,
@@ -2566,7 +2599,8 @@ internal fun ZoomablePhotoView(
                     cacheKey = if (allowHardwareDecode) fullCacheKey else "${fullCacheKey}_sw",
                     targetPx = viewerTargetPx,
                     disableDiskCache = disableDiskCache,
-                    allowHardware = allowHardwareDecode
+                    allowHardware = allowHardwareDecode,
+                    placeholderMemoryCacheKey = placeholderMemoryCacheKey
                 )
             }
         }

@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.backup.BackupScanProgress
 import com.example.core.util.HashUtils
 import com.example.core.util.MediaIdentityUtils
@@ -309,6 +310,8 @@ fun AlbumsScreen(
                                 ImageRequest.Builder(tileContext)
                                     .data(coverFile)
                                     .size(360, 360)
+                                    .precision(Precision.INEXACT)
+                                    .allowRgb565(true)
                                     .memoryCacheKey(coverKey)
                                     .diskCacheKey(coverKey)
                                     .placeholder(null)
