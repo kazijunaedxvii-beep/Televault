@@ -96,6 +96,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -3093,8 +3094,14 @@ fun Media3VideoPlayer(
         var retryAttempt by remember(streamKey) { mutableIntStateOf(0) }
         var retryJob by remember(streamKey) { mutableStateOf<Job?>(null) }
         var savedRebuildPositionMs by remember(streamKey) { mutableStateOf(0L) }
-        var resolvedMimeType by remember(streamKey, mimeType, fileName, videoFile, streamUri) {
-            mutableStateOf(
+        var resolvedMimeType: String? by remember<MutableState<String?>>(
+            streamKey,
+            mimeType,
+            fileName,
+            videoFile,
+            streamUri
+        ) {
+            mutableStateOf<String?>(
                 VideoPlayerMath.resolveVideoMimeType(
                     mimeTypeHint = mimeType,
                     fileName = fileName ?: videoFile?.name,
