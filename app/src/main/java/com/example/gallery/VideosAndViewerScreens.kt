@@ -149,7 +149,6 @@ import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.player.TeleVaultMediaCodecSelector
 import com.example.player.TeleVaultVideoStreamCache
-import com.example.viewer.VideoPlayerMath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -3233,7 +3232,7 @@ fun Media3VideoPlayer(
                             "http=${httpStatus ?: -1} attempt=$retryAttempt sw=$preferSoftwareDecoder " +
                             "cause=${error.cause?.message ?: error.message}"
                     )
-                    val decision = VideoPlayerMath.classifyVideoPlaybackError(
+                    val decision = classifyVideoPlaybackErrorLocal(
                         errorCode = error.errorCode,
                         httpStatusCode = httpStatus,
                         message = error.cause?.message ?: error.message,
@@ -3463,6 +3462,64 @@ private fun sniffVideoMimeFromHeaderLocal(header: ByteArray, length: Int): Strin
         return "video/mp2t"
     }
     return null
+}
+
+private data class VideoErrorDecisionLocal(
+    val isCodecError: Boolean,
+    val shouldRetry: Boolean,
+    val shouldRefreshSource: Boolean,
+    val backoffMs: Long,
+    val userMessage: String
+)
+
+private fun classifyVideoPlaybackErrorLocal(
+    errorCode: Int,
+    httpStatusCode: Int?,
+    message: String?,
+    retryAttempt: Int,
+    maxRetries: Int = 2
+): VideoErrorDecisionLocal {
+    val isCodec = errorCode == 4001 ||
+        errorCode == 4003 ||
+        errorCode == 4005 ||
+        errorCode == 7001
+    val lowerMsg = message.orEmpty().lowercase(Locale.US)
+    val isStaleOrMissing = httpStatusCode == 403 ||
+        httpStatusCode == 404 ||
+        httpStatusCode == 410 ||
+        errorCode == 2005 ||
+        lowerMsg.contains("file_reference") ||
+        lowerMsg.contains("file not found") ||
+        lowerMsg.contains("expired") ||
+        lowerMsg.contains("not found") ||
+        lowerMsg.contains("invalid file") ||
+        lowerMsg.contains("stalled") ||
+        lowerMsg.contains("timed out")
+    val isIoOrNetwork = errorCode in 2000..2099 ||
+        lowerMsg.contains("timeout") ||
+        lowerMsg.contains("network") ||
+        lowerMsg.contains("connection") ||
+        lowerMsg.contains("stalled")
+    val canRetry = !isCodec &&
+        errorCode != 2008 &&
+        retryAttempt < maxRetries &&
+        (isStaleOrMissing || isIoOrNetwork)
+    val shouldRefresh = canRetry && (isStaleOrMissing || retryAttempt >= 1)
+    val userMessage = when {
+        isCodec -> "This video format isn't supported by the device decoder."
+        httpStatusCode == 404 || httpStatusCode == 410 || (isStaleOrMissing && !isIoOrNetwork) ->
+            "Video file is temporarily unavailable. Tap Retry to refresh."
+        isIoOrNetwork -> "Connection interrupted while streaming video. Tap Retry to continue."
+        else -> "Unable to play this video. Tap Retry to try again."
+    }
+    val backoffMs = if (retryAttempt <= 0) 800L else 2_000L
+    return VideoErrorDecisionLocal(
+        isCodecError = isCodec,
+        shouldRetry = canRetry,
+        shouldRefreshSource = shouldRefresh,
+        backoffMs = backoffMs,
+        userMessage = userMessage
+    )
 }
 
 @Preview(showBackground = true)

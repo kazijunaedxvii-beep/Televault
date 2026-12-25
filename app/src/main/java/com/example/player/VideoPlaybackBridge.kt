@@ -237,7 +237,7 @@ object TeleVaultVideoStreamCache {
 
     /**
      * Reads up to 64 header bytes on the caller's IO thread to sniff real video container MIME
-     * when metadata is missing or generic (`video/*`, `application/octet-stream`).
+     * when metadata is missing or generic (wildcard video MIME or `application/octet-stream`).
      */
     fun sniffLocalOrUriVideoMime(context: Context, uri: Uri?): String? {
         if (uri == null) return null

@@ -180,7 +180,7 @@ object VideoPlayerMath {
 
     /**
      * Resolves a concrete container MIME type for Media3 `MediaItem.setMimeType(...)`,
-     * returning `null` for generic/unknown types (`video/*`, `application/octet-stream`)
+     * returning `null` for generic/unknown types (wildcard video MIME or `application/octet-stream`)
      * so ExoPlayer inspects the actual container header instead of forcing the wrong extractor.
      */
     fun resolveVideoMimeType(
