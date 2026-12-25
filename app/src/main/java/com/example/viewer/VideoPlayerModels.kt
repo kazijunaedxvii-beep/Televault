@@ -202,10 +202,17 @@ object VideoPlayerMath {
                 else -> cleaned
             }
         }
-        val candidate = (fileName ?: uriString).orEmpty()
+        return inferVideoMimeFromPath(fileName) ?: inferVideoMimeFromPath(uriString)
+    }
+
+    private fun inferVideoMimeFromPath(raw: String?): String? {
+        val candidate = raw.orEmpty()
+            .trim()
             .substringBefore('?')
             .substringBefore('#')
+            .substringAfterLast('/')
             .lowercase(Locale.US)
+        if (candidate.isEmpty() || !candidate.contains('.')) return null
         val ext = candidate.substringAfterLast('.', "")
         return when (ext) {
             "mp4", "m4v", "f4v" -> "video/mp4"
