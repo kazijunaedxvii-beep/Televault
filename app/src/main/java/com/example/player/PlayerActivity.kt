@@ -703,13 +703,13 @@ private fun PlayerScreenRoot(
         playbackBridge.activeInternalId = request.cloudInternalId
         playbackBridge.updateWakeMode(resolved.isNetworkStream)
 
-        val resolvedMime = resolved.mimeType?.takeIf { it.isNotBlank() }
+        val resolvedMime: String? = resolved.mimeType?.takeIf { it.isNotBlank() }
             ?: VideoPlayerMath.resolveVideoMimeType(
                 mimeTypeHint = request.mimeType,
                 fileName = request.title,
                 uriString = resolved.uri.toString()
             )
-            ?: withContext(Dispatchers.IO) {
+            ?: withContext<String?>(Dispatchers.IO) {
                 TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, resolved.uri)
             }
         val itemBuilder = MediaItem.Builder()

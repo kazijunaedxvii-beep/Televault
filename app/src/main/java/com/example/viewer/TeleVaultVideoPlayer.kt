@@ -618,7 +618,7 @@ fun TeleVaultVideoPlayer(
         if (!localUriStr.isNullOrBlank()) {
             val parsed = runCatching { Uri.parse(localUriStr) }.getOrNull()
             if (parsed != null) {
-                val readable = withContext(Dispatchers.IO) {
+                val readable: Boolean = withContext<Boolean>(Dispatchers.IO) {
                     if (parsed.scheme == "file") {
                         val f = parsed.path?.let(::File)
                         if (f != null && f.exists() && f.length() > 0L) {
@@ -682,12 +682,12 @@ fun TeleVaultVideoPlayer(
         activeContentUri = contentUri
         exoPlayer.setWakeMode(if (cloudStreaming) C.WAKE_MODE_NETWORK else C.WAKE_MODE_LOCAL)
 
-        val resolvedMime = VideoPlayerMath.resolveVideoMimeType(
+        val resolvedMime: String? = VideoPlayerMath.resolveVideoMimeType(
             mimeTypeHint = currentItem.mimeType,
             fileName = currentItem.displayName,
             uriString = resolvedUri.toString()
         ) ?: if (!cloudStreaming) {
-            withContext(Dispatchers.IO) {
+            withContext<String?>(Dispatchers.IO) {
                 TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, resolvedUri)
             }
         } else {

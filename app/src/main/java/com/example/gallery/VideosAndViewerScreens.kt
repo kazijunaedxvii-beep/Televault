@@ -3089,12 +3089,12 @@ fun Media3VideoPlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     key(streamKey) {
-        var isBuffering by remember(streamKey) { mutableStateOf(true) }
-        var playerError by remember(streamKey) { mutableStateOf<String?>(null) }
-        var preferSoftwareDecoder by remember(streamKey) { mutableStateOf(false) }
-        var retryAttempt by remember(streamKey) { mutableIntStateOf(0) }
-        var retryJob by remember(streamKey) { mutableStateOf<Job?>(null) }
-        var savedRebuildPositionMs by remember(streamKey) { mutableStateOf(0L) }
+        var isBuffering: Boolean by remember(streamKey) { mutableStateOf<Boolean>(true) }
+        var playerError: String? by remember(streamKey) { mutableStateOf<String?>(null) }
+        var preferSoftwareDecoder: Boolean by remember(streamKey) { mutableStateOf<Boolean>(false) }
+        var retryAttempt: Int by remember(streamKey) { mutableIntStateOf(0) }
+        var retryJob: Job? by remember(streamKey) { mutableStateOf<Job?>(null) }
+        var savedRebuildPositionMs: Long by remember(streamKey) { mutableStateOf<Long>(0L) }
         var resolvedMimeType: String? by remember<MutableState<String?>>(
             streamKey,
             mimeType,
@@ -3115,7 +3115,7 @@ fun Media3VideoPlayer(
             if (resolvedMimeType == null) {
                 val targetUri = videoFile?.let(Uri::fromFile) ?: streamUri
                 if (targetUri != null && !TeleVaultVideoStreamCache.isCloudStreamUri(targetUri)) {
-                    val sniffed = withContext(Dispatchers.IO) {
+                    val sniffed: String? = withContext<String?>(Dispatchers.IO) {
                         TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, targetUri)
                     }
                     if (!sniffed.isNullOrBlank()) {
@@ -3125,7 +3125,7 @@ fun Media3VideoPlayer(
             }
         }
 
-        val exoPlayer = remember(streamKey, preferSoftwareDecoder) {
+        val exoPlayer: ExoPlayer = remember<ExoPlayer>(streamKey, preferSoftwareDecoder) {
             val renderersFactory = DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -3256,7 +3256,7 @@ fun Media3VideoPlayer(
                         retryJob = scope.launch {
                             delay(decision.backoffMs)
                             if (decision.shouldRefreshSource && onRefreshFileId != null) {
-                                val refreshed = runCatching { onRefreshFileId() }.getOrNull()
+                                val refreshed: Int? = runCatching<Int?> { onRefreshFileId() }.getOrNull()
                                 if (refreshed != null && refreshed > 0 && onRetryRefreshStream != null) {
                                     savedRebuildPositionMs = pos
                                     onRetryRefreshStream()
