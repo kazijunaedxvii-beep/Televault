@@ -716,3 +716,94 @@ object MusicLibraryGrouper {
     }
 }
 
+/**
+ * Resolves real audio MIME types from metadata, filename extension, and magic-byte signatures
+ * (MP3, M4A/MP4, FLAC, OGG, Opus, AAC/ADTS, WAV) instead of passing `application/octet-stream`
+ * to Media3/ExoPlayer.
+ */
+object AudioMimeResolver {
+    fun sniffMimeFromHeader(bytes: ByteArray, length: Int = bytes.size): String? {
+        if (length < 4) return null
+        // FLAC: "fLaC"
+        if (bytes[0] == 0x66.toByte() && bytes[1] == 0x4C.toByte() &&
+            bytes[2] == 0x61.toByte() && bytes[3] == 0x43.toByte()
+        ) {
+            return "audio/flac"
+        }
+        // OGG / Opus: "OggS" (check OpusHead signature within first page header if present)
+        if (bytes[0] == 0x4F.toByte() && bytes[1] == 0x67.toByte() &&
+            bytes[2] == 0x67.toByte() && bytes[3] == 0x53.toByte()
+        ) {
+            if (length >= 36) {
+                val headStr = String(bytes, 28, minOf(8, length - 28), Charsets.ISO_8859_1)
+                if (headStr == "OpusHead") return "audio/opus"
+            }
+            return "audio/ogg"
+        }
+        // WAV: "RIFF"...."WAVE"
+        if (length >= 12 &&
+            bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() &&
+            bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() &&
+            bytes[8] == 0x57.toByte() && bytes[9] == 0x41.toByte() &&
+            bytes[10] == 0x56.toByte() && bytes[11] == 0x45.toByte()
+        ) {
+            return "audio/wav"
+        }
+        // MP4 / M4A: "ftyp" at offset 4
+        if (length >= 8 &&
+            bytes[4] == 0x66.toByte() && bytes[5] == 0x74.toByte() &&
+            bytes[6] == 0x79.toByte() && bytes[7] == 0x70.toByte()
+        ) {
+            return "audio/mp4"
+        }
+        // MP3 with ID3v2 header
+        if (bytes[0] == 0x49.toByte() && bytes[1] == 0x44.toByte() && bytes[2] == 0x33.toByte()) {
+            return "audio/mpeg"
+        }
+        // ADTS AAC sync word (0xFFF0 mask; layer bits == 00) vs MP3 frame sync (layer bits != 00)
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        if (b0 == 0xFF && (b1 and 0xF0) == 0xF0) {
+            val layer = (b1 ushr 1) and 0x03
+            return if (layer == 0) "audio/aac" else "audio/mpeg"
+        }
+        return null
+    }
+
+    fun resolveAudioMimeType(
+        declaredMime: String?,
+        fileName: String?,
+        headerBytes: ByteArray? = null,
+        headerLength: Int = headerBytes?.size ?: 0
+    ): String {
+        val cleaned = declaredMime?.trim()?.lowercase()?.substringBefore(';').orEmpty()
+        if (cleaned.isNotBlank() &&
+            cleaned != "application/octet-stream" &&
+            cleaned != "binary/octet-stream" &&
+            (cleaned.startsWith("audio/") || cleaned == "application/ogg")
+        ) {
+            return if (cleaned == "application/ogg") "audio/ogg" else cleaned
+        }
+        val fromExt = CloudHiddenFilter.inferMimeType(declaredMime, fileName)
+            .trim()
+            .lowercase()
+            .substringBefore(';')
+        if (fromExt.isNotBlank() &&
+            fromExt != "application/octet-stream" &&
+            fromExt.startsWith("audio/")
+        ) {
+            return fromExt
+        }
+        if (headerBytes != null && headerLength >= 4) {
+            val sniffed = sniffMimeFromHeader(headerBytes, headerLength)
+            if (sniffed != null) return sniffed
+        }
+        return if (fromExt.isNotBlank() && fromExt != "application/octet-stream") {
+            fromExt
+        } else {
+            "audio/*"
+        }
+    }
+}
+
+

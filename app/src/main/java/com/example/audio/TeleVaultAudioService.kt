@@ -22,7 +22,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import java.io.File
@@ -31,6 +30,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
 import com.example.R
+import com.example.storage.StorageRepository
 import com.example.telegram.TdLibGateway
 import com.example.viewer.TdLibVideoDataSource
 import dagger.hilt.android.AndroidEntryPoint
@@ -42,6 +42,9 @@ class TeleVaultAudioService : MediaSessionService() {
 
     @Inject
     lateinit var tdLibGateway: TdLibGateway
+
+    @Inject
+    lateinit var storageRepository: StorageRepository
 
     @Inject
     lateinit var transportBridge: MusicServiceTransportBridge
@@ -65,21 +68,29 @@ class TeleVaultAudioService : MediaSessionService() {
             .build()
 
         val cacheDir = File(cacheDir, "audio_stream_cache").apply { mkdirs() }
+        val maxCacheBytes = transportBridge.audioCacheLimitBytes
+            .coerceIn(MIN_AUDIO_CACHE_BYTES, MAX_AUDIO_CACHE_BYTES)
         val streamCache = runCatching {
             SimpleCache(
                 cacheDir,
-                LeastRecentlyUsedCacheEvictor(128L * 1024L * 1024L),
+                LeastRecentlyUsedCacheEvictor(maxCacheBytes),
                 StandaloneDatabaseProvider(this)
             )
         }.getOrNull().also { audioStreamCache = it }
 
         val defaultFactory = DefaultDataSource.Factory(this)
         val cloudRawFactory = DataSource.Factory {
-            TdLibCloudOnlyDataSource(tdLibGateway = tdLibGateway)
+            TdLibCloudOnlyDataSource(
+                tdLibGateway = tdLibGateway,
+                storageRepository = storageRepository
+            )
         }
         val cachedCloudFactory = if (streamCache != null) {
             CacheDataSource.Factory()
                 .setCache(streamCache)
+                .setCacheKeyFactory { dataSpec ->
+                    TdLibVideoDataSource.buildStableCacheKey(dataSpec.uri, dataSpec.key)
+                }
                 .setUpstreamDataSourceFactory(cloudRawFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         } else {
@@ -95,10 +106,10 @@ class TeleVaultAudioService : MediaSessionService() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 12_000,
-                /* maxBufferMs = */ 30_000,
-                /* bufferForPlaybackMs = */ 250,
-                /* bufferForPlaybackAfterRebufferMs = */ 750
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_250,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500
             )
             .setTargetBufferBytes(16 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -239,7 +250,8 @@ class TeleVaultAudioService : MediaSessionService() {
 
     @OptIn(UnstableApi::class)
     private class TdLibCloudOnlyDataSource(
-        private val tdLibGateway: TdLibGateway
+        private val tdLibGateway: TdLibGateway,
+        private val storageRepository: StorageRepository
     ) : DataSource {
         private var delegate: TdLibVideoDataSource? = null
         private val listeners = LinkedHashSet<TransferListener>()
@@ -252,14 +264,21 @@ class TeleVaultAudioService : MediaSessionService() {
 
         override fun open(dataSpec: DataSpec): Long {
             val uri = dataSpec.uri
-            val fileId = uri.pathSegments.firstOrNull()?.toIntOrNull()
+            val fileId = TdLibVideoDataSource.parseFileId(uri)
                 ?: throw IOException("Missing TDLib file ID in stream URI: $uri")
+            val internalId = TdLibVideoDataSource.parseInternalId(uri)
             val knownSize = uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
+            val refresher: (suspend () -> Int?)? = if (internalId != null) {
+                { storageRepository.refreshLiveTdLibFileId(internalId)?.first }
+            } else {
+                null
+            }
             val source = TdLibVideoDataSource(
                 tdLibGateway = tdLibGateway,
                 fileId = fileId,
                 knownSize = knownSize,
-                deleteTdLibTempOnClose = false
+                deleteTdLibTempOnClose = false,
+                refreshFileId = refresher
             )
             listeners.forEach { source.addTransferListener(it) }
             delegate = source
@@ -271,6 +290,10 @@ class TeleVaultAudioService : MediaSessionService() {
         }
 
         override fun getUri(): Uri? = delegate?.uri
+
+        override fun getResponseHeaders(): MutableMap<String, MutableList<String>> {
+            return delegate?.responseHeaders ?: mutableMapOf()
+        }
 
         override fun close() {
             val toClose = delegate
@@ -325,5 +348,10 @@ class TeleVaultAudioService : MediaSessionService() {
                 // Swallow delegate close exceptions so release never crashes playback teardown.
             }
         }
+    }
+
+    companion object {
+        private const val MIN_AUDIO_CACHE_BYTES = 64L * 1024L * 1024L
+        private const val MAX_AUDIO_CACHE_BYTES = 512L * 1024L * 1024L
     }
 }

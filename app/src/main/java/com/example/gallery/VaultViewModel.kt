@@ -70,6 +70,7 @@ import com.example.storage.StorageRepository
 import com.example.storage.TransferManager
 import com.example.storage.TrashRestoreSnapshot
 import com.example.storage.VideoPlayTarget
+import com.example.share.ShareSheetHelper
 import com.example.share.SharedImportProgress
 import com.example.share.SharedMediaImportManager
 import com.example.sync.ChannelSyncEngine
@@ -182,7 +183,14 @@ class VaultViewModel @Inject constructor(
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         val uris = sharedMediaImportManager.extractSharedUris(intent)
-        if (uris.isEmpty()) return
+        if (uris.isEmpty()) {
+            val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
+            if (!sharedText.isNullOrEmpty()) {
+                _snackbarEvents.tryEmit("Text-only shares aren't supported yet — share a file or media item")
+            }
+            SharedMediaImportManager.clearHandledShareIntent(intent)
+            return
+        }
         val signature = "${action}:${uris.joinToString("|") { it.toString() }}"
         if (!recentShareSignatures.add(signature)) {
             SharedMediaImportManager.clearHandledShareIntent(intent)
@@ -1335,6 +1343,9 @@ class VaultViewModel @Inject constructor(
             deleteTdLibTempOnClose = false
         )
 
+    suspend fun refreshLiveTdLibFileId(internalId: String): Int? =
+        storageRepository.refreshLiveTdLibFileId(internalId)?.first
+
     suspend fun openCloudPdfProxy(fileId: Int, fileSize: Long): Result<Pair<ParcelFileDescriptor, () -> Unit>> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1668,20 +1679,22 @@ class VaultViewModel @Inject constructor(
                 _snackbarEvents.tryEmit("Downloading file first failed or file unavailable.")
                 return@launch
             }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
+            val uri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }.getOrNull()
+            if (uri == null) {
+                _snackbarEvents.tryEmit("Unable to grant share access for ${entity?.originalFilename ?: "this file"}")
+                return@launch
+            }
+            val resolvedMime = CloudHiddenFilter.inferMimeType(entity?.mimeType, entity?.originalFilename ?: file.name)
+            val chooser = ShareSheetHelper.buildSendChooserIntent(
+                uris = listOf(uri),
+                mimeType = resolvedMime,
+                title = entity?.originalFilename ?: "Share File",
+                contentResolver = context.contentResolver
             )
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = entity?.mimeType ?: "*/*"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(intent, entity?.originalFilename ?: "Share File").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
+            runCatching { context.startActivity(chooser) }
+                .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet for ${entity?.originalFilename ?: "this file"}") }
         }
     }
 
@@ -1694,19 +1707,20 @@ class VaultViewModel @Inject constructor(
                 _snackbarEvents.tryEmit("Unable to download file from Telegram cloud.")
                 return@launch
             }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
+            val uri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }.getOrNull()
+            if (uri == null) {
+                _snackbarEvents.tryEmit("Unable to open ${entity?.originalFilename ?: "this file"}")
+                return@launch
+            }
             val resolvedMime = CloudHiddenFilter.inferMimeType(entity?.mimeType, entity?.originalFilename ?: file.name)
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, resolvedMime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(viewIntent, entity?.originalFilename ?: "Open with").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+            val chooser = ShareSheetHelper.buildViewChooserIntent(
+                uri = uri,
+                mimeType = resolvedMime,
+                title = entity?.originalFilename ?: "Open with",
+                contentResolver = context.contentResolver
+            )
             runCatching { context.startActivity(chooser) }
                 .onFailure {
                     _snackbarEvents.tryEmit("No installed app can open ${entity?.originalFilename ?: "this file"}")
@@ -1888,17 +1902,20 @@ class VaultViewModel @Inject constructor(
         if (offlinePath != null) {
             val file = File(offlinePath)
             if (file.exists() && file.length() > 0L) {
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = track.mimeType
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val uri = runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+                if (uri != null) {
+                    val chooser = ShareSheetHelper.buildSendChooserIntent(
+                        uris = listOf(uri),
+                        mimeType = track.mimeType.ifBlank { "audio/*" },
+                        title = track.title,
+                        contentResolver = context.contentResolver
+                    )
+                    runCatching { context.startActivity(chooser) }
+                        .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet for ${track.title}") }
+                    return
                 }
-                val chooser = Intent.createChooser(intent, track.title).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(chooser)
-                return
             }
         }
         if (track.cloudFile != null) {
@@ -1913,14 +1930,12 @@ class VaultViewModel @Inject constructor(
                     context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
                 }.getOrDefault(false)
                 if (canRead) {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = track.mimeType
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    val chooser = Intent.createChooser(intent, track.title).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
+                    val chooser = ShareSheetHelper.buildSendChooserIntent(
+                        uris = listOf(uri),
+                        mimeType = track.mimeType.ifBlank { "audio/*" },
+                        title = track.title,
+                        contentResolver = context.contentResolver
+                    )
                     runCatching { context.startActivity(chooser) }
                         .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet for ${track.title}") }
                     return
@@ -1947,25 +1962,31 @@ class VaultViewModel @Inject constructor(
         viewModelScope.launch {
             _snackbarEvents.tryEmit("Preparing ${ids.size} file(s) for sharing...")
             val uris = ArrayList<Uri>()
+            val mimeTypes = mutableListOf<String>()
+            val lookup = (allFiles.value + vaultFiles.value).associateBy { it.internalId }
             for (id in ids) {
                 val file = storageRepository.prepareFileForViewing(id).getOrNull() ?: continue
                 if (file.exists()) {
-                    uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))
+                    val uri = runCatching {
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    }.getOrNull() ?: continue
+                    uris.add(uri)
+                    val entity = lookup[id]
+                    mimeTypes.add(CloudHiddenFilter.inferMimeType(entity?.mimeType, entity?.originalFilename ?: file.name))
                 }
             }
             if (uris.isEmpty()) {
                 _snackbarEvents.tryEmit("No downloadable files ready to share")
                 return@launch
             }
-            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "*/*"
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(intent, "Share ${uris.size} files").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
+            val chooser = ShareSheetHelper.buildSendChooserIntent(
+                uris = uris,
+                mimeType = ShareSheetHelper.resolveCommonMimeType(mimeTypes),
+                title = "Share ${uris.size} files",
+                contentResolver = context.contentResolver
+            )
+            runCatching { context.startActivity(chooser) }
+                .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet") }
         }
     }
 
@@ -2727,6 +2748,7 @@ class VaultViewModel @Inject constructor(
         cloudDuplicateEngine.refreshWifiPreference(wifiOnly)
         cloudDuplicateEngine.resumeFlag()
         if (wifiOnly && !isOnUnmeteredNetwork()) {
+            cloudDuplicateEngine.markWaitingForWifi()
             CloudDuplicateScanWorker.enqueue(context, wifiOnly = true)
             _snackbarEvents.tryEmit("Waiting for Wi-Fi to scan cloud duplicates. Disable Wi-Fi only to scan now.")
             return
@@ -3209,25 +3231,33 @@ class VaultViewModel @Inject constructor(
         viewModelScope.launch {
             _snackbarEvents.tryEmit("Preparing ${items.size} item(s) for sharing...")
             val uris = ArrayList<Uri>(items.size)
-            localItems.forEach { uris.add(it.contentUri()) }
+            val mimeTypes = mutableListOf<String>()
+            val lookup = (allFiles.value + vaultFiles.value).associateBy { it.internalId }
+            localItems.forEach {
+                uris.add(it.contentUri())
+                mimeTypes.add(it.mimeType.ifBlank { if (it.isVideo) "video/*" else "image/*" })
+            }
             for (id in cloudOnlyIds) {
                 val file = storageRepository.prepareFileForViewing(id).getOrNull() ?: continue
                 if (file.exists()) {
-                    uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))
+                    val uri = runCatching {
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    }.getOrNull() ?: continue
+                    uris.add(uri)
+                    val entity = lookup[id]
+                    mimeTypes.add(CloudHiddenFilter.inferMimeType(entity?.mimeType, entity?.originalFilename ?: file.name))
                 }
             }
             if (uris.isEmpty()) {
                 _snackbarEvents.tryEmit("No files ready to share")
                 return@launch
             }
-            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "*/*"
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(intent, "Share ${uris.size} items").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+            val chooser = ShareSheetHelper.buildSendChooserIntent(
+                uris = uris,
+                mimeType = ShareSheetHelper.resolveCommonMimeType(mimeTypes),
+                title = "Share ${uris.size} items",
+                contentResolver = context.contentResolver
+            )
             runCatching { context.startActivity(chooser) }
                 .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet") }
         }
@@ -3237,27 +3267,24 @@ class VaultViewModel @Inject constructor(
         if (items.isEmpty()) return
         if (items.size == 1) {
             val item = items.first()
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = item.mimeType.ifBlank { if (item.isVideo) "video/*" else "image/*" }
-                putExtra(Intent.EXTRA_STREAM, item.contentUri())
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(intent, item.displayName).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+            val chooser = ShareSheetHelper.buildSendChooserIntent(
+                uris = listOf(item.contentUri()),
+                mimeType = item.mimeType.ifBlank { if (item.isVideo) "video/*" else "image/*" },
+                title = item.displayName,
+                contentResolver = context.contentResolver
+            )
             runCatching { context.startActivity(chooser) }
                 .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet") }
             return
         }
         val uris = ArrayList<Uri>(items.map { it.contentUri() })
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(intent, "Share ${uris.size} items").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+        val mimeTypes = items.map { it.mimeType.ifBlank { if (it.isVideo) "video/*" else "image/*" } }
+        val chooser = ShareSheetHelper.buildSendChooserIntent(
+            uris = uris,
+            mimeType = ShareSheetHelper.resolveCommonMimeType(mimeTypes),
+            title = "Share ${uris.size} items",
+            contentResolver = context.contentResolver
+        )
         runCatching { context.startActivity(chooser) }
             .onFailure { _snackbarEvents.tryEmit("Unable to open share sheet") }
     }

@@ -464,6 +464,7 @@ fun TeleVaultVideoPlayerRouteHost(
         onBack = onBack,
         onPrepareVideoStreamTarget = viewModel::prepareVideoStreamTarget,
         onCreateTdLibStreamFactory = viewModel::createTdLibStreamFactory,
+        onRefreshTdLibFileId = viewModel::refreshLiveTdLibFileId,
         onUpdatePlaybackPosition = { mediaId, positionMs ->
             val target = videos.find { it.id == mediaId }
             if (target != null) {

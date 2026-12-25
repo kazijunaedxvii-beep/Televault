@@ -196,18 +196,93 @@ class CloudDuplicateEngine @Inject constructor(
         _scanState.update { it.copy(lastDeleteSummary = null) }
     }
 
+    fun markWaitingForWifi() {
+        _scanState.update { current ->
+            if (current.phase == CloudDuplicateScanPhase.SCANNING) current
+            else current.copy(
+                phase = CloudDuplicateScanPhase.WAITING_FOR_WIFI,
+                scanStage = CloudDuplicateScanStage.IDLE,
+                stageLabel = "Waiting for Wi-Fi connection"
+            )
+        }
+    }
+
     suspend fun loadLastStatus(channelId: Long) = withContext(Dispatchers.IO) {
         val cp = checkpointDao.getForChannel(channelId) ?: return@withContext
         val channelSafety = storageRepository.inspectDuplicateChannelSafety(channelId).getOrNull()
+        val snapshot = _scanState.value
+        val shouldRestoreCompleted = cp.phase == CloudDuplicateScanPhase.COMPLETED.name &&
+            snapshot.phase != CloudDuplicateScanPhase.SCANNING &&
+            (snapshot.phase == CloudDuplicateScanPhase.IDLE ||
+                (cp.lastScanCompletedAt > 0L && snapshot.lastCompletedAt != cp.lastScanCompletedAt))
+        val shouldRestorePaused = cp.phase == CloudDuplicateScanPhase.PAUSED.name &&
+            snapshot.phase == CloudDuplicateScanPhase.IDLE
+
+        val restoredExact: List<CloudDuplicateGroup>?
+        val restoredSimilar: List<CloudDuplicateGroup>?
+        val restoredTotalCount: Int
+        if (shouldRestoreCompleted) {
+            val allActive = cloudFileDao.getBackedUpFilesForChannel(channelId)
+            val cachedMap = fingerprintDao.getAllForChannel(channelId).associateBy { it.internalId }
+            val exact = CloudDuplicateLogic.buildExactGroups(allActive, cachedMap, channelId)
+            val similar = CloudDuplicateLogic.buildSimilarGroups(allActive, cachedMap, exact, channelId)
+            restoredExact = exact
+            restoredSimilar = similar
+            restoredTotalCount = CloudDuplicateLogic.toLogicalEntries(allActive, channelId).size
+                .takeIf { it > 0 } ?: cp.totalCloudFiles
+        } else {
+            restoredExact = null
+            restoredSimilar = null
+            restoredTotalCount = cp.totalCloudFiles
+        }
+
         _scanState.update { current ->
             if (current.phase == CloudDuplicateScanPhase.SCANNING) return@update current
+            val nextPhase = when {
+                restoredExact != null -> CloudDuplicateScanPhase.COMPLETED
+                shouldRestorePaused -> CloudDuplicateScanPhase.PAUSED
+                else -> current.phase
+            }
+            val nextStage = when {
+                restoredExact != null -> CloudDuplicateScanStage.COMPLETED
+                shouldRestorePaused -> CloudDuplicateScanStage.PAUSED
+                else -> current.scanStage
+            }
+            val nextTotal = when {
+                restoredExact != null -> restoredTotalCount
+                shouldRestorePaused -> cp.totalCloudFiles
+                else -> current.totalCount
+            }
+            val nextScanned = when {
+                restoredExact != null && restoredTotalCount > 0 -> cp.scannedCount.coerceIn(0, restoredTotalCount)
+                restoredExact != null -> cp.scannedCount
+                shouldRestorePaused -> cp.scannedCount
+                else -> cp.scannedCount
+            }
+            val nextLabel = when {
+                restoredExact != null -> "Scan complete in ${formatDuration(cp.lastScanDurationMs)}"
+                shouldRestorePaused -> "Paused at ${cp.scannedCount} of ${cp.totalCloudFiles}"
+                else -> current.stageLabel
+            }
             current.copy(
+                phase = nextPhase,
+                scanStage = nextStage,
+                stageProgress = when {
+                    restoredExact != null -> 1f
+                    shouldRestorePaused && cp.totalCloudFiles > 0 ->
+                        (cp.scannedCount.toFloat() / cp.totalCloudFiles.toFloat()).coerceIn(0f, 1f)
+                    else -> current.stageProgress
+                },
+                totalCount = nextTotal,
                 totalCloudFiles = cp.totalCloudFiles,
                 totalCloudPhotos = cp.totalCloudPhotos,
                 totalIndexedCount = cp.totalIndexed,
-                scannedCount = cp.scannedCount,
+                scannedCount = nextScanned,
                 bytesDownloadedForScan = cp.downloadedBytes,
                 scanDurationMs = cp.lastScanDurationMs,
+                stageLabel = nextLabel,
+                exactGroups = restoredExact ?: current.exactGroups,
+                similarGroups = restoredSimilar ?: current.similarGroups,
                 lastCompletedAt = cp.lastScanCompletedAt,
                 isSharedChannel = channelSafety?.let { it.memberCount > 1 || !it.isPrivate } ?: current.isSharedChannel,
                 canDeleteInChannel = channelSafety?.permissions?.canDeleteMessages ?: current.canDeleteInChannel,
@@ -617,11 +692,7 @@ class CloudDuplicateEngine @Inject constructor(
                 failedFingerprintCount = failedCount.get(),
                 scanDurationMs = durationMs,
                 currentFileName = "",
-                stageLabel = if (finalExact.isEmpty() && finalSimilar.isEmpty()) {
-                    "No cloud duplicates found"
-                } else {
-                    "Scan complete in ${formatDuration(durationMs)}"
-                },
+                stageLabel = "Scan complete in ${formatDuration(durationMs)}",
                 wifiOnly = settingsRepository.getSnapshot().duplicateScanWifiOnly,
                 exactGroups = finalExact,
                 similarGroups = finalSimilar,

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -138,13 +139,18 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.player.TeleVaultMediaCodecSelector
+import com.example.player.TeleVaultVideoStreamCache
+import com.example.viewer.VideoPlayerMath
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -1158,6 +1164,7 @@ fun MediaViewerScreen(
     onOpenCloudTarget: (suspend (String) -> Result<CloudViewTarget>)? = null,
     onPrepareVideoStreamTarget: (suspend (String) -> VideoPlayTarget?)? = null,
     onCreateTdLibStreamFactory: ((Int, Long) -> TdLibVideoDataSource.Factory)? = null,
+    onRefreshTdLibFileId: (suspend (String) -> Int?)? = null,
     onOpenCloudPdfProxy: (suspend (Int, Long) -> Result<Pair<ParcelFileDescriptor, () -> Unit>>)? = null,
     onReleaseTempViewCache: (String) -> Unit = {},
     onReleaseCloudViewCache: (String, Int?) -> Unit = { id, _ -> onReleaseTempViewCache(id) },
@@ -1226,18 +1233,33 @@ fun MediaViewerScreen(
     }
     var hasAlignedInitialPage by remember(targetId) { mutableStateOf(false) }
     var isProgrammaticScroll by remember(targetId) { mutableStateOf(false) }
+    var lastAlignedIds by remember(targetId) { mutableStateOf<List<String>>(emptyList()) }
 
-    // Keep pager aligned to committedActiveId across initial load AND any live list reorders/inserts
+    // Keep pager aligned to committedActiveId across initial load AND genuine list reorders/inserts,
+    // without snapping back during user swipes or metadata-only updates.
     LaunchedEffect(pagerItems, targetId) {
         if (pagerItems.isEmpty()) return@LaunchedEffect
+        val currentIds = pagerItems.map { it.internalId }
+        if (hasAlignedInitialPage && currentIds == lastAlignedIds) {
+            return@LaunchedEffect
+        }
         val desiredId = if (!hasAlignedInitialPage && targetId.isNotBlank()) {
             targetId
         } else {
             committedActiveId.ifBlank { targetId }
         }
+        if (hasAlignedInitialPage && pagerState.isScrollInProgress) {
+            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+            val userSettledId = pagerItems.getOrNull(pagerState.settledPage)?.internalId
+            if (!userSettledId.isNullOrBlank()) {
+                committedActiveId = userSettledId
+                lastAlignedIds = currentIds
+                return@LaunchedEffect
+            }
+        }
         val desiredIdx = pagerItems.indexOfFirst { it.internalId == desiredId }
         if (desiredIdx >= 0) {
-            if (pagerState.currentPage != desiredIdx) {
+            if (pagerState.currentPage != desiredIdx && !pagerState.isScrollInProgress) {
                 isProgrammaticScroll = true
                 try {
                     pagerState.scrollToPage(desiredIdx)
@@ -1247,10 +1269,11 @@ fun MediaViewerScreen(
             }
             committedActiveId = desiredId
             hasAlignedInitialPage = true
+            lastAlignedIds = currentIds
         } else if (!hasAlignedInitialPage && files.isNotEmpty() && file != null) {
             val fallbackIdx = pagerItems.indexOfFirst { it.internalId == file.internalId }
             if (fallbackIdx >= 0) {
-                if (pagerState.currentPage != fallbackIdx) {
+                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress) {
                     isProgrammaticScroll = true
                     try {
                         pagerState.scrollToPage(fallbackIdx)
@@ -1260,11 +1283,16 @@ fun MediaViewerScreen(
                 }
                 committedActiveId = file.internalId
                 hasAlignedInitialPage = true
+                lastAlignedIds = currentIds
             }
+        } else if (hasAlignedInitialPage) {
+            val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
+            pagerItems.getOrNull(fallbackIdx)?.let { committedActiveId = it.internalId }
+            lastAlignedIds = currentIds
         }
     }
 
-    // Update committedActiveId ONLY on real user swipes (settledPage changes without programmatic scroll)
+    // Update committedActiveId on real user swipes (settledPage changes without programmatic scroll)
     LaunchedEffect(pagerState.settledPage) {
         if (!hasAlignedInitialPage || isProgrammaticScroll) return@LaunchedEffect
         val settledFile = pagerItems.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
@@ -1747,14 +1775,20 @@ fun MediaViewerScreen(
                             key(pageIdentityKey, cachedLocal.absolutePath, cachedLocal.lastModified(), cachedLocal.length()) {
                                 Media3VideoPlayer(
                                     videoFile = cachedLocal,
+                                    mimeType = pageFile.mimeType,
+                                    fileName = pageFile.originalFilename,
                                     isActivePage = (pageIndex == pagerState.settledPage),
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
                         }
                         pageFile.isVideo && activeStreamTarget != null && onCreateTdLibStreamFactory != null -> {
-                            val streamUri = remember(pageIdentityKey, activeStreamTarget.fileId) {
-                                TdLibVideoDataSource.buildCloudStreamUri(activeStreamTarget.fileId, pageFile.internalId)
+                            val streamUri = remember(pageIdentityKey, activeStreamTarget.fileId, activeStreamTarget.fileSize) {
+                                TdLibVideoDataSource.buildCloudStreamUri(
+                                    fileId = activeStreamTarget.fileId,
+                                    internalId = pageFile.internalId,
+                                    fileSize = activeStreamTarget.fileSize
+                                )
                             }
                             val streamFactory = remember(pageIdentityKey, activeStreamTarget.fileId, activeStreamTarget.fileSize) {
                                 onCreateTdLibStreamFactory(activeStreamTarget.fileId, activeStreamTarget.fileSize)
@@ -1764,7 +1798,16 @@ fun MediaViewerScreen(
                                     streamFactory = streamFactory,
                                     streamUri = streamUri,
                                     streamKey = "${pageIdentityKey}_${activeStreamTarget.fileId}",
+                                    mimeType = pageFile.mimeType,
+                                    fileName = pageFile.originalFilename,
                                     isActivePage = (pageIndex == pagerState.settledPage),
+                                    onRetryRefreshStream = {
+                                        videoStreamTargets.remove(pageIdentityKey)
+                                        retryCounts[pageIdentityKey] = (retryCounts[pageIdentityKey] ?: 0) + 1
+                                    },
+                                    onRefreshFileId = if (onRefreshTdLibFileId != null) {
+                                        { onRefreshTdLibFileId(pageFile.internalId) }
+                                    } else null,
                                     onDisposePlayer = {
                                         if (!pageFile.isOfflinePinned) {
                                             onReleaseCloudViewCache(pageFile.internalId, activeStreamTarget.fileId)
@@ -3032,31 +3075,72 @@ fun Media3VideoPlayer(
     streamFactory: TdLibVideoDataSource.Factory? = null,
     streamUri: Uri? = null,
     streamKey: String = videoFile?.absolutePath ?: streamUri?.toString().orEmpty(),
+    mimeType: String? = null,
+    fileName: String? = null,
     isActivePage: Boolean = true,
+    onRetryRefreshStream: (() -> Unit)? = null,
+    onRefreshFileId: (suspend () -> Int?)? = null,
     onDisposePlayer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     key(streamKey) {
         var isBuffering by remember(streamKey) { mutableStateOf(true) }
         var playerError by remember(streamKey) { mutableStateOf<String?>(null) }
         var preferSoftwareDecoder by remember(streamKey) { mutableStateOf(false) }
+        var retryAttempt by remember(streamKey) { mutableIntStateOf(0) }
+        var retryJob by remember(streamKey) { mutableStateOf<Job?>(null) }
+        var savedRebuildPositionMs by remember(streamKey) { mutableStateOf(0L) }
+        var resolvedMimeType by remember(streamKey, mimeType, fileName, videoFile, streamUri) {
+            mutableStateOf(
+                VideoPlayerMath.resolveVideoMimeType(
+                    mimeTypeHint = mimeType,
+                    fileName = fileName ?: videoFile?.name,
+                    uriString = streamUri?.toString()
+                )
+            )
+        }
+
+        LaunchedEffect(streamKey, resolvedMimeType, videoFile, streamUri) {
+            if (resolvedMimeType == null) {
+                val targetUri = videoFile?.let(Uri::fromFile) ?: streamUri
+                if (targetUri != null && !TeleVaultVideoStreamCache.isCloudStreamUri(targetUri)) {
+                    val sniffed = withContext(Dispatchers.IO) {
+                        TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, targetUri)
+                    }
+                    if (!sniffed.isNullOrBlank()) {
+                        resolvedMimeType = sniffed
+                    }
+                }
+            }
+        }
 
         val exoPlayer = remember(streamKey, preferSoftwareDecoder) {
             val renderersFactory = DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 .setMediaCodecSelector(TeleVaultMediaCodecSelector(preferSoftwareDecoder))
-            val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(10_000, 30_000, 600, 1_500)
-                .setTargetBufferBytes(24 * 1024 * 1024)
-                .setPrioritizeTimeOverSizeThresholds(true)
-                .build()
+            val loadControl = TeleVaultVideoStreamCache.buildTunedLoadControl()
+            val extractorsFactory = TeleVaultVideoStreamCache.buildTunedExtractorsFactory()
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
+            val isCloud = streamFactory != null && streamUri != null
+            val streamCache = if (isCloud) TeleVaultVideoStreamCache.getOrCreate(context) else null
+            val effectiveCloudFactory = if (streamFactory != null && streamCache != null) {
+                CacheDataSource.Factory()
+                    .setCache(streamCache)
+                    .setCacheKeyFactory { dataSpec ->
+                        TeleVaultVideoStreamCache.buildCacheKey(dataSpec.uri, dataSpec.key)
+                    }
+                    .setUpstreamDataSourceFactory(streamFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            } else {
+                streamFactory
+            }
 
             ExoPlayer.Builder(context, renderersFactory)
                 .setLoadControl(loadControl)
@@ -3064,24 +3148,42 @@ fun Media3VideoPlayer(
                 .setHandleAudioBecomingNoisy(true)
                 .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+                .setWakeMode(if (isCloud) C.WAKE_MODE_NETWORK else C.WAKE_MODE_LOCAL)
                 .build()
                 .apply {
                     when {
-                        streamFactory != null && streamUri != null -> {
-                            val mediaSource = ProgressiveMediaSource.Factory(streamFactory)
-                                .createMediaSource(MediaItem.fromUri(streamUri))
+                        effectiveCloudFactory != null && streamUri != null -> {
+                            val itemBuilder = MediaItem.Builder().setUri(streamUri)
+                            resolvedMimeType?.takeIf { it.isNotBlank() }?.let(itemBuilder::setMimeType)
+                            val mediaSource = ProgressiveMediaSource.Factory(effectiveCloudFactory, extractorsFactory)
+                                .createMediaSource(itemBuilder.build())
                             setMediaSource(mediaSource)
                         }
                         videoFile != null -> {
-                            setMediaItem(MediaItem.fromUri(Uri.fromFile(videoFile)))
+                            val itemBuilder = MediaItem.Builder().setUri(Uri.fromFile(videoFile))
+                            resolvedMimeType?.takeIf { it.isNotBlank() }?.let(itemBuilder::setMimeType)
+                            setMediaItem(itemBuilder.build())
                         }
                         streamUri != null -> {
-                            setMediaItem(MediaItem.fromUri(streamUri))
+                            val itemBuilder = MediaItem.Builder().setUri(streamUri)
+                            resolvedMimeType?.takeIf { it.isNotBlank() }?.let(itemBuilder::setMimeType)
+                            setMediaItem(itemBuilder.build())
                         }
+                    }
+                    if (savedRebuildPositionMs > 0L) {
+                        seekTo(savedRebuildPositionMs)
                     }
                     prepare()
                     playWhenReady = isActivePage
                 }
+        }
+
+        // Release caller-owned TDLib view cache only when leaving this video page, NOT during software-decoder rebuild.
+        DisposableEffect(streamKey) {
+            onDispose {
+                retryJob?.cancel()
+                onDisposePlayer()
+            }
         }
 
         LaunchedEffect(exoPlayer, isActivePage) {
@@ -3109,31 +3211,64 @@ fun Media3VideoPlayer(
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
                         playerError = null
+                        retryAttempt = 0
+                        retryJob?.cancel()
                     }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    val isCodecError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
-                    if (isCodecError && !preferSoftwareDecoder) {
+                    val httpStatus = TeleVaultVideoStreamCache.extractHttpStatusCode(error)
+                    Log.w(
+                        "Media3VideoPlayer",
+                        "Inline video error code=${error.errorCodeName}(${error.errorCode}) " +
+                            "http=${httpStatus ?: -1} attempt=$retryAttempt sw=$preferSoftwareDecoder " +
+                            "cause=${error.cause?.message ?: error.message}"
+                    )
+                    val decision = VideoPlayerMath.classifyVideoPlaybackError(
+                        errorCode = error.errorCode,
+                        httpStatusCode = httpStatus,
+                        message = error.cause?.message ?: error.message,
+                        retryAttempt = retryAttempt
+                    )
+                    if (decision.isCodecError && !preferSoftwareDecoder) {
+                        retryJob?.cancel()
+                        savedRebuildPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         isBuffering = true
                         playerError = null
                         preferSoftwareDecoder = true
-                    } else {
-                        isBuffering = false
-                        playerError = error.localizedMessage ?: "Video stream interrupted."
+                        return
                     }
+                    if (decision.shouldRetry) {
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val attempt = retryAttempt
+                        retryAttempt = attempt + 1
+                        isBuffering = true
+                        playerError = null
+                        retryJob?.cancel()
+                        retryJob = scope.launch {
+                            delay(decision.backoffMs)
+                            if (decision.shouldRefreshSource && onRefreshFileId != null) {
+                                val refreshed = runCatching { onRefreshFileId() }.getOrNull()
+                                if (refreshed != null && refreshed > 0 && onRetryRefreshStream != null) {
+                                    savedRebuildPositionMs = pos
+                                    onRetryRefreshStream()
+                                    return@launch
+                                }
+                            }
+                            exoPlayer.seekTo(pos)
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = isActivePage
+                        }
+                        return
+                    }
+                    isBuffering = false
+                    playerError = decision.userMessage
                 }
             }
             exoPlayer.addListener(listener)
             onDispose {
                 exoPlayer.removeListener(listener)
                 exoPlayer.release()
-                if (!preferSoftwareDecoder || playerError != null) {
-                    onDisposePlayer()
-                }
             }
         }
 
@@ -3191,9 +3326,16 @@ fun Media3VideoPlayer(
                         NeuPillButton(
                             onClick = {
                                 playerError = null
+                                retryAttempt = 0
+                                retryJob?.cancel()
                                 isBuffering = true
-                                exoPlayer.prepare()
-                                exoPlayer.playWhenReady = isActivePage
+                                savedRebuildPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                if (onRetryRefreshStream != null) {
+                                    onRetryRefreshStream()
+                                } else {
+                                    exoPlayer.prepare()
+                                    exoPlayer.playWhenReady = isActivePage
+                                }
                             },
                             isAccent = true,
                             modifier = Modifier.testTag("video_stream_retry_button")

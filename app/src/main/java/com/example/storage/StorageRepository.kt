@@ -252,6 +252,53 @@ class StorageRepository @Inject constructor(
         }
     }
 
+    private suspend fun upsertUploadTransferPreservingMeta(
+        transferId: String,
+        fileInternalId: String,
+        fileName: String,
+        mimeType: String,
+        totalBytes: Long,
+        transferredBytes: Long,
+        speedBytesPerSec: Long,
+        status: String,
+        errorMessage: String? = null,
+        createdAt: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    ) {
+        val existing = transferRecordDao.findById(transferId)
+        transferRecordDao.upsert(
+            if (existing != null) {
+                existing.copy(
+                    fileInternalId = fileInternalId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = totalBytes,
+                    transferredBytes = transferredBytes,
+                    speedBytesPerSec = speedBytesPerSec,
+                    status = status,
+                    errorMessage = errorMessage,
+                    updatedAt = updatedAt
+                )
+            } else {
+                TransferRecordEntity(
+                    transferId = transferId,
+                    fileInternalId = fileInternalId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = totalBytes,
+                    transferredBytes = transferredBytes,
+                    speedBytesPerSec = speedBytesPerSec,
+                    status = status,
+                    errorMessage = errorMessage,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt
+                )
+            }
+        )
+    }
+
     private val cacheMaintenanceMutex = Mutex()
 
     @Volatile
@@ -352,24 +399,23 @@ class StorageRepository @Inject constructor(
                             } else {
                                 speedTracker.recordAndComputeBps(speedKey, event.uploadedSize, now)
                             }
-                            transferRecordDao.upsert(
-                                TransferRecordEntity(
-                                    transferId = speedKey,
-                                    fileInternalId = resolvedPending.uploadId,
-                                    fileName = resolvedPending.originalFilename,
-                                    mimeType = resolvedPending.mimeType,
-                                    direction = TransferDirection.UPLOAD.name,
-                                    totalBytes = resolvedPending.fileSize,
-                                    transferredBytes = if (event.isUploadingCompleted && resolvedPending.fileSize > 0L) {
-                                        resolvedPending.fileSize
-                                    } else {
-                                        event.uploadedSize.coerceAtLeast(0L)
-                                    },
-                                    speedBytesPerSec = speed,
-                                    status = TransferStatus.ACTIVE.name,
-                                    createdAt = existingRec?.createdAt ?: resolvedPending.createdAt,
-                                    updatedAt = now
-                                )
+                            val resolvedTransferred = if (event.isUploadingCompleted && resolvedPending.fileSize > 0L) {
+                                resolvedPending.fileSize
+                            } else {
+                                event.uploadedSize.coerceAtLeast(0L)
+                            }
+                            upsertUploadTransferPreservingMeta(
+                                transferId = speedKey,
+                                fileInternalId = resolvedPending.uploadId,
+                                fileName = resolvedPending.originalFilename,
+                                mimeType = resolvedPending.mimeType,
+                                totalBytes = resolvedPending.fileSize,
+                                transferredBytes = resolvedTransferred,
+                                speedBytesPerSec = speed,
+                                status = TransferStatus.ACTIVE.name,
+                                errorMessage = null,
+                                createdAt = existingRec?.createdAt ?: resolvedPending.createdAt,
+                                updatedAt = now
                             )
                         }
                     }
@@ -454,21 +500,18 @@ class StorageRepository @Inject constructor(
             )
         )
         speedTracker.remove("up_${pending.uploadId}")
-        transferRecordDao.upsert(
-            TransferRecordEntity(
-                transferId = "up_${pending.uploadId}",
-                fileInternalId = pending.uploadId,
-                fileName = pending.originalFilename,
-                mimeType = pending.mimeType,
-                direction = TransferDirection.UPLOAD.name,
-                totalBytes = pending.fileSize,
-                transferredBytes = pending.bytesUploaded,
-                speedBytesPerSec = 0L,
-                status = TransferStatus.FAILED.name,
-                errorMessage = event.errorMessage,
-                createdAt = pending.createdAt,
-                updatedAt = System.currentTimeMillis()
-            )
+        upsertUploadTransferPreservingMeta(
+            transferId = "up_${pending.uploadId}",
+            fileInternalId = pending.uploadId,
+            fileName = pending.originalFilename,
+            mimeType = pending.mimeType,
+            totalBytes = pending.fileSize,
+            transferredBytes = pending.bytesUploaded,
+            speedBytesPerSec = 0L,
+            status = TransferStatus.FAILED.name,
+            errorMessage = event.errorMessage,
+            createdAt = pending.createdAt,
+            updatedAt = System.currentTimeMillis()
         )
         cleanupPendingTempArtifacts(pending)
 
@@ -1102,21 +1145,18 @@ class StorageRepository @Inject constructor(
         if (!hasSafeAvailableRam()) {
             val lowMemMsg = "Low available RAM — pausing upload concurrency safely for retry"
             pendingUploadDao.upsert(item.copy(status = SyncStatus.PENDING.name, lastError = lowMemMsg))
-            transferRecordDao.upsert(
-                TransferRecordEntity(
-                    transferId = "up_${item.uploadId}",
-                    fileInternalId = item.uploadId,
-                    fileName = item.originalFilename,
-                    mimeType = item.mimeType,
-                    direction = TransferDirection.UPLOAD.name,
-                    totalBytes = item.fileSize,
-                    transferredBytes = item.bytesUploaded,
-                    speedBytesPerSec = 0L,
-                    status = TransferStatus.PAUSED.name,
-                    errorMessage = lowMemMsg,
-                    createdAt = item.createdAt,
-                    updatedAt = System.currentTimeMillis()
-                )
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${item.uploadId}",
+                fileInternalId = item.uploadId,
+                fileName = item.originalFilename,
+                mimeType = item.mimeType,
+                totalBytes = item.fileSize,
+                transferredBytes = item.bytesUploaded,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.PAUSED.name,
+                errorMessage = lowMemMsg,
+                createdAt = item.createdAt,
+                updatedAt = System.currentTimeMillis()
             )
             return false
         }
@@ -1142,6 +1182,13 @@ class StorageRepository @Inject constructor(
             cleanupPendingTempArtifacts(item)
             pendingUploadDao.deleteById(item.uploadId)
             transferRecordDao.deleteById("up_${item.uploadId}")
+            val orphanedPlaceholder = cloudFileDao.getFileById(item.uploadId)
+            if (orphanedPlaceholder != null && orphanedPlaceholder.internalId != existing.internalId && orphanedPlaceholder.telegramMessageId == 0L) {
+                cloudFileDao.deleteByIds(listOf(orphanedPlaceholder.internalId))
+                orphanedPlaceholder.localCachedPath?.takeIf { it != existing.localCachedPath }?.let { path ->
+                    if (path.contains("shared_imports")) runCatching { File(path).delete() }
+                }
+            }
             if (!item.relativePath.isNullOrBlank() && existing.relativePath.isNullOrBlank()) {
                 val linked = existing.copy(
                     folderId = item.folderId ?: existing.folderId,
@@ -1194,21 +1241,18 @@ class StorageRepository @Inject constructor(
                     lastError = missingErr
                 )
             )
-            transferRecordDao.upsert(
-                TransferRecordEntity(
-                    transferId = "up_${item.uploadId}",
-                    fileInternalId = item.uploadId,
-                    fileName = item.originalFilename,
-                    mimeType = item.mimeType,
-                    direction = TransferDirection.UPLOAD.name,
-                    totalBytes = item.fileSize,
-                    transferredBytes = 0L,
-                    speedBytesPerSec = 0L,
-                    status = TransferStatus.FAILED.name,
-                    errorMessage = missingErr,
-                    createdAt = item.createdAt,
-                    updatedAt = System.currentTimeMillis()
-                )
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${item.uploadId}",
+                fileInternalId = item.uploadId,
+                fileName = item.originalFilename,
+                mimeType = item.mimeType,
+                totalBytes = item.fileSize,
+                transferredBytes = 0L,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.FAILED.name,
+                errorMessage = missingErr,
+                createdAt = item.createdAt,
+                updatedAt = System.currentTimeMillis()
             )
             if (tracked != null) {
                 backupTrackedFileDao.upsert(
@@ -1237,21 +1281,18 @@ class StorageRepository @Inject constructor(
                     lastError = limitMsg
                 )
             )
-            transferRecordDao.upsert(
-                TransferRecordEntity(
-                    transferId = "up_${item.uploadId}",
-                    fileInternalId = item.uploadId,
-                    fileName = item.originalFilename,
-                    mimeType = item.mimeType,
-                    direction = TransferDirection.UPLOAD.name,
-                    totalBytes = fileBytes,
-                    transferredBytes = 0L,
-                    speedBytesPerSec = 0L,
-                    status = TransferStatus.FAILED.name,
-                    errorMessage = limitMsg,
-                    createdAt = item.createdAt,
-                    updatedAt = System.currentTimeMillis()
-                )
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${item.uploadId}",
+                fileInternalId = item.uploadId,
+                fileName = item.originalFilename,
+                mimeType = item.mimeType,
+                totalBytes = fileBytes,
+                transferredBytes = 0L,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.FAILED.name,
+                errorMessage = limitMsg,
+                createdAt = item.createdAt,
+                updatedAt = System.currentTimeMillis()
             )
             if (tracked != null) {
                 backupTrackedFileDao.upsert(
@@ -1290,21 +1331,18 @@ class StorageRepository @Inject constructor(
             lastError = null
         )
         pendingUploadDao.upsert(activeItem)
-        transferRecordDao.upsert(
-            TransferRecordEntity(
-                transferId = "up_${activeItem.uploadId}",
-                fileInternalId = activeItem.uploadId,
-                fileName = activeItem.originalFilename,
-                mimeType = activeItem.mimeType,
-                direction = TransferDirection.UPLOAD.name,
-                totalBytes = activeItem.fileSize,
-                transferredBytes = activeItem.bytesUploaded.coerceAtMost(activeItem.fileSize),
-                speedBytesPerSec = speedTracker.getLastSpeedBps("up_${activeItem.uploadId}"),
-                status = TransferStatus.ACTIVE.name,
-                errorMessage = null,
-                createdAt = activeItem.createdAt,
-                updatedAt = System.currentTimeMillis()
-            )
+        upsertUploadTransferPreservingMeta(
+            transferId = "up_${activeItem.uploadId}",
+            fileInternalId = activeItem.uploadId,
+            fileName = activeItem.originalFilename,
+            mimeType = activeItem.mimeType,
+            totalBytes = activeItem.fileSize,
+            transferredBytes = activeItem.bytesUploaded.coerceAtMost(activeItem.fileSize),
+            speedBytesPerSec = speedTracker.getLastSpeedBps("up_${activeItem.uploadId}"),
+            status = TransferStatus.ACTIVE.name,
+            errorMessage = null,
+            createdAt = activeItem.createdAt,
+            updatedAt = System.currentTimeMillis()
         )
         if (tracked != null) {
             backupTrackedFileDao.upsert(
@@ -1487,21 +1525,18 @@ class StorageRepository @Inject constructor(
                         lastError = pauseMsg
                     )
                 )
-                transferRecordDao.upsert(
-                    TransferRecordEntity(
-                        transferId = "up_${activeItem.uploadId}",
-                        fileInternalId = activeItem.uploadId,
-                        fileName = activeItem.originalFilename,
-                        mimeType = activeItem.mimeType,
-                        direction = TransferDirection.UPLOAD.name,
-                        totalBytes = activeItem.fileSize,
-                        transferredBytes = latestBytes,
-                        speedBytesPerSec = 0L,
-                        status = TransferStatus.PAUSED.name,
-                        errorMessage = pauseMsg,
-                        createdAt = activeItem.createdAt,
-                        updatedAt = System.currentTimeMillis()
-                    )
+                upsertUploadTransferPreservingMeta(
+                    transferId = "up_${activeItem.uploadId}",
+                    fileInternalId = activeItem.uploadId,
+                    fileName = activeItem.originalFilename,
+                    mimeType = activeItem.mimeType,
+                    totalBytes = activeItem.fileSize,
+                    transferredBytes = latestBytes,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.PAUSED.name,
+                    errorMessage = pauseMsg,
+                    createdAt = activeItem.createdAt,
+                    updatedAt = System.currentTimeMillis()
                 )
                 if (tracked != null) {
                     backupTrackedFileDao.upsert(
@@ -1549,21 +1584,18 @@ class StorageRepository @Inject constructor(
                             lastError = msg
                         )
                     )
-                    transferRecordDao.upsert(
-                        TransferRecordEntity(
-                            transferId = "up_${activeItem.uploadId}",
-                            fileInternalId = activeItem.uploadId,
-                            fileName = activeItem.originalFilename,
-                            mimeType = activeItem.mimeType,
-                            direction = TransferDirection.UPLOAD.name,
-                            totalBytes = activeItem.fileSize,
-                            transferredBytes = activeItem.bytesUploaded,
-                            speedBytesPerSec = 0L,
-                            status = nextTransferStatus,
-                            errorMessage = msg,
-                            createdAt = activeItem.createdAt,
-                            updatedAt = System.currentTimeMillis()
-                        )
+                    upsertUploadTransferPreservingMeta(
+                        transferId = "up_${activeItem.uploadId}",
+                        fileInternalId = activeItem.uploadId,
+                        fileName = activeItem.originalFilename,
+                        mimeType = activeItem.mimeType,
+                        totalBytes = activeItem.fileSize,
+                        transferredBytes = activeItem.bytesUploaded,
+                        speedBytesPerSec = 0L,
+                        status = nextTransferStatus,
+                        errorMessage = msg,
+                        createdAt = activeItem.createdAt,
+                        updatedAt = System.currentTimeMillis()
                     )
                     if (tracked != null) {
                         backupTrackedFileDao.upsert(
@@ -1688,21 +1720,18 @@ class StorageRepository @Inject constructor(
                     lastError = mismatchError
                 )
             )
-            transferRecordDao.upsert(
-                TransferRecordEntity(
-                    transferId = "up_${pending.uploadId}",
-                    fileInternalId = pending.uploadId,
-                    fileName = pending.originalFilename,
-                    mimeType = pending.mimeType,
-                    direction = TransferDirection.UPLOAD.name,
-                    totalBytes = pending.fileSize,
-                    transferredBytes = pending.bytesUploaded.coerceIn(0L, pending.fileSize.coerceAtLeast(pending.bytesUploaded)),
-                    speedBytesPerSec = 0L,
-                    status = TransferStatus.FAILED.name,
-                    errorMessage = mismatchError,
-                    createdAt = pending.createdAt,
-                    updatedAt = System.currentTimeMillis()
-                )
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${pending.uploadId}",
+                fileInternalId = pending.uploadId,
+                fileName = pending.originalFilename,
+                mimeType = pending.mimeType,
+                totalBytes = pending.fileSize,
+                transferredBytes = pending.bytesUploaded.coerceIn(0L, pending.fileSize.coerceAtLeast(pending.bytesUploaded)),
+                speedBytesPerSec = 0L,
+                status = TransferStatus.FAILED.name,
+                errorMessage = mismatchError,
+                createdAt = pending.createdAt,
+                updatedAt = System.currentTimeMillis()
             )
             if (tracked != null) {
                 backupTrackedFileDao.upsert(
@@ -1728,8 +1757,12 @@ class StorageRepository @Inject constructor(
         }
 
         val existingByMsg = cloudFileDao.findByMessageId(msg.chatId, msg.messageId)
+        val existingSharePlaceholder = if (pending.replaceExistingFileId == null && existingByMsg == null) {
+            cloudFileDao.getFileById(pending.uploadId)?.takeIf { it.telegramMessageId == 0L }
+        } else null
         val existingTarget = pending.replaceExistingFileId?.let { cloudFileDao.getFileById(it) }
             ?: existingByMsg
+            ?: existingSharePlaceholder
         if (existingTarget != null && pending.replaceExistingFileId != null) {
             fileVersionDao.insert(
                 FileVersionEntity(
@@ -1873,20 +1906,18 @@ class StorageRepository @Inject constructor(
         clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
         cleanupPendingTempArtifacts(pending)
         speedTracker.remove("up_${pending.uploadId}")
-        transferRecordDao.upsert(
-            TransferRecordEntity(
-                transferId = "up_${pending.uploadId}",
-                fileInternalId = cloudFile.internalId,
-                fileName = cloudFile.originalFilename,
-                mimeType = cloudFile.mimeType,
-                direction = TransferDirection.UPLOAD.name,
-                totalBytes = cloudFile.fileSize,
-                transferredBytes = cloudFile.fileSize,
-                speedBytesPerSec = 0L,
-                status = TransferStatus.COMPLETED.name,
-                createdAt = pending.createdAt,
-                updatedAt = System.currentTimeMillis()
-            )
+        upsertUploadTransferPreservingMeta(
+            transferId = "up_${pending.uploadId}",
+            fileInternalId = cloudFile.internalId,
+            fileName = cloudFile.originalFilename,
+            mimeType = cloudFile.mimeType,
+            totalBytes = cloudFile.fileSize,
+            transferredBytes = cloudFile.fileSize,
+            speedBytesPerSec = 0L,
+            status = TransferStatus.COMPLETED.name,
+            errorMessage = null,
+            createdAt = pending.createdAt,
+            updatedAt = System.currentTimeMillis()
         )
 
         if (tracked != null) {
@@ -2264,21 +2295,18 @@ class StorageRepository @Inject constructor(
                 if (existingCloud != null) {
                     pendingUploadDao.deleteById(pending.uploadId)
                     clearActiveUploadProgress(pending.uploadId, pending.telegramFileId)
-                    transferRecordDao.upsert(
-                        TransferRecordEntity(
-                            transferId = "up_${pending.uploadId}",
-                            fileInternalId = existingCloud.internalId,
-                            fileName = pending.originalFilename,
-                            mimeType = pending.mimeType,
-                            direction = TransferDirection.UPLOAD.name,
-                            totalBytes = pending.fileSize,
-                            transferredBytes = pending.fileSize,
-                            speedBytesPerSec = 0L,
-                            status = TransferStatus.COMPLETED.name,
-                            errorMessage = null,
-                            createdAt = pending.createdAt,
-                            updatedAt = now
-                        )
+                    upsertUploadTransferPreservingMeta(
+                        transferId = "up_${pending.uploadId}",
+                        fileInternalId = existingCloud.internalId,
+                        fileName = pending.originalFilename,
+                        mimeType = pending.mimeType,
+                        totalBytes = pending.fileSize,
+                        transferredBytes = pending.fileSize,
+                        speedBytesPerSec = 0L,
+                        status = TransferStatus.COMPLETED.name,
+                        errorMessage = null,
+                        createdAt = pending.createdAt,
+                        updatedAt = now
                     )
                 }
             }
@@ -3147,12 +3175,25 @@ class StorageRepository @Inject constructor(
         return Result.success(target)
     }
 
-    private suspend fun resolveLiveTdLibFile(entity: CloudFileEntity): Pair<Int, Long>? {
-        var resolvedFileId = entity.telegramFileId ?: entity.telegramRemoteFileId?.let {
-            tdLibGateway.resolveRemoteFileId(it).getOrNull()
+    private suspend fun resolveLiveTdLibFile(
+        entity: CloudFileEntity,
+        forceRefresh: Boolean = false
+    ): Pair<Int, Long>? {
+        var resolvedFileId: Int? = if (!forceRefresh) {
+            entity.telegramFileId ?: entity.telegramRemoteFileId?.let {
+                tdLibGateway.resolveRemoteFileId(it).getOrNull()
+            }
+        } else {
+            entity.telegramRemoteFileId?.let {
+                tdLibGateway.refreshRemoteFileId(it).getOrNull()
+            }
         }
-        if (resolvedFileId == null && entity.telegramMessageId > 0L) {
-            val msg = tdLibGateway.getMessage(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+        if ((resolvedFileId == null || forceRefresh) && entity.telegramMessageId > 0L) {
+            val msg = if (forceRefresh) {
+                tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            } else {
+                tdLibGateway.getMessage(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+            }
             if (msg != null) {
                 cloudFileDao.updateTelegramHandles(
                     internalId = entity.internalId,
@@ -3163,14 +3204,18 @@ class StorageRepository @Inject constructor(
                     fileSize = msg.fileSize
                 )
                 resolvedFileId = msg.fileId ?: msg.remoteFileId?.let {
-                    tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                    if (forceRefresh) {
+                        tdLibGateway.refreshRemoteFileId(it).getOrNull()
+                    } else {
+                        tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                    }
                 }
             }
         }
         val liveId = resolvedFileId ?: return null
         val status = tdLibGateway.getFileStatus(liveId).getOrNull()
         val resolvedSize = maxOf(entity.fileSize, status?.size ?: 0L, status?.expectedSize ?: 0L)
-        if (resolvedSize > 0L && entity.fileSize <= 0L) {
+        if (resolvedSize > 0L && (entity.fileSize <= 0L || (forceRefresh && entity.telegramFileId != liveId))) {
             cloudFileDao.updateTelegramHandles(
                 internalId = entity.internalId,
                 fileId = liveId,
@@ -3181,6 +3226,41 @@ class StorageRepository @Inject constructor(
             )
         }
         return liveId to resolvedSize
+    }
+
+    /**
+     * Forces a fresh TDLib file handle lookup (via `refreshRemoteFileId` + `getMessageFresh`)
+     * for stale/expired stream references during playback recovery.
+     */
+    suspend fun refreshLiveTdLibFileId(internalId: String): Pair<Int, Long>? = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId) ?: return@withContext null
+        resolveLiveTdLibFile(entity, forceRefresh = true)
+    }
+
+    /**
+     * Warms only the initial header bytes of the next queued cloud track at low TDLib priority
+     * (`priority = 1`) so track transitions feel instant without starving the active stream.
+     */
+    suspend fun prebufferStreamHead(
+        internalId: String,
+        bytes: Long = 512L * 1024L
+    ) = withContext(Dispatchers.IO) {
+        val entity = cloudFileDao.getFileById(internalId) ?: return@withContext
+        if (entity.isClientEncrypted || entity.isOfflinePinned) return@withContext
+        val (liveFileId, resolvedSize) = resolveLiveTdLibFile(entity, forceRefresh = false) ?: return@withContext
+        val status = tdLibGateway.getFileStatus(liveFileId).getOrNull()
+        if (status != null && (status.isDownloadingCompleted || status.downloadedPrefixSize >= bytes)) {
+            return@withContext
+        }
+        val limit = if (resolvedSize > 0L) minOf(bytes, resolvedSize) else bytes
+        runCatching {
+            tdLibGateway.downloadFileRange(
+                fileId = liveFileId,
+                priority = 1,
+                offset = 0L,
+                limit = limit.coerceAtLeast(1L)
+            )
+        }
     }
 
     private fun resolveViewerImageCacheFile(entity: CloudFileEntity): File? {
@@ -3469,6 +3549,7 @@ class StorageRepository @Inject constructor(
         }
 
         val liveHandle = resolveLiveTdLibFile(entity)
+            ?: resolveLiveTdLibFile(entity, forceRefresh = true)
         if (liveHandle != null) {
             val (liveFileId, resolvedSize) = liveHandle
             return@withContext Result.success(

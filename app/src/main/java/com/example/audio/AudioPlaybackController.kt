@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
+import androidx.annotation.OptIn
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -11,8 +13,11 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.example.core.prefs.AppSettingsRepository
 import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
@@ -90,6 +95,7 @@ class AudioPlaybackController @Inject constructor(
     private val cloudOperationsRepository: CloudOperationsRepository,
     private val audioMetadataReader: AudioMetadataReader,
     private val preferencesStore: MusicPlayerPreferencesStore,
+    private val settingsRepository: AppSettingsRepository,
     private val transportBridge: MusicServiceTransportBridge,
     private val equalizerController: AudioEqualizerController,
     private val onlineAiRecommender: OnlineMusicAiRecommender
@@ -110,6 +116,7 @@ class AudioPlaybackController @Inject constructor(
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var prefetchJob: Job? = null
+    private var nextTrackPrebufferJob: Job? = null
     private var recoveryJob: Job? = null
     private var activeUnpinnedTrackRef: Pair<String, Int?>? = null
 
@@ -125,7 +132,8 @@ class AudioPlaybackController @Inject constructor(
     private var desiredPlayWhenReady: Boolean = false
     @Volatile
     private var playRequestGeneration: Long = 0L
-    private var transientRetryAttemptedTrackId: String? = null
+    private var retryTrackId: String? = null
+    private var retryAttemptCount: Int = 0
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -145,9 +153,12 @@ class AudioPlaybackController @Inject constructor(
                 )
             }
             if (isPlaying) {
-                transientRetryAttemptedTrackId = null
+                retryTrackId = null
+                retryAttemptCount = 0
                 startPositionTicker()
+                scheduleNextTrackPrebuffer()
             } else {
+                nextTrackPrebufferJob?.cancel()
                 stopPositionTicker()
                 if (ctrl != null && ctrl.playbackState != Player.STATE_BUFFERING && ctrl.playbackState != Player.STATE_IDLE) {
                     persistLastPositionAsync(_state.value.activeMusicTrack?.id, pos)
@@ -175,9 +186,19 @@ class AudioPlaybackController @Inject constructor(
             _state.update { current ->
                 current.copy(
                     isBuffering = isBuffering,
+                    isLoadingFile = if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+                        false
+                    } else {
+                        current.isLoadingFile
+                    },
                     durationMs = ctrl?.duration?.takeIf { it > 0L } ?: current.durationMs,
                     positionMs = ctrl?.currentPosition?.coerceAtLeast(0L) ?: current.positionMs
                 )
+            }
+            if (isBuffering) {
+                nextTrackPrebufferJob?.cancel()
+            } else if (playbackState == Player.STATE_READY && ctrl?.isPlaying == true) {
+                scheduleNextTrackPrebuffer()
             }
             if (playbackState == Player.STATE_ENDED &&
                 (activeId == null || ctrlItemId == null || ctrlItemId == activeId)
@@ -186,29 +207,55 @@ class AudioPlaybackController @Inject constructor(
             }
         }
 
+        @OptIn(UnstableApi::class)
         override fun onPlayerError(error: PlaybackException) {
             val activeTrack = _state.value.activeMusicTrack
-            val decision = AudioPlaybackErrorHandler.classify(
+            val httpStatus = extractHttpStatusCode(error)
+            val attempt = if (activeTrack != null && retryTrackId == activeTrack.id) {
+                retryAttemptCount
+            } else {
+                0
+            }
+            Log.e(
+                TAG,
+                "Audio playback error track=${activeTrack?.id} mime=${activeTrack?.mimeType} " +
+                    "code=${error.errorCodeName}(${error.errorCode}) httpStatus=$httpStatus " +
+                    "attempt=$attempt cause=${error.cause?.javaClass?.simpleName}: ${error.cause?.message ?: error.message}",
+                error
+            )
+            val decision = AudioPlaybackErrorHandler.classifyAttempt(
                 errorCode = error.errorCode,
+                httpStatusCode = httpStatus,
                 formatLabel = activeTrack?.formatLabel,
                 fallbackMessage = error.localizedMessage,
-                alreadyRetried = activeTrack != null && transientRetryAttemptedTrackId == activeTrack.id,
+                retryAttempt = attempt,
                 wantsPlayback = desiredPlayWhenReady
             )
 
             if (activeTrack != null && decision.shouldRetryOnce) {
-                transientRetryAttemptedTrackId = activeTrack.id
+                retryTrackId = activeTrack.id
+                retryAttemptCount = attempt + 1
                 val retryPos = _state.value.positionMs.coerceAtLeast(0L)
                 _state.update {
                     it.copy(
                         isBuffering = true,
+                        isLoadingFile = false,
                         errorMessage = null,
                         statusBanner = decision.statusBanner ?: "Reconnecting audio stream..."
                     )
                 }
+                nextTrackPrebufferJob?.cancel()
                 retryJob?.cancel()
                 retryJob = scope.launch {
                     delay(decision.retryDelayMs)
+                    if (!isActive || !desiredPlayWhenReady || _state.value.activeMusicTrack?.id != activeTrack.id) {
+                        return@launch
+                    }
+                    if (decision.shouldRefreshSource && activeTrack.cloudFile != null) {
+                        withContext(Dispatchers.IO) {
+                            storageRepository.refreshLiveTdLibFileId(activeTrack.cloudFile.internalId)
+                        }
+                    }
                     if (isActive && desiredPlayWhenReady && _state.value.activeMusicTrack?.id == activeTrack.id) {
                         playMusicTrack(activeTrack.id, initialSeekMs = retryPos)
                     }
@@ -216,6 +263,7 @@ class AudioPlaybackController @Inject constructor(
                 return
             }
 
+            nextTrackPrebufferJob?.cancel()
             retryJob?.cancel()
             retryJob = null
             desiredPlayWhenReady = false
@@ -258,6 +306,13 @@ class AudioPlaybackController @Inject constructor(
         scope.launch {
             equalizerController.state.collect { eqState ->
                 _state.update { it.copy(equalizerState = eqState) }
+            }
+        }
+
+        scope.launch {
+            settingsRepository.settingsFlow.collect { appSettings ->
+                val targetBytes = appSettings.maxCacheSizeMb.toLong().coerceIn(64L, 512L) * 1024L * 1024L
+                transportBridge.audioCacheLimitBytes = targetBytes
             }
         }
 
@@ -639,7 +694,12 @@ class AudioPlaybackController @Inject constructor(
 
         val generation = ++playRequestGeneration
         desiredPlayWhenReady = true
-        transientRetryAttemptedTrackId = null
+        if (retryTrackId != track.id) {
+            retryTrackId = null
+            retryAttemptCount = 0
+        }
+        nextTrackPrebufferJob?.cancel()
+        nextTrackPrebufferJob = null
         retryJob?.cancel()
         retryJob = null
         loadJob?.cancel()
@@ -746,12 +806,17 @@ class AudioPlaybackController @Inject constructor(
                             metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                         }
 
-                        val mediaItem = MediaItem.Builder()
+                        val effectiveMime = resolvedSource.mimeType.takeUnless {
+                            it.isBlank() || it == "audio/*" || it.equals("application/octet-stream", ignoreCase = true)
+                        }
+                        val mediaItemBuilder = MediaItem.Builder()
                             .setMediaId(track.id)
                             .setUri(resolvedSource.uri)
-                            .setMimeType(track.mimeType)
                             .setMediaMetadata(metaBuilder.build())
-                            .build()
+                        if (effectiveMime != null) {
+                            mediaItemBuilder.setMimeType(effectiveMime)
+                        }
+                        val mediaItem = mediaItemBuilder.build()
 
                         val currentSpeed = _state.value.playbackSpeed
                         // Use exact PlaybackParameters.DEFAULT at 1.0x so ExoPlayer avoids unnecessary resampling.
@@ -803,6 +868,7 @@ class AudioPlaybackController @Inject constructor(
                 _state.update {
                     it.copy(
                         isLoadingFile = false,
+                        isBuffering = false,
                         isPlaying = false,
                         errorMessage = t.localizedMessage ?: "Audio playback failed"
                     )
@@ -812,7 +878,7 @@ class AudioPlaybackController @Inject constructor(
     }
 
     private sealed interface ResolvedAudioSource {
-        data class Ready(val uri: Uri, val meta: AudioTrackMeta) : ResolvedAudioSource
+        data class Ready(val uri: Uri, val meta: AudioTrackMeta, val mimeType: String) : ResolvedAudioSource
         data class Error(val message: String) : ResolvedAudioSource
     }
 
@@ -825,7 +891,8 @@ class AudioPlaybackController @Inject constructor(
                 } else {
                     audioMetadataReader.readMetadataFromFile(track.id, offlineFile, track.filename, track.durationMs)
                 }
-                return ResolvedAudioSource.Ready(Uri.fromFile(offlineFile), meta)
+                val resolvedMime = sniffAudioMimeFromFile(offlineFile, track.mimeType, track.filename)
+                return ResolvedAudioSource.Ready(Uri.fromFile(offlineFile), meta, resolvedMime)
             } else if (track.cloudFile == null && track.contentUriString.isNullOrBlank()) {
                 return ResolvedAudioSource.Error("Offline audio file is missing or corrupted.")
             }
@@ -833,8 +900,15 @@ class AudioPlaybackController @Inject constructor(
 
         val cloud = track.cloudFile
         if (cloud != null) {
-            val targetResult = storageRepository.prepareAudioStreamTarget(cloud.internalId)
+            var targetResult = storageRepository.prepareAudioStreamTarget(cloud.internalId)
+            if (targetResult.isFailure) {
+                val refreshed = storageRepository.refreshLiveTdLibFileId(cloud.internalId)
+                if (refreshed != null) {
+                    targetResult = storageRepository.prepareAudioStreamTarget(cloud.internalId)
+                }
+            }
             val playTarget = targetResult.getOrElse { err ->
+                Log.e(TAG, "prepareAudioStreamTarget failed for ${cloud.internalId}: ${err.message}", err)
                 return ResolvedAudioSource.Error(err.localizedMessage?.takeIf { it.isNotBlank() }
                     ?: "Unable to stream audio from Telegram Cloud.")
             }
@@ -847,7 +921,8 @@ class AudioPlaybackController @Inject constructor(
                             activeUnpinnedTrackRef = cloud.internalId to cloud.telegramFileId
                         }
                         val meta = audioMetadataReader.readMetadata(cloud, playTarget.file)
-                        ResolvedAudioSource.Ready(Uri.fromFile(playTarget.file), meta)
+                        val resolvedMime = sniffAudioMimeFromFile(playTarget.file, cloud.mimeType, cloud.originalFilename)
+                        ResolvedAudioSource.Ready(Uri.fromFile(playTarget.file), meta, resolvedMime)
                     }
                 }
                 is VideoPlayTarget.CloudStream -> {
@@ -858,7 +933,11 @@ class AudioPlaybackController @Inject constructor(
                         fileSize = playTarget.fileSize
                     )
                     val meta = audioMetadataReader.getCachedOrFallback(cloud)
-                    ResolvedAudioSource.Ready(uri, meta)
+                    val resolvedMime = AudioMimeResolver.resolveAudioMimeType(
+                        declaredMime = playTarget.mimeType.ifBlank { cloud.mimeType },
+                        fileName = playTarget.fileName.ifBlank { cloud.originalFilename }
+                    )
+                    ResolvedAudioSource.Ready(uri, meta, resolvedMime)
                 }
             }
         }
@@ -883,7 +962,28 @@ class AudioPlaybackController @Inject constructor(
             return ResolvedAudioSource.Error("Audio file is missing, empty, or inaccessible.")
         }
         val meta = audioMetadataReader.readMetadataFromUri(track.id, uri, track.filename, track.durationMs)
-        return ResolvedAudioSource.Ready(uri, meta)
+        val resolvedMime = sniffAudioMimeFromUri(uri, track.mimeType, track.filename)
+        return ResolvedAudioSource.Ready(uri, meta, resolvedMime)
+    }
+
+    private fun sniffAudioMimeFromFile(file: File, declaredMime: String?, fileName: String?): String {
+        val header = ByteArray(64)
+        val readLen = runCatching {
+            file.inputStream().use { it.read(header) }
+        }.getOrDefault(0).coerceAtLeast(0)
+        return AudioMimeResolver.resolveAudioMimeType(declaredMime, fileName, header, readLen)
+    }
+
+    private fun sniffAudioMimeFromUri(uri: Uri, declaredMime: String?, fileName: String?): String {
+        val resolverMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val header = ByteArray(64)
+        val readLen = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
+        }.getOrDefault(0).coerceAtLeast(0)
+        val preferredDeclared = declaredMime?.takeUnless {
+            it.isBlank() || it.equals("application/octet-stream", ignoreCase = true)
+        } ?: resolverMime
+        return AudioMimeResolver.resolveAudioMimeType(preferredDeclared, fileName, header, readLen)
     }
 
     /**
@@ -901,7 +1001,10 @@ class AudioPlaybackController @Inject constructor(
     ) {
         val generation = ++playRequestGeneration
         desiredPlayWhenReady = true
-        transientRetryAttemptedTrackId = null
+        retryTrackId = null
+        retryAttemptCount = 0
+        nextTrackPrebufferJob?.cancel()
+        nextTrackPrebufferJob = null
         loadJob?.cancel()
         val videoTrack = MusicTrack(
             id = "video_bg_$mediaId",
@@ -1764,7 +1867,10 @@ class AudioPlaybackController @Inject constructor(
     fun stopPlayback(clearSelection: Boolean = false) {
         playRequestGeneration++
         desiredPlayWhenReady = false
-        transientRetryAttemptedTrackId = null
+        retryTrackId = null
+        retryAttemptCount = 0
+        nextTrackPrebufferJob?.cancel()
+        nextTrackPrebufferJob = null
         retryJob?.cancel()
         retryJob = null
         loadJob?.cancel()
@@ -1941,15 +2047,63 @@ class AudioPlaybackController @Inject constructor(
         positionTickerJob = null
     }
 
+    private fun scheduleNextTrackPrebuffer() {
+        val current = _state.value
+        val activeId = current.activeMusicTrack?.id ?: return
+        if (!current.isPlaying || current.isBuffering || current.musicQueue.size < 2) return
+        val nextIdx = MusicQueueEngine.computeNextIndex(
+            currentIndex = current.activeIndex,
+            queueSize = current.musicQueue.size,
+            shuffleEnabled = current.shuffleEnabled,
+            repeatMode = current.repeatMode,
+            fromTrackCompletion = false,
+            shuffleOrder = shuffleOrder
+        ) ?: return
+        val nextCloud = current.musicQueue.getOrNull(nextIdx)?.cloudFile ?: return
+        if (nextCloud.internalId == activeId || nextCloud.isOfflinePinned || nextCloud.isClientEncrypted) return
+
+        nextTrackPrebufferJob?.cancel()
+        nextTrackPrebufferJob = scope.launch(Dispatchers.IO) {
+            delay(NEXT_TRACK_PREBUFFER_DELAY_MS)
+            if (!isActive) return@launch
+            val snap = _state.value
+            if (!snap.isPlaying || snap.isBuffering || snap.activeMusicTrack?.id != activeId) {
+                return@launch
+            }
+            storageRepository.prebufferStreamHead(nextCloud.internalId, NEXT_TRACK_PREBUFFER_BYTES)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun extractHttpStatusCode(error: PlaybackException): Int? {
+        var cause: Throwable? = error.cause
+        var depth = 0
+        while (cause != null && depth < 6) {
+            if (cause is HttpDataSource.InvalidResponseCodeException) {
+                return cause.responseCode
+            }
+            cause = cause.cause
+            depth++
+        }
+        return null
+    }
+
     private fun shaShort(raw: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         return bytes.take(10).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private const val TAG = "AudioPlaybackCtrl"
+        private const val NEXT_TRACK_PREBUFFER_DELAY_MS = 2_500L
+        private const val NEXT_TRACK_PREBUFFER_BYTES = 512L * 1024L
     }
 }
 
 data class PlaybackErrorDecision(
     val shouldRetryOnce: Boolean,
     val retryDelayMs: Long = 0L,
+    val shouldRefreshSource: Boolean = false,
     val statusBanner: String? = null,
     val userMessage: String
 )
@@ -1960,7 +2114,13 @@ data class PlaybackErrorDecision(
  */
 object AudioPlaybackErrorHandler {
     private const val TRANSIENT_RETRY_DELAY_MS = 650L
+    private const val MAX_RETRY_ATTEMPTS = 2
+    private val BACKOFF_DELAYS_MS = longArrayOf(800L, 2_000L)
 
+    /**
+     * Backwards-compatible single-retry classifier used by unit tests and callers that do not
+     * track HTTP status or multi-step refresh attempts.
+     */
     fun classify(
         errorCode: Int,
         formatLabel: String?,
@@ -2016,6 +2176,85 @@ object AudioPlaybackErrorHandler {
             else -> PlaybackErrorDecision(
                 shouldRetryOnce = false,
                 userMessage = "Playback error: ${fallbackMessage?.takeIf { it.isNotBlank() } ?: "Unsupported or inaccessible $fmt file"}"
+            )
+        }
+    }
+
+    /**
+     * Production bounded-retry classifier supporting exponential backoff and one-shot TDLib
+     * file/reference refresh on transient IO, expired handles, or 403/404/410 HTTP responses.
+     */
+    fun classifyAttempt(
+        errorCode: Int,
+        httpStatusCode: Int?,
+        formatLabel: String?,
+        fallbackMessage: String?,
+        retryAttempt: Int,
+        wantsPlayback: Boolean
+    ): PlaybackErrorDecision {
+        val fmt = formatLabel?.takeIf { it.isNotBlank() } ?: "this"
+        val canRetry = wantsPlayback && retryAttempt < MAX_RETRY_ATTEMPTS
+        val delayMs = BACKOFF_DELAYS_MS.getOrElse(retryAttempt) { BACKOFF_DELAYS_MS.last() }
+        val isExpiredRefHttp = httpStatusCode == 403 || httpStatusCode == 404 || httpStatusCode == 410
+        val isTransientHttp = httpStatusCode == 429 || (httpStatusCode != null && httpStatusCode >= 500)
+
+        return when (errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> {
+                if (canRetry) {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = true,
+                        retryDelayMs = delayMs,
+                        shouldRefreshSource = retryAttempt >= 1,
+                        statusBanner = if (retryAttempt >= 1) "Refreshing cloud stream..." else "Reconnecting audio stream...",
+                        userMessage = "Network interrupted while streaming audio."
+                    )
+                } else {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = false,
+                        userMessage = "Network interrupted while streaming audio. Tap Retry."
+                    )
+                }
+            }
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> {
+                if (wantsPlayback && retryAttempt == 0) {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = true,
+                        retryDelayMs = delayMs,
+                        shouldRefreshSource = true,
+                        statusBanner = "Refreshing expired audio reference...",
+                        userMessage = "Audio file could not be found on storage."
+                    )
+                } else {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = false,
+                        userMessage = "Audio file could not be found on Telegram or storage."
+                    )
+                }
+            }
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+                if ((isExpiredRefHttp && wantsPlayback && retryAttempt == 0) || (isTransientHttp && canRetry)) {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = true,
+                        retryDelayMs = delayMs,
+                        shouldRefreshSource = isExpiredRefHttp,
+                        statusBanner = if (isExpiredRefHttp) "Refreshing stream link..." else "Retrying audio stream...",
+                        userMessage = "Audio stream server returned an error${httpStatusCode?.let { " ($it)" }.orEmpty()}."
+                    )
+                } else {
+                    PlaybackErrorDecision(
+                        shouldRetryOnce = false,
+                        userMessage = "Audio stream server returned an error${httpStatusCode?.let { " ($it)" }.orEmpty()}."
+                    )
+                }
+            }
+            else -> classify(
+                errorCode = errorCode,
+                formatLabel = formatLabel,
+                fallbackMessage = fallbackMessage,
+                alreadyRetried = !canRetry,
+                wantsPlayback = wantsPlayback
             )
         }
     }

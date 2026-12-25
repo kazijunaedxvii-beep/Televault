@@ -7,7 +7,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,13 +24,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CompareArrows
@@ -44,7 +42,6 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -52,6 +49,8 @@ import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -73,9 +72,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -91,13 +93,13 @@ import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
 import com.example.ui.theme.LocalVaultColors
 import com.example.ui.theme.NeuCard
-import com.example.ui.theme.NeuChip
 import com.example.ui.theme.NeuDialog
 import com.example.ui.theme.NeuHeader
-import com.example.ui.theme.NeuIconWell
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.NeuProgressBar
-import com.example.ui.theme.NeuSwitch
+import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.neuPressed
+import com.example.ui.theme.neuRaised
 import java.io.File
 import java.util.Date
 
@@ -128,6 +130,7 @@ fun CloudDuplicatesScreen(
 
     var activeTier by remember { mutableStateOf(DuplicateConfidenceTier.CONFIRMED_EXACT) }
     var mediaFilter by remember { mutableStateOf(CloudDuplicateMediaFilter.ALL) }
+    var mediaMenuExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var compareGroup by remember { mutableStateOf<CloudDuplicateGroup?>(null) }
     val expandedGroupIds = remember { mutableStateMapOf<String, Boolean>() }
@@ -191,7 +194,7 @@ fun CloudDuplicatesScreen(
                     .align(Alignment.TopCenter)
                     .testTag("cloud_duplicates_list")
             ) {
-                // Scope + 4-stage Progress + Scan Controls Card
+                // Scan status, progress, Wi-Fi checkbox & primary button card
                 item(key = "controls_card") {
                     CloudDuplicateControlsCard(
                         scanState = scanState,
@@ -202,13 +205,6 @@ fun CloudDuplicatesScreen(
                         onCancelScan = onCancelScan,
                         onToggleWifiOnly = onToggleWifiOnly
                     )
-                }
-
-                // Scale & Storage Summary Dashboard
-                if (scanState.totalCloudFiles > 0 || scanState.exactGroups.isNotEmpty() || scanState.similarGroups.isNotEmpty()) {
-                    item(key = "summary_dashboard") {
-                        CloudDuplicateSummaryDashboard(scanState = scanState)
-                    }
                 }
 
                 // Shared Channel or Permission Warning
@@ -244,115 +240,29 @@ fun CloudDuplicatesScreen(
                     }
                 }
 
-                // 3 Strictly Separated Confidence Tier Tabs
+                // 3-way Segmented Control: Exact | High-Conf. | Similar
                 item(key = "match_tabs") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .testTag("duplicate_match_tabs"),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        NeuChip(
-                            label = "Exact ($exactCount)",
-                            selected = activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT,
-                            onClick = { activeTier = DuplicateConfidenceTier.CONFIRMED_EXACT },
-                            leadingIcon = Icons.Rounded.VerifiedUser,
-                            modifier = Modifier.testTag("tab_exact_duplicates")
-                        )
-                        NeuChip(
-                            label = "High-Conf. ($highConfCount)",
-                            selected = activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL,
-                            onClick = { activeTier = DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL },
-                            leadingIcon = Icons.Rounded.Shield,
-                            modifier = Modifier.testTag("tab_high_confidence_duplicates")
-                        )
-                        NeuChip(
-                            label = "Similar ($possibleCount)",
-                            selected = activeTier == DuplicateConfidenceTier.POSSIBLE_SIMILAR,
-                            onClick = { activeTier = DuplicateConfidenceTier.POSSIBLE_SIMILAR },
-                            leadingIcon = Icons.Rounded.CompareArrows,
-                            modifier = Modifier.testTag("tab_similar_duplicates")
-                        )
-                    }
+                    DuplicateTierSegmentedControl(
+                        activeTier = activeTier,
+                        exactCount = exactCount,
+                        highConfCount = highConfCount,
+                        possibleCount = possibleCount,
+                        onSelectTier = { activeTier = it }
+                    )
                 }
 
-                // Media type filter chips
+                // Media Filter Dropdown Pill ("All files ⌄")
                 item(key = "media_filters") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .testTag("duplicate_media_filters"),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        CloudDuplicateMediaFilter.entries.forEach { filter ->
-                            NeuChip(
-                                label = filter.label,
-                                selected = mediaFilter == filter,
-                                onClick = { mediaFilter = filter },
-                                leadingIcon = mediaFilterIcon(filter),
-                                modifier = Modifier.testTag("filter_${filter.name.lowercase()}")
-                            )
+                    DuplicateMediaFilterDropdown(
+                        selectedFilter = mediaFilter,
+                        expanded = mediaMenuExpanded,
+                        onToggleExpanded = { mediaMenuExpanded = !mediaMenuExpanded },
+                        onDismiss = { mediaMenuExpanded = false },
+                        onSelectFilter = {
+                            mediaFilter = it
+                            mediaMenuExpanded = false
                         }
-                    }
-                }
-
-                // Tier-specific Safety Note & Explicit Action Bar (NEVER pre-selects visual matches!)
-                if (activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT && filteredGroups.isNotEmpty()) {
-                    item(key = "exact_action_bar") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Free up ${HashUtils.formatBytes(filteredGroups.sumOf { it.reclaimableBytes })}",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = palette.textPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            NeuPillButton(
-                                onClick = onSelectExactExtras,
-                                cornerRadius = 16.dp,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("select_exact_extras_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SelectAll,
-                                    contentDescription = "Select extras and keep best",
-                                    modifier = Modifier.size(16.dp),
-                                    tint = palette.accent
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "Select extras, keep best",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.accent
-                                )
-                            }
-                        }
-                    }
-                } else if (activeTier != DuplicateConfidenceTier.CONFIRMED_EXACT) {
-                    item(key = "similar_safety_note") {
-                        NeuCard(
-                            pressed = true,
-                            cornerRadius = 16.dp,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = if (activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL) {
-                                    "High-confidence visual matches are never auto-selected. Review thumbnails and dimensions before choosing."
-                                } else {
-                                    "Similar files are never auto-selected. Open and compare each copy before choosing what to remove."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary
-                            )
-                        }
-                    }
+                    )
                 }
 
                 // Error notice if present
@@ -385,79 +295,170 @@ fun CloudDuplicatesScreen(
                     }
                 }
 
-                // Empty state
+                // Main Content: spacious empty card OR tier action bar + group cards
                 if (filteredGroups.isEmpty() && scanState.phase != CloudDuplicateScanPhase.SCANNING) {
                     item(key = "empty_state") {
                         NeuCard(
-                            cornerRadius = 22.dp,
-                            contentPadding = PaddingValues(24.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            cornerRadius = 24.dp,
+                            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 48.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 380.dp)
+                                .testTag("cloud_duplicates_empty_card")
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 284.dp)
                             ) {
-                                NeuIconWell(size = 56.dp, cornerRadius = 18.dp) {
-                                    Icon(
-                                        imageVector = if (scanState.phase == CloudDuplicateScanPhase.COMPLETED) {
-                                            Icons.Rounded.CheckCircle
-                                        } else {
-                                            Icons.Rounded.CloudDone
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.accent)
+                                    ) {
+                                        Icon(
+                                            imageVector = when (scanState.phase) {
+                                                CloudDuplicateScanPhase.WAITING_FOR_WIFI -> Icons.Rounded.Wifi
+                                                CloudDuplicateScanPhase.IDLE -> Icons.Rounded.CloudDone
+                                                else -> Icons.Rounded.Check
+                                            },
+                                            contentDescription = "Cloud duplicate status",
+                                            tint = palette.onAccent,
+                                            modifier = Modifier.size(32.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = when {
+                                            scanState.phase == CloudDuplicateScanPhase.IDLE ->
+                                                "Ready to scan backed-up cloud files"
+                                            scanState.phase == CloudDuplicateScanPhase.WAITING_FOR_WIFI ->
+                                                "Waiting for Wi-Fi connection"
+                                            activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT ->
+                                                "No confirmed exact duplicates found"
+                                            activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL ->
+                                                "No high-confidence visual duplicates found"
+                                            else ->
+                                                "No possible similar files found"
                                         },
-                                        contentDescription = "Cloud duplicate status",
-                                        tint = palette.accent,
-                                        modifier = Modifier.size(28.dp)
+                                        fontFamily = RobotoBoldFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 16.sp,
+                                        color = palette.textPrimary,
+                                        textAlign = TextAlign.Center
                                     )
+                                    if (activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL) {
+                                        Text(
+                                            text = "High-confidence visual matches are never auto-selected.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    } else if (activeTier == DuplicateConfidenceTier.POSSIBLE_SIMILAR) {
+                                        Text(
+                                            text = "Similar files are never auto-selected.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
                                 }
+                            }
+                        }
+                    }
+                } else {
+                    if (activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT && filteredGroups.isNotEmpty()) {
+                        item(key = "exact_action_bar") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = when {
-                                        scanState.phase == CloudDuplicateScanPhase.IDLE ->
-                                            "Ready to scan backed-up cloud files"
-                                        scanState.phase == CloudDuplicateScanPhase.WAITING_FOR_WIFI ->
-                                            "Waiting for Wi-Fi connection"
-                                        activeTier == DuplicateConfidenceTier.CONFIRMED_EXACT ->
-                                            "No confirmed exact duplicates found"
-                                        activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL ->
-                                            "No high-confidence visual duplicates found"
-                                        else ->
-                                            "No possible similar files found"
-                                    },
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = "Free up ${HashUtils.formatBytes(filteredGroups.sumOf { it.reclaimableBytes })}",
+                                    style = MaterialTheme.typography.labelLarge,
                                     color = palette.textPrimary,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                NeuPillButton(
+                                    onClick = onSelectExactExtras,
+                                    cornerRadius = 16.dp,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("select_exact_extras_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SelectAll,
+                                        contentDescription = "Select extras and keep best",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = palette.accent
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Select extras, keep best",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.accent
+                                    )
+                                }
+                            }
+                        }
+                    } else if (activeTier != DuplicateConfidenceTier.CONFIRMED_EXACT) {
+                        item(key = "similar_safety_note") {
+                            NeuCard(
+                                pressed = true,
+                                cornerRadius = 16.dp,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
                                 Text(
-                                    text = "Normal scanning uses cloud metadata and lightweight thumbnails only — full-resolution cloud originals are never downloaded unless you explicitly verify SHA-256.",
+                                    text = if (activeTier == DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL) {
+                                        "High-confidence visual matches are never auto-selected. Review thumbnails and dimensions before choosing."
+                                    } else {
+                                        "Similar files are never auto-selected. Open and compare each copy before choosing what to remove."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textSecondary
                                 )
                             }
                         }
                     }
+
+                    // Expandable Duplicate Group Cards
+                    items(
+                        items = filteredGroups,
+                        key = { it.groupId }
+                    ) { group ->
+                        val expanded = expandedGroupIds[group.groupId] ?: true
+                        CloudDuplicateGroupCard(
+                            group = group,
+                            expanded = expanded,
+                            onToggleExpanded = { expandedGroupIds[group.groupId] = !expanded },
+                            selectedIds = scanState.selectedIds,
+                            keptOverrideId = scanState.keptOverridesByGroupId[group.groupId],
+                            cloudById = cloudById,
+                            onToggleSelect = onToggleSelect,
+                            onKeepCopy = { id -> onKeepCopy(group.groupId, id) },
+                            onSelectGroupExtras = { onSelectGroupExtras(group.groupId) },
+                            onDeselectGroup = { onDeselectGroup(group.groupId) },
+                            onCompare = { compareGroup = group },
+                            onOpenFile = onOpenCloudFile,
+                            onRequestCloudThumb = onRequestCloudThumb
+                        )
+                    }
                 }
 
-                // Expandable Duplicate Group Cards
-                items(
-                    items = filteredGroups,
-                    key = { it.groupId }
-                ) { group ->
-                    val expanded = expandedGroupIds[group.groupId] ?: true
-                    CloudDuplicateGroupCard(
-                        group = group,
-                        expanded = expanded,
-                        onToggleExpanded = { expandedGroupIds[group.groupId] = !expanded },
-                        selectedIds = scanState.selectedIds,
-                        keptOverrideId = scanState.keptOverridesByGroupId[group.groupId],
-                        cloudById = cloudById,
-                        onToggleSelect = onToggleSelect,
-                        onKeepCopy = { id -> onKeepCopy(group.groupId, id) },
-                        onSelectGroupExtras = { onSelectGroupExtras(group.groupId) },
-                        onDeselectGroup = { onDeselectGroup(group.groupId) },
-                        onCompare = { compareGroup = group },
-                        onOpenFile = onOpenCloudFile,
-                        onRequestCloudThumb = onRequestCloudThumb
-                    )
+                // Detailed telemetry dashboard placed below main content card
+                if (scanState.totalCloudFiles > 0 || scanState.exactGroups.isNotEmpty() || scanState.similarGroups.isNotEmpty()) {
+                    item(key = "summary_dashboard") {
+                        CloudDuplicateSummaryDashboard(scanState = scanState)
+                    }
                 }
             }
 
@@ -519,7 +520,6 @@ fun CloudDuplicatesScreen(
                             NeuPillButton(
                                 onClick = { showDeleteConfirm = true },
                                 enabled = !scanState.isDeleting && scanState.canDeleteInChannel,
-                                isAccent = true,
                                 cornerRadius = 16.dp,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                 modifier = Modifier
@@ -530,7 +530,7 @@ fun CloudDuplicatesScreen(
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
                                         strokeWidth = 2.dp,
-                                        color = palette.accent
+                                        color = palette.errorTint
                                     )
                                 } else {
                                     Icon(
@@ -646,7 +646,6 @@ fun CloudDuplicatesScreen(
                         showDeleteConfirm = false
                         onConfirmDelete()
                     },
-                    isAccent = true,
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
@@ -761,6 +760,158 @@ private fun MetricCell(label: String, value: String, modifier: Modifier = Modifi
 }
 
 @Composable
+private fun DuplicateTierSegmentedControl(
+    activeTier: DuplicateConfidenceTier,
+    exactCount: Int,
+    highConfCount: Int,
+    possibleCount: Int,
+    onSelectTier: (DuplicateConfidenceTier) -> Unit
+) {
+    val palette = LocalVaultColors.current
+    val containerShape = RoundedCornerShape(18.dp)
+    val segments = listOf(
+        Triple(DuplicateConfidenceTier.CONFIRMED_EXACT, "Exact $exactCount", "tab_exact_duplicates"),
+        Triple(DuplicateConfidenceTier.HIGH_CONFIDENCE_VISUAL, "High-Conf. $highConfCount", "tab_high_confidence_duplicates"),
+        Triple(DuplicateConfidenceTier.POSSIBLE_SIMILAR, "Similar $possibleCount", "tab_similar_duplicates")
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .neuPressed(shape = containerShape)
+            .clip(containerShape)
+            .padding(4.dp)
+            .testTag("duplicate_match_tabs"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        segments.forEach { (tier, label, tag) ->
+            val selected = activeTier == tier
+            val pillShape = RoundedCornerShape(14.dp)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+                    .minimumInteractiveComponentSize()
+                    .then(
+                        if (selected) {
+                            Modifier.neuRaised(
+                                shape = pillShape,
+                                fillColor = palette.surfaceElevated
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clip(pillShape)
+                    .clickable(role = Role.Tab) { onSelectTier(tier) }
+                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                    .testTag(tag)
+            ) {
+                Text(
+                    text = label,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    color = if (selected) palette.accent else palette.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuplicateMediaFilterDropdown(
+    selectedFilter: CloudDuplicateMediaFilter,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onDismiss: () -> Unit,
+    onSelectFilter: (CloudDuplicateMediaFilter) -> Unit
+) {
+    val palette = LocalVaultColors.current
+    val activeLabel = if (selectedFilter == CloudDuplicateMediaFilter.ALL) {
+        "All files"
+    } else {
+        selectedFilter.label
+    }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        NeuCard(
+            cornerRadius = 18.dp,
+            onClick = onToggleExpanded,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("duplicate_media_filters")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = activeLabel,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = palette.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse file filter" else "Expand file filter",
+                    tint = palette.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismiss,
+            modifier = Modifier.background(palette.surfaceElevated)
+        ) {
+            CloudDuplicateMediaFilter.entries.forEach { filter ->
+                val isSelected = selectedFilter == filter
+                val itemLabel = if (filter == CloudDuplicateMediaFilter.ALL) "All files" else filter.label
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = itemLabel,
+                            color = if (isSelected) palette.accent else palette.textPrimary,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = mediaFilterIcon(filter),
+                            contentDescription = null,
+                            tint = if (isSelected) palette.accent else palette.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Selected",
+                                tint = palette.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else null,
+                    onClick = { onSelectFilter(filter) },
+                    modifier = Modifier.testTag("filter_${filter.name.lowercase()}")
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CloudDuplicateControlsCard(
     scanState: CloudDuplicateScanState,
     onStartScan: () -> Unit,
@@ -771,13 +922,29 @@ private fun CloudDuplicateControlsCard(
     onToggleWifiOnly: (Boolean) -> Unit
 ) {
     val palette = LocalVaultColors.current
-    val overallProgress = if (scanState.totalCount > 0) {
-        (scanState.scannedCount.toFloat() / scanState.totalCount.toFloat()).coerceIn(0f, 1f)
-    } else scanState.stageProgress.coerceIn(0f, 1f)
+    val overallProgress = when {
+        scanState.phase == CloudDuplicateScanPhase.COMPLETED -> 1f
+        scanState.totalCount > 0 ->
+            (scanState.scannedCount.toFloat() / scanState.totalCount.toFloat()).coerceIn(0f, 1f)
+        scanState.phase == CloudDuplicateScanPhase.SCANNING ->
+            scanState.stageProgress.coerceIn(0f, 1f)
+        else -> 0f
+    }
+
+    val statusText = when {
+        scanState.phase == CloudDuplicateScanPhase.COMPLETED && scanState.scanDurationMs > 0L ->
+            "Scan complete in ${formatScanDuration(scanState.scanDurationMs)}"
+        scanState.phase == CloudDuplicateScanPhase.COMPLETED ->
+            scanState.stageLabel.ifBlank { "Scan complete" }
+        scanState.phase == CloudDuplicateScanPhase.IDLE ->
+            "Ready to scan"
+        else ->
+            scanState.stageLabel.ifBlank { scanState.scanStage.label }
+    }
 
     NeuCard(
-        cornerRadius = 22.dp,
-        contentPadding = PaddingValues(16.dp),
+        cornerRadius = 24.dp,
+        contentPadding = PaddingValues(18.dp),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cloud_duplicate_controls_card")
@@ -788,127 +955,91 @@ private fun CloudDuplicateControlsCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = statusText,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (scanState.totalCount > 0) {
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Cloud-only scan",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = "${scanState.scannedCount}/${scanState.totalCount}",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
                         color = palette.textPrimary,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Uses cloud metadata & lightweight thumbnails only. Zero full-resolution downloads during normal scan.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                NeuIconWell(size = 42.dp, cornerRadius = 14.dp) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudDone,
-                        contentDescription = "Backed-up cloud scope",
-                        tint = palette.accent,
-                        modifier = Modifier.size(22.dp)
+                        maxLines = 1
                     )
                 }
             }
 
-            // 4-Stage Progress & Telemetry
-            if (scanState.phase == CloudDuplicateScanPhase.SCANNING ||
-                scanState.phase == CloudDuplicateScanPhase.PAUSED ||
-                scanState.phase == CloudDuplicateScanPhase.WAITING_FOR_WIFI ||
-                scanState.totalCount > 0
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = scanState.stageLabel.ifBlank { scanState.scanStage.label },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (scanState.totalCount > 0) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "${scanState.scannedCount}/${scanState.totalCount}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.textSecondary
-                            )
-                        }
-                    }
-                    NeuProgressBar(
-                        progress = if (scanState.phase == CloudDuplicateScanPhase.COMPLETED) 1f else overallProgress,
-                        height = 8.dp,
-                        indicatorColor = when (scanState.phase) {
-                            CloudDuplicateScanPhase.PAUSED,
-                            CloudDuplicateScanPhase.WAITING_FOR_WIFI -> palette.docsColor
-                            CloudDuplicateScanPhase.ERROR -> palette.errorTint
-                            else -> palette.accent
-                        }
-                    )
-                    if (scanState.phase == CloudDuplicateScanPhase.SCANNING) {
-                        Text(
-                            text = "Phase: ${scanState.scanStage.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.accent
-                        )
-                    }
-                    if (scanState.currentFileName.isNotBlank() && scanState.phase == CloudDuplicateScanPhase.SCANNING) {
-                        Text(
-                            text = scanState.currentFileName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (scanState.skippedCachedCount > 0 || scanState.downloadedForHashCount > 0 || scanState.failedFingerprintCount > 0) {
-                        Text(
-                            text = buildString {
-                                append("Cached: ${scanState.skippedCachedCount}")
-                                if (scanState.downloadedForHashCount > 0) append(" • SHA-256 fetched: ${scanState.downloadedForHashCount}")
-                                if (scanState.failedFingerprintCount > 0) append(" • Failed: ${scanState.failedFingerprintCount}")
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary
-                        )
-                    }
+            NeuProgressBar(
+                progress = overallProgress,
+                height = 8.dp,
+                indicatorColor = when (scanState.phase) {
+                    CloudDuplicateScanPhase.PAUSED,
+                    CloudDuplicateScanPhase.WAITING_FOR_WIFI -> palette.docsColor
+                    CloudDuplicateScanPhase.ERROR -> palette.errorTint
+                    else -> palette.accent
                 }
+            )
+
+            if (scanState.phase == CloudDuplicateScanPhase.SCANNING && scanState.currentFileName.isNotBlank()) {
+                Text(
+                    text = scanState.currentFileName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
-            // Wi-Fi only row
+            // Wi-Fi only checkbox row
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .toggleable(
+                        value = scanState.wifiOnly,
+                        role = Role.Checkbox,
+                        onValueChange = onToggleWifiOnly
+                    )
+                    .testTag("wifi_only_scan_switch"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Text(
+                    text = "Wi-Fi only (default)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary,
                     modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Wifi,
-                        contentDescription = "Wi-Fi only scan toggle",
-                        tint = if (scanState.wifiOnly) palette.accent else palette.textSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "Wi-Fi only (default)",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textPrimary
-                    )
-                }
-                NeuSwitch(
-                    checked = scanState.wifiOnly,
-                    onCheckedChange = onToggleWifiOnly,
-                    contentDescription = "Scan on Wi-Fi only",
-                    modifier = Modifier.testTag("wifi_only_scan_switch")
                 )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (scanState.wifiOnly) palette.accent else Color.Transparent)
+                        .border(
+                            width = 2.dp,
+                            color = if (scanState.wifiOnly) palette.accent else palette.textSecondary.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                ) {
+                    if (scanState.wifiOnly) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Scan on Wi-Fi only",
+                            tint = palette.onAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
 
             // Primary Action Buttons
@@ -922,23 +1053,35 @@ private fun CloudDuplicateControlsCard(
                             onClick = onPauseScan,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 50.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("pause_scan_button")
                         ) {
-                            Icon(Icons.Rounded.Pause, contentDescription = "Pause scan", modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Pause,
+                                contentDescription = "Pause scan",
+                                modifier = Modifier.size(18.dp),
+                                tint = palette.textPrimary
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text("Pause")
+                            Text("Pause", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
                         }
                         NeuPillButton(
                             onClick = onCancelScan,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 50.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("cancel_scan_button")
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cancel scan", modifier = Modifier.size(18.dp), tint = palette.errorTint)
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Cancel scan",
+                                modifier = Modifier.size(18.dp),
+                                tint = palette.errorTint
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text("Cancel", color = palette.errorTint)
+                            Text("Cancel", color = palette.errorTint, fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -948,23 +1091,35 @@ private fun CloudDuplicateControlsCard(
                             isAccent = true,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 50.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("resume_scan_button")
                         ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume scan", modifier = Modifier.size(18.dp), tint = palette.accent)
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = "Resume scan",
+                                modifier = Modifier.size(18.dp),
+                                tint = palette.onAccent
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text("Resume", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                            Text("Resume", color = palette.onAccent, fontWeight = FontWeight.Bold)
                         }
                         NeuPillButton(
                             onClick = onCancelScan,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 50.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("cancel_scan_button")
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cancel scan", modifier = Modifier.size(18.dp), tint = palette.errorTint)
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Cancel scan",
+                                modifier = Modifier.size(18.dp),
+                                tint = palette.errorTint
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text("Cancel", color = palette.errorTint)
+                            Text("Cancel", color = palette.errorTint, fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -972,30 +1127,23 @@ private fun CloudDuplicateControlsCard(
                         NeuPillButton(
                             onClick = onStartScan,
                             isAccent = true,
+                            cornerRadius = 28.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 52.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("start_cloud_scan_button")
                         ) {
-                            Icon(
-                                imageVector = if (scanState.phase == CloudDuplicateScanPhase.COMPLETED) {
-                                    Icons.Rounded.Refresh
-                                } else {
-                                    Icons.Rounded.PlayArrow
-                                },
-                                contentDescription = "Start cloud duplicate scan",
-                                modifier = Modifier.size(18.dp),
-                                tint = palette.accent
-                            )
-                            Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when (scanState.phase) {
-                                    CloudDuplicateScanPhase.COMPLETED -> "Incremental rescan"
+                                    CloudDuplicateScanPhase.COMPLETED -> "Scan again"
                                     CloudDuplicateScanPhase.WAITING_FOR_WIFI -> "Check Wi-Fi & retry"
                                     else -> "Scan cloud duplicates"
                                 },
-                                color = palette.accent,
-                                fontWeight = FontWeight.SemiBold
+                                fontFamily = RobotoBoldFontFamily,
+                                color = palette.onAccent,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
@@ -1608,7 +1756,7 @@ private fun CloudDeleteSummaryDialog(
                 .minimumInteractiveComponentSize()
                 .testTag("dismiss_delete_summary_button")
         ) {
-            Text("OK", color = palette.accent, fontWeight = FontWeight.SemiBold)
+            Text("OK", color = palette.onAccent, fontWeight = FontWeight.SemiBold)
         }
     }
 }

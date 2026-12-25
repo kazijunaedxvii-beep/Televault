@@ -9,6 +9,7 @@ import android.graphics.Color as AndroidColor
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -88,10 +89,15 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.example.player.TeleVaultMediaCodecSelector
+import com.example.player.TeleVaultVideoStreamCache
+import com.example.share.ShareSheetHelper
 import com.example.database.MediaItemEntity
 import com.example.storage.DeleteMediaScope
 import com.example.storage.DownloadToGalleryOutcome
@@ -127,6 +133,7 @@ fun TeleVaultVideoPlayer(
     onBack: () -> Unit,
     onPrepareVideoStreamTarget: suspend (String) -> VideoPlayTarget?,
     onCreateTdLibStreamFactory: (fileId: Int, fileSize: Long) -> TdLibVideoDataSource.Factory,
+    onRefreshTdLibFileId: (suspend (String) -> Int?)? = null,
     onUpdatePlaybackPosition: (mediaId: String, positionMs: Long) -> Unit,
     onUpdateSubtitleUri: (mediaId: String, subtitleUri: String?) -> Unit,
     onPlayAudioInBackground: (
@@ -162,14 +169,20 @@ fun TeleVaultVideoPlayer(
     val frameExtractor = remember(context) { LocalVideoFrameExtractor(context) }
 
     val safeVideos = remember(videos) { videos.ifEmpty { emptyList() } }
-    var currentIndex by remember(initialMediaId, safeVideos.size) {
-        val idx = safeVideos.indexOfFirst { it.id == initialMediaId }.takeIf { it >= 0 } ?: 0
-        mutableIntStateOf(idx)
+    var currentMediaId by remember(initialMediaId) {
+        mutableStateOf(initialMediaId.ifBlank { safeVideos.firstOrNull()?.id.orEmpty() })
     }
+    val resolvedIndex = safeVideos.indexOfFirst { it.id == currentMediaId }
+    val currentIndex = if (resolvedIndex >= 0) resolvedIndex else 0
     val currentItem = safeVideos.getOrNull(currentIndex)
     if (currentItem == null) {
         LaunchedEffect(Unit) { onBack() }
         return
+    }
+    LaunchedEffect(currentItem.id) {
+        if (currentMediaId != currentItem.id) {
+            currentMediaId = currentItem.id
+        }
     }
 
     var isChromeVisible by remember { mutableStateOf(true) }
@@ -181,6 +194,13 @@ fun TeleVaultVideoPlayer(
     var isBuffering by remember { mutableStateOf(true) }
     var isLoadingSource by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
+    var preferSoftwareDecoder by remember(currentItem.id) { mutableStateOf(false) }
+    var retryToken by remember(currentItem.id) { mutableIntStateOf(0) }
+    var retryAttempt by remember(currentItem.id) { mutableIntStateOf(0) }
+    var forcedRefreshFileId by remember(currentItem.id) { mutableStateOf<Int?>(null) }
+    var retryJob by remember { mutableStateOf<Job?>(null) }
+    var pendingRebuildSeekPos by remember { mutableStateOf<Long?>(null) }
+    var pendingRebuildPlayWhenReady by remember { mutableStateOf<Boolean?>(null) }
     var positionMs by remember { mutableLongStateOf(currentItem.playbackPositionMs.coerceAtLeast(0L)) }
     var bufferedPositionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(currentItem.durationMs.coerceAtLeast(0L)) }
@@ -235,11 +255,19 @@ fun TeleVaultVideoPlayer(
     var autoplayCountdownSec by remember(currentItem.id) { mutableIntStateOf(0) }
 
     val currentItemState by rememberUpdatedState(currentItem)
+    val currentIndexState by rememberUpdatedState(currentIndex)
+    val safeVideosCountState by rememberUpdatedState(safeVideos.size)
+    val isLoopingState by rememberUpdatedState(isLooping)
+    val autoplayNextState by rememberUpdatedState(autoplayNext)
+    val preferSoftwareState by rememberUpdatedState(preferSoftwareDecoder)
+    val retryAttemptState by rememberUpdatedState(retryAttempt)
+    val onRefreshTdLibFileIdState by rememberUpdatedState(onRefreshTdLibFileId)
 
-    // Delegating DataSource supporting both local URIs and TDLib `televault-stream://`
+    // Delegating DataSource: routes TDLib `televault-stream://` through the shared bounded
+    // SimpleCache (keyed on stable internalId) and keeps local/content URIs uncached.
     val delegatingDataSourceFactory = remember(context) {
         val defaultFactory = DefaultDataSource.Factory(context)
-        DataSource.Factory {
+        val rawCloudFactory = DataSource.Factory {
             object : DataSource {
                 private var delegate: DataSource? = null
                 private val listeners = mutableListOf<TransferListener>()
@@ -251,11 +279,57 @@ fun TeleVaultVideoPlayer(
 
                 override fun open(dataSpec: DataSpec): Long {
                     val uri = dataSpec.uri
-                    val resolved = if (uri.scheme == "televault-stream") {
-                        val fileId = uri.pathSegments.firstOrNull()?.toIntOrNull()
-                            ?: throw IOException("Missing TDLib fileId in $uri")
-                        val fileSize = uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
-                        onCreateTdLibStreamFactory(fileId, fileSize).createDataSource()
+                    val fileId = TdLibVideoDataSource.parseFileId(uri)
+                        ?: throw IOException("Missing TDLib fileId in $uri")
+                    val fileSize = uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
+                    val resolved = onCreateTdLibStreamFactory(fileId, fileSize).createDataSource()
+                    listeners.forEach { resolved.addTransferListener(it) }
+                    delegate = resolved
+                    return resolved.open(dataSpec)
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+                override fun getUri(): Uri? = delegate?.uri
+
+                override fun getResponseHeaders(): MutableMap<String, MutableList<String>> =
+                    delegate?.responseHeaders ?: mutableMapOf()
+
+                override fun close() {
+                    try {
+                        delegate?.close()
+                    } finally {
+                        delegate = null
+                    }
+                }
+            }
+        }
+        val streamCache = TeleVaultVideoStreamCache.getOrCreate(context)
+        val cachedCloudFactory = if (streamCache != null) {
+            CacheDataSource.Factory()
+                .setCache(streamCache)
+                .setCacheKeyFactory { dataSpec ->
+                    TeleVaultVideoStreamCache.buildCacheKey(dataSpec.uri, dataSpec.key)
+                }
+                .setUpstreamDataSourceFactory(rawCloudFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } else {
+            rawCloudFactory
+        }
+        DataSource.Factory {
+            object : DataSource {
+                private var delegate: DataSource? = null
+                private val listeners = mutableListOf<TransferListener>()
+
+                override fun addTransferListener(transferListener: TransferListener) {
+                    listeners += transferListener
+                    delegate?.addTransferListener(transferListener)
+                }
+
+                override fun open(dataSpec: DataSpec): Long {
+                    val resolved = if (TeleVaultVideoStreamCache.isCloudStreamUri(dataSpec.uri)) {
+                        cachedCloudFactory.createDataSource()
                     } else {
                         defaultFactory.createDataSource()
                     }
@@ -283,15 +357,27 @@ fun TeleVaultVideoPlayer(
         }
     }
 
-    val exoPlayer = remember(context) {
+    val exoPlayer = remember(context, preferSoftwareDecoder) {
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(delegatingDataSourceFactory))
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setMediaCodecSelector(TeleVaultMediaCodecSelector(preferSoftwareDecoder))
+        ExoPlayer.Builder(context, renderersFactory)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    delegatingDataSourceFactory,
+                    TeleVaultVideoStreamCache.buildTunedExtractorsFactory()
+                )
+            )
+            .setLoadControl(TeleVaultVideoStreamCache.buildTunedLoadControl())
             .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
     }
 
@@ -388,13 +474,15 @@ fun TeleVaultVideoPlayer(
                 if (playbackState == Player.STATE_READY) {
                     isLoadingSource = false
                     loadError = null
+                    retryAttempt = 0
+                    retryJob?.cancel()
                     durationMs = exoPlayer.duration.takeIf { it > 0L } ?: currentItemState.durationMs
                     technicalMeta = technicalMeta.copy(durationMs = durationMs)
                 } else if (playbackState == Player.STATE_ENDED) {
                     val endedItem = currentItemState
                     onUpdatePlaybackPosition(endedItem.id, 0L)
                     positionMs = 0L
-                    if (!isLooping && autoplayNext && currentIndex < safeVideos.lastIndex) {
+                    if (!isLoopingState && autoplayNextState && currentIndexState < safeVideosCountState - 1) {
                         autoplayCountdownSec = 3
                     }
                 }
@@ -411,17 +499,75 @@ fun TeleVaultVideoPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val httpStatus = TeleVaultVideoStreamCache.extractHttpStatusCode(error)
+                val attempt = retryAttemptState
+                Log.w(
+                    "TeleVaultVideoPlayer",
+                    "Video error code=${error.errorCodeName}(${error.errorCode}) http=${httpStatus ?: -1} " +
+                        "attempt=$attempt sw=$preferSoftwareState cause=${error.cause?.message ?: error.message}"
+                )
+                val decision = VideoPlayerMath.classifyVideoPlaybackError(
+                    errorCode = error.errorCode,
+                    httpStatusCode = httpStatus,
+                    message = error.cause?.message ?: error.message,
+                    retryAttempt = attempt
+                )
+                if (decision.isCodecError && !preferSoftwareState) {
+                    retryJob?.cancel()
+                    pendingRebuildSeekPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    pendingRebuildPlayWhenReady = exoPlayer.playWhenReady
+                    isBuffering = true
+                    isLoadingSource = true
+                    loadError = null
+                    preferSoftwareDecoder = true
+                    return
+                }
+                if (decision.shouldRetry) {
+                    val failedItem = currentItemState
+                    val savedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val shouldPlay = exoPlayer.playWhenReady
+                    retryAttempt = attempt + 1
+                    isBuffering = true
+                    loadError = null
+                    retryJob?.cancel()
+                    retryJob = scope.launch {
+                        delay(decision.backoffMs)
+                        if (currentItemState.id != failedItem.id) return@launch
+                        val cloudId = failedItem.cloudInternalId
+                        if (decision.shouldRefreshSource && !cloudId.isNullOrBlank()) {
+                            val refreshedId = onRefreshTdLibFileIdState?.invoke(cloudId)
+                            if (refreshedId != null && refreshedId > 0) {
+                                forcedRefreshFileId = refreshedId
+                            }
+                            pendingRebuildSeekPos = savedPos
+                            pendingRebuildPlayWhenReady = shouldPlay
+                            retryToken += 1
+                        } else {
+                            exoPlayer.seekTo(savedPos)
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = shouldPlay
+                        }
+                    }
+                    return
+                }
                 isBuffering = false
                 isLoadingSource = false
-                loadError = error.localizedMessage ?: "Unable to play video"
+                loadError = decision.userMessage
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            retryJob?.cancel()
             exoPlayer.removeListener(listener)
-            frameExtractor.clear()
             onUpdatePlaybackPosition(currentItemState.id, exoPlayer.currentPosition.coerceAtLeast(0L))
             exoPlayer.release()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            retryJob?.cancel()
+            frameExtractor.clear()
         }
     }
 
@@ -429,12 +575,15 @@ fun TeleVaultVideoPlayer(
     fun buildMediaItemFor(
         item: MediaItemEntity,
         uri: Uri,
-        externalSubtitleUri: String?
+        externalSubtitleUri: String?,
+        resolvedMimeType: String?
     ): MediaItem {
         val builder = MediaItem.Builder()
             .setMediaId(item.id)
             .setUri(uri)
-            .setMimeType(item.mimeType.ifBlank { "video/mp4" })
+        if (!resolvedMimeType.isNullOrBlank()) {
+            builder.setMimeType(resolvedMimeType)
+        }
         if (!externalSubtitleUri.isNullOrBlank()) {
             val subUri = Uri.parse(externalSubtitleUri)
             val subConfig = MediaItem.SubtitleConfiguration.Builder(subUri)
@@ -447,7 +596,7 @@ fun TeleVaultVideoPlayer(
         return builder.build()
     }
 
-    LaunchedEffect(currentItem.id) {
+    LaunchedEffect(currentItem.id, retryToken, exoPlayer) {
         isLoadingSource = true
         isBuffering = true
         loadError = null
@@ -491,28 +640,39 @@ fun TeleVaultVideoPlayer(
         }
 
         if (resolvedUri == null && !currentItem.cloudInternalId.isNullOrBlank()) {
-            when (val target = onPrepareVideoStreamTarget(currentItem.cloudInternalId)) {
-                is VideoPlayTarget.LocalFile -> {
-                    localFile = target.file
-                    resolvedUri = Uri.fromFile(target.file)
-                    cloudStreaming = false
+            val refreshedOverride = forcedRefreshFileId
+            forcedRefreshFileId = null
+            if (refreshedOverride != null && refreshedOverride > 0) {
+                resolvedUri = TdLibVideoDataSource.buildCloudStreamUri(
+                    fileId = refreshedOverride,
+                    internalId = currentItem.cloudInternalId,
+                    fileSize = currentItem.size
+                )
+                cloudStreaming = true
+            } else {
+                when (val target = onPrepareVideoStreamTarget(currentItem.cloudInternalId)) {
+                    is VideoPlayTarget.LocalFile -> {
+                        localFile = target.file
+                        resolvedUri = Uri.fromFile(target.file)
+                        cloudStreaming = false
+                    }
+                    is VideoPlayTarget.CloudStream -> {
+                        resolvedUri = TdLibVideoDataSource.buildCloudStreamUri(
+                            fileId = target.fileId,
+                            internalId = currentItem.cloudInternalId,
+                            fileSize = target.fileSize
+                        )
+                        cloudStreaming = true
+                    }
+                    null -> Unit
                 }
-                is VideoPlayTarget.CloudStream -> {
-                    resolvedUri = TdLibVideoDataSource.buildCloudStreamUri(
-                        fileId = target.fileId,
-                        internalId = currentItem.cloudInternalId,
-                        fileSize = target.fileSize
-                    )
-                    cloudStreaming = true
-                }
-                null -> Unit
             }
         }
 
         if (resolvedUri == null) {
             isLoadingSource = false
             isBuffering = false
-            loadError = "Video source is unavailable"
+            loadError = "Video source is unavailable. Tap Retry to try again."
             return@LaunchedEffect
         }
 
@@ -520,13 +680,29 @@ fun TeleVaultVideoPlayer(
         isCloudStream = cloudStreaming
         activeLocalFile = localFile
         activeContentUri = contentUri
+        exoPlayer.setWakeMode(if (cloudStreaming) C.WAKE_MODE_NETWORK else C.WAKE_MODE_LOCAL)
 
-        val resumePos = currentItem.playbackPositionMs.coerceAtLeast(0L)
+        val resolvedMime = VideoPlayerMath.resolveVideoMimeType(
+            mimeTypeHint = currentItem.mimeType,
+            fileName = currentItem.displayName,
+            uriString = resolvedUri.toString()
+        ) ?: if (!cloudStreaming) {
+            withContext(Dispatchers.IO) {
+                TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, resolvedUri)
+            }
+        } else {
+            null
+        }
+
+        val resumePos = pendingRebuildSeekPos ?: currentItem.playbackPositionMs.coerceAtLeast(0L)
+        val shouldPlay = pendingRebuildPlayWhenReady ?: true
+        pendingRebuildSeekPos = null
+        pendingRebuildPlayWhenReady = null
         positionMs = resumePos
-        val mediaItem = buildMediaItemFor(currentItem, resolvedUri, currentItem.subtitleUri)
+        val mediaItem = buildMediaItemFor(currentItem, resolvedUri, currentItem.subtitleUri, resolvedMime)
         exoPlayer.setMediaItem(mediaItem, resumePos)
         exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        exoPlayer.playWhenReady = shouldPlay
     }
 
     // Poll playback position (250ms) and persist to Room every 5s while playing
@@ -555,7 +731,7 @@ fun TeleVaultVideoPlayer(
             val nextSec = autoplayCountdownSec - 1
             if (nextSec <= 0 && currentIndex < safeVideos.lastIndex) {
                 onUpdatePlaybackPosition(currentItem.id, 0L)
-                currentIndex += 1
+                safeVideos.getOrNull(currentIndex + 1)?.let { currentMediaId = it.id }
             } else {
                 autoplayCountdownSec = nextSec
             }
@@ -696,7 +872,12 @@ fun TeleVaultVideoPlayer(
             val wasPlaying = exoPlayer.isPlaying
             val stream = activeStreamUri
             if (stream != null) {
-                val updated = buildMediaItemFor(currentItem, stream, uriStr)
+                val resolvedMime = VideoPlayerMath.resolveVideoMimeType(
+                    mimeTypeHint = currentItem.mimeType,
+                    fileName = currentItem.displayName,
+                    uriString = stream.toString()
+                )
+                val updated = buildMediaItemFor(currentItem, stream, uriStr, resolvedMime)
                 exoPlayer.setMediaItem(updated, resumeAt)
                 exoPlayer.prepare()
                 if (wasPlaying) exoPlayer.play()
@@ -757,19 +938,15 @@ fun TeleVaultVideoPlayer(
             }
             shareProgressItem = null
             result.onSuccess { payload ->
-                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = payload.mimeType
-                    putExtra(Intent.EXTRA_STREAM, payload.contentUri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                val chooser = Intent.createChooser(sendIntent, "Share ${item.displayName}").apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(chooser)
-                if (payload.tempCacheFile != null) {
-                    delay(90_000L)
-                    onCleanupShareTemp(payload.tempCacheFile)
-                }
+                val chooser = ShareSheetHelper.buildSendChooserIntent(
+                    uris = listOf(payload.contentUri),
+                    mimeType = payload.mimeType,
+                    title = "Share ${item.displayName}",
+                    contentResolver = context.contentResolver
+                )
+                runCatching { context.startActivity(chooser) }
+                    .onFailure { onNotifyUser("No app available to share this video") }
+                onCleanupShareTemp(payload.tempCacheFile)
             }.onFailure { err ->
                 if (err !is CancellationException) {
                     onNotifyUser(err.localizedMessage ?: "Failed to prepare video for sharing")
@@ -811,7 +988,9 @@ fun TeleVaultVideoPlayer(
                             } else if (safeVideos.size <= 1) {
                                 onBack()
                             } else {
-                                currentIndex = (currentIndex).coerceIn(0, (safeVideos.size - 2).coerceAtLeast(0))
+                                val remaining = safeVideos.filter { it.id != item.id }
+                                val nextIdx = currentIndex.coerceIn(0, (remaining.size - 1).coerceAtLeast(0))
+                                remaining.getOrNull(nextIdx)?.let { currentMediaId = it.id }
                             }
                         }
                         .onFailure { onNotifyUser(it.localizedMessage ?: "Delete failed") }
@@ -1099,8 +1278,11 @@ fun TeleVaultVideoPlayer(
                         NeuPillButton(
                             onClick = {
                                 loadError = null
-                                exoPlayer.prepare()
-                                exoPlayer.play()
+                                retryAttempt = 0
+                                retryJob?.cancel()
+                                pendingRebuildSeekPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                pendingRebuildPlayWhenReady = true
+                                retryToken += 1
                             },
                             isAccent = true
                         ) {
@@ -1263,7 +1445,7 @@ fun TeleVaultVideoPlayer(
                         onPrevious = {
                             if (currentIndex > 0) {
                                 onUpdatePlaybackPosition(currentItem.id, exoPlayer.currentPosition.coerceAtLeast(0L))
-                                currentIndex -= 1
+                                safeVideos.getOrNull(currentIndex - 1)?.let { currentMediaId = it.id }
                             }
                             chromeInteractionTick++
                         },
@@ -1290,7 +1472,7 @@ fun TeleVaultVideoPlayer(
                         onNext = {
                             if (currentIndex < safeVideos.lastIndex) {
                                 onUpdatePlaybackPosition(currentItem.id, exoPlayer.currentPosition.coerceAtLeast(0L))
-                                currentIndex += 1
+                                safeVideos.getOrNull(currentIndex + 1)?.let { currentMediaId = it.id }
                             }
                             chromeInteractionTick++
                         },

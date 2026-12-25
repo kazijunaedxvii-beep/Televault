@@ -92,6 +92,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -100,6 +101,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -123,11 +125,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import java.io.File
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -281,7 +286,12 @@ fun GooglePhotosGalleryScreen(
     var activeSubTab by rememberSaveable(initialSubTab) { mutableStateOf(initialSubTab) }
     var activeBackupFilter by rememberSaveable { mutableStateOf(GalleryBackupFilter.ALL) }
     var selectedBucketFilter by rememberSaveable { mutableStateOf<String?>(null) }
-    val selectedKeysState = remember { mutableStateOf(setOf<String>()) }
+    val selectedKeysState = rememberSaveable(
+        saver = Saver<MutableState<Set<String>>, ArrayList<String>>(
+            save = { ArrayList(it.value) },
+            restore = { mutableStateOf(it.toSet()) }
+        )
+    ) { mutableStateOf(setOf()) }
     var selectedKeys by selectedKeysState
     var showLegacyDeleteDialog by remember { mutableStateOf(false) }
     var showBackedUpScopeDialog by remember { mutableStateOf(false) }
@@ -590,9 +600,9 @@ fun GooglePhotosGalleryScreen(
         else -> filteredTimelineItems
     }
 
-    val itemsByKey = remember(resolvedAllItems, selectionMode) {
+    val itemsByKey = remember(visibleGalleryItems, selectionMode) {
         if (!selectionMode) emptyMap()
-        else resolvedAllItems.associateBy { it.stableKey }
+        else visibleGalleryItems.associateBy { it.stableKey }
     }
 
     val selectedItems = remember(selectedKeys, itemsByKey) {
@@ -600,10 +610,11 @@ fun GooglePhotosGalleryScreen(
         else selectedKeys.mapNotNull { itemsByKey[it] }
     }
 
-    // Clear keys that are no longer present (e.g., deleted or synced out)
-    LaunchedEffect(resolvedAllItems, selectionMode) {
-        if (selectionMode && selectedKeys.isNotEmpty()) {
-            val presentKeys = resolvedAllItems.mapTo(HashSet(resolvedAllItems.size)) { it.stableKey }
+    // Clear keys that are no longer visible (e.g., deleted or filtered out).
+    // Guard against resolvedAllItems being empty during initial restore before MediaStore loads.
+    LaunchedEffect(resolvedAllItems, visibleGalleryItems, selectionMode) {
+        if (selectionMode && selectedKeys.isNotEmpty() && resolvedAllItems.isNotEmpty()) {
+            val presentKeys = visibleGalleryItems.mapTo(HashSet(visibleGalleryItems.size)) { it.stableKey }
             val stillPresent = selectedKeys.filterTo(mutableSetOf()) { it in presentKeys }
             if (stillPresent.size != selectedKeys.size) {
                 selectedKeys = stillPresent
@@ -999,7 +1010,12 @@ fun GooglePhotosGalleryScreen(
                     allCount = resolvedAllItems.size,
                     backedUpCount = backedUpCount,
                     notBackedUpCount = (resolvedAllItems.size - backedUpCount).coerceAtLeast(0),
-                    onSelectFilter = { activeBackupFilter = it },
+                    onSelectFilter = { filter ->
+                        if (filter != activeBackupFilter) {
+                            selectedKeys = emptySet()
+                            activeBackupFilter = filter
+                        }
+                    },
                     modifier = Modifier
                         .teleVaultEnter(
                             entranceKey = "photos_filter_bar",
@@ -1149,10 +1165,15 @@ fun GooglePhotosGalleryScreen(
         }
 
         if (selectionMode) {
-            val allVisibleSelected = remember(visibleGalleryItems, selectedKeys) {
-                visibleGalleryItems.isNotEmpty() &&
-                    visibleGalleryItems.all { it.stableKey in selectedKeys }
+            val selectedSummary = remember(visibleGalleryItems, selectedKeys) {
+                MultiSelectLogic.computeSummary(
+                    visibleItems = visibleGalleryItems,
+                    selectedIds = selectedKeys,
+                    idOf = { it.stableKey },
+                    sizeOf = { it.sizeBytes }
+                )
             }
+            val allVisibleSelected = selectedSummary.allSelected
             val unbackedLocalUris = remember(selectedItems) {
                 selectedItems.mapNotNull { item ->
                     if (!item.isBackedUp) item.deviceItem?.contentUri() else null
@@ -1163,6 +1184,7 @@ fun GooglePhotosGalleryScreen(
             }
             GallerySelectionBottomBar(
                 selectedCount = selectedKeys.size,
+                selectedBytes = selectedSummary.totalBytes,
                 allSelected = allVisibleSelected,
                 hasDownloadableSelection = hasDownloadableCloudSelection,
                 hasUnbackedSelection = unbackedLocalUris.isNotEmpty(),
@@ -1183,10 +1205,10 @@ fun GooglePhotosGalleryScreen(
                 onUploadSelected = {
                     if (unbackedLocalUris.isNotEmpty()) {
                         onUploadSelectedUris(unbackedLocalUris)
+                        selectedKeys = emptySet()
                     } else {
                         onNotifyUser("Selected items are already backed up to TeleVault")
                     }
-                    selectedKeys = emptySet()
                 },
                 onShareSelected = {
                     if (selectedItems.isNotEmpty()) {
@@ -1664,6 +1686,7 @@ private fun GooglePhotosTopHeader(
 @Composable
 private fun GallerySelectionBottomBar(
     selectedCount: Int,
+    selectedBytes: Long,
     allSelected: Boolean,
     hasDownloadableSelection: Boolean,
     hasUnbackedSelection: Boolean,
@@ -1704,16 +1727,28 @@ private fun GallerySelectionBottomBar(
                         modifier = Modifier.size(20.dp)
                     )
                 }
-                Text(
-                    text = "$selectedCount selected",
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = colors.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "$selectedCount selected",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (selectedBytes > 0L) {
+                        Text(
+                            text = HashUtils.formatBytes(selectedBytes),
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 11.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 androidx.compose.material3.IconButton(
                     onClick = onToggleSelectAll,
                     modifier = Modifier
@@ -2348,6 +2383,7 @@ private fun GalleryMonthDividerRow(
                     .clip(RoundedCornerShape(16.dp))
                     .clickable(onClick = onToggleSection)
                     .padding(horizontal = 4.dp)
+                    .testTag("gallery_month_select_$label")
             ) {
                 Icon(
                     imageVector = if (allSelected) Icons.Default.CheckCircle else Icons.Outlined.Circle,
@@ -2509,6 +2545,7 @@ private fun UnifiedGallerySquareTileContent(
 ) {
     val colors = TeleVaultTheme.colors
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
 
     val dev = item.deviceItem
     val cloud = item.cloudFile
@@ -2645,9 +2682,17 @@ private fun UnifiedGallerySquareTileContent(
             .fillMaxWidth()
             .aspectRatio(1f)
             .background(tileContainerBg)
+            .semantics {
+                if (selectionMode) {
+                    selected = isSelected
+                }
+            }
             .combinedClickable(
                 onClick = { onItemClick(item) },
-                onLongClick = { onItemLongClick(item) }
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onItemLongClick(item)
+                }
             )
             .testTag("gallery_tile_${item.stableKey}")
     ) {

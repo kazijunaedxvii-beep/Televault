@@ -362,8 +362,8 @@ class TransferManager @Inject constructor(
     fun cleanupShareTempFile(tempFile: File?) {
         if (tempFile == null) return
         scope.launch {
-            // Give target app a short window to read via FileProvider before cleanup
-            kotlinx.coroutines.delay(45_000L)
+            // Give target app ample time to read via FileProvider before cleanup
+            kotlinx.coroutines.delay(120_000L)
             runCatching { if (tempFile.exists()) tempFile.delete() }
         }
     }

@@ -560,15 +560,20 @@ class CloudDuplicateFinderTest {
             }
         }
 
-        // Exact & Similar tabs, media filter chips, Wi-Fi switch, and selection bar
+        // Exact & Similar tabs, media filter dropdown, Wi-Fi checkbox, and selection bar
         composeTestRule.onNodeWithTag("tab_exact_duplicates").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tab_similar_duplicates").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("wifi_only_scan_switch").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("duplicate_selection_bar").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("duplicate_media_filters").performClick()
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("filter_photos").assertIsDisplayed()
         composeTestRule.onNodeWithTag("filter_videos").assertIsDisplayed()
         composeTestRule.onNodeWithTag("filter_audio").assertIsDisplayed()
         composeTestRule.onNodeWithTag("filter_documents").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("wifi_only_scan_switch").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("duplicate_selection_bar").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("filter_all").performClick()
+        composeTestRule.waitForIdle()
 
         // Open delete confirmation dialog and verify count & confirm action
         composeTestRule.onNodeWithTag("delete_cloud_duplicates_button").performClick()

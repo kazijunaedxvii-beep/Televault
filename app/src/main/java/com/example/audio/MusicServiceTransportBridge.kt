@@ -27,5 +27,8 @@ class MusicServiceTransportBridge @Inject constructor() {
 
     @Volatile
     var onWakeModeChanged: ((isNetworkStream: Boolean) -> Unit)? = null
+
+    @Volatile
+    var audioCacheLimitBytes: Long = 128L * 1024L * 1024L
 }
 

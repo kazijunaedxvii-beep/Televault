@@ -16,8 +16,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,10 +27,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -1054,6 +1061,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                             onOpenCloudTarget = viewModel::openFileFromTelegramCloud,
                                             onPrepareVideoStreamTarget = viewModel::prepareVideoStreamTarget,
                                             onCreateTdLibStreamFactory = viewModel::createTdLibStreamFactory,
+                                            onRefreshTdLibFileId = viewModel::refreshLiveTdLibFileId,
                                             onOpenCloudPdfProxy = viewModel::openCloudPdfProxy,
                                             onReleaseTempViewCache = { id -> viewModel.releaseTemporaryViewCache(id) },
                                             onReleaseCloudViewCache = viewModel::releaseTemporaryViewCache,
@@ -1111,6 +1119,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         onOpenCloudTarget = viewModel::openFileFromTelegramCloud,
                                         onPrepareVideoStreamTarget = viewModel::prepareVideoStreamTarget,
                                         onCreateTdLibStreamFactory = viewModel::createTdLibStreamFactory,
+                                        onRefreshTdLibFileId = viewModel::refreshLiveTdLibFileId,
                                         onOpenCloudPdfProxy = viewModel::openCloudPdfProxy,
                                         onReleaseTempViewCache = { id -> viewModel.releaseTemporaryViewCache(id) },
                                         onReleaseCloudViewCache = viewModel::releaseTemporaryViewCache,
@@ -1619,6 +1628,48 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                     onSubmitCode = viewModel::submitVerificationCode,
                     onResendCode = viewModel::resendCode,
                     onSubmitPassword = viewModel::submitTwoFactorPassword
+                )
+            }
+        }
+
+        val sharedImportProgress by viewModel.sharedImportProgress.collectAsStateWithLifecycle()
+        if (sharedImportProgress.isImporting) {
+            val colors = TeleVaultTheme.colors
+            val total = sharedImportProgress.total.coerceAtLeast(1)
+            val label = buildString {
+                append("Importing ${sharedImportProgress.completed.coerceAtMost(total)} / $total")
+                if (sharedImportProgress.currentFileName.isNotBlank()) {
+                    append(" • ${sharedImportProgress.currentFileName}")
+                }
+            }
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surface)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("shared_import_progress_banner")
+            ) {
+                Text(
+                    text = label,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontSize = 12.5.sp,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LinearProgressIndicator(
+                    progress = { (sharedImportProgress.completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                    color = colors.accent,
+                    trackColor = colors.accent.copy(alpha = 0.2f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
                 )
             }
         }

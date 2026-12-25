@@ -3,10 +3,12 @@ package com.example
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
@@ -519,7 +521,6 @@ class CloudDuplicateEngineScaleAndSafetyTest {
             }
         }
 
-        composeTestRule.onNodeWithTag("cloud_duplicate_summary_dashboard").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tab_exact_duplicates").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tab_high_confidence_duplicates").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tab_similar_duplicates").assertIsDisplayed()
@@ -539,6 +540,11 @@ class CloudDuplicateEngineScaleAndSafetyTest {
         composeTestRule.onNodeWithTag("tab_high_confidence_duplicates").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("High-confidence visual matches are never auto-selected.", substring = true).assertIsDisplayed()
+
+        // Summary dashboard sits below main content card
+        composeTestRule.onNodeWithTag("cloud_duplicates_list")
+            .performScrollToNode(hasTestTag("cloud_duplicate_summary_dashboard"))
+        composeTestRule.onNodeWithTag("cloud_duplicate_summary_dashboard").assertIsDisplayed()
     }
 
     private fun buildRepo(context: Context, db: CloudDatabase, gateway: TdLibGateway) = StorageRepository(

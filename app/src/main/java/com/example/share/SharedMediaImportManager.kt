@@ -1,5 +1,7 @@
 package com.example.share
 
+import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -126,7 +128,8 @@ class SharedMediaImportManager @Inject constructor(
         try {
             uris.forEachIndexed { index, uri ->
                 var tempPartFile: File? = null
-                val uploadId = UUID.randomUUID().toString()
+                val uploadId = "share_${UUID.randomUUID()}"
+                val internalId = uploadId
                 val transferId = "up_$uploadId"
                 val now = System.currentTimeMillis()
                 var registeredTransferName = "shared_${now}_${index + 1}"
@@ -186,7 +189,6 @@ class SharedMediaImportManager @Inject constructor(
                         currentFileName = sanitizedName
                     )
 
-                    val internalId = "share_${UUID.randomUUID()}"
                     val partFile = File(sharedImportsDir, "${internalId}.part").also { tempPartFile = it }
 
                     val copyResult = context.contentResolver.openInputStream(uri)?.use { input ->
@@ -458,6 +460,8 @@ class SharedMediaImportManager @Inject constructor(
             if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
                 intent.action = Intent.ACTION_MAIN
                 intent.removeExtra(Intent.EXTRA_STREAM)
+                intent.removeExtra(Intent.EXTRA_TEXT)
+                intent.removeExtra(Intent.EXTRA_SUBJECT)
                 intent.clipData = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     intent.identifier = null
@@ -466,3 +470,97 @@ class SharedMediaImportManager @Inject constructor(
         }
     }
 }
+
+/**
+ * Shared outgoing Android Share Sheet / Open-with intent builder.
+ * Attaches ClipData and FLAG_GRANT_READ_URI_PERMISSION on both the inner intent
+ * and the chooser wrapper so Android 10–15 previews render reliably and target apps
+ * never hit SecurityException / "Unable to attach file" on single or multi-file shares.
+ */
+object ShareSheetHelper {
+
+    fun resolveCommonMimeType(mimeTypes: List<String>, fallback: String = "*/*"): String {
+        val cleaned = mimeTypes
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() && it != "*/*" && it != "application/octet-stream" }
+            .distinct()
+        if (cleaned.isEmpty()) return fallback
+        if (cleaned.size == 1) return cleaned.first()
+        val topLevels = cleaned.map { it.substringBefore('/') }.distinct()
+        return if (topLevels.size == 1 && topLevels.first() in setOf("image", "video", "audio", "text")) {
+            "${topLevels.first()}/*"
+        } else {
+            "*/*"
+        }
+    }
+
+    fun buildSendChooserIntent(
+        uris: List<Uri>,
+        mimeType: String,
+        title: String,
+        contentResolver: ContentResolver? = null
+    ): Intent {
+        val resolvedMime = mimeType.ifBlank { "*/*" }
+        val clip = buildClipData(uris, title, contentResolver)
+        val inner = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = resolvedMime
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                if (clip != null) clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = resolvedMime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                if (clip != null) clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        return Intent.createChooser(inner, title).apply {
+            if (clip != null) clipData = clip
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun buildViewChooserIntent(
+        uri: Uri,
+        mimeType: String,
+        title: String,
+        contentResolver: ContentResolver? = null
+    ): Intent {
+        val resolvedMime = mimeType.ifBlank { "*/*" }
+        val clip = buildClipData(listOf(uri), title, contentResolver)
+        val inner = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            if (clip != null) clipData = clip
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(inner, title).apply {
+            if (clip != null) clipData = clip
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    private fun buildClipData(
+        uris: List<Uri>,
+        label: String,
+        contentResolver: ContentResolver?
+    ): ClipData? {
+        if (uris.isEmpty()) return null
+        val first = uris.first()
+        val clip = if (contentResolver != null) {
+            runCatching { ClipData.newUri(contentResolver, label, first) }
+                .getOrElse { ClipData.newRawUri(label, first) }
+        } else {
+            ClipData.newRawUri(label, first)
+        }
+        for (i in 1 until uris.size) {
+            clip.addItem(ClipData.Item(uris[i]))
+        }
+        return clip
+    }
+}
+

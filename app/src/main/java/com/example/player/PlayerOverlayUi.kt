@@ -52,12 +52,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,6 +71,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.viewer.TeleVaultVideoSeekBar
 import com.example.viewer.VideoDetailedMetadata
 import com.example.viewer.VideoPlayerMath
 
@@ -89,9 +87,9 @@ object PlayerDarkColors {
     val IconMuted = Color(0xB3FFFFFF)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xCCFFFFFF)
-    val AccentOrange = Color(0xFFFF7A00)
-    val BufferedTrack = Color(0x66FFFFFF)
-    val InactiveTrack = Color(0x38FFFFFF)
+    val AccentOrange = Color(0xFFFF8A00)
+    val BufferedTrack = Color(0xFF8E8E93)
+    val InactiveTrack = Color(0xFF3E3E40)
     val ChipSurface = Color(0x99141414)
     val MenuSurface = Color(0xEE18181A)
     val ErrorRed = Color(0xFFFF6B6B)
@@ -155,8 +153,6 @@ fun VideoPlayerOverlay(
     }
 
     var speedMenuExpanded by remember { mutableStateOf(false) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
@@ -521,93 +517,17 @@ fun VideoPlayerOverlay(
                         .displayCutoutPadding()
                         .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 12.dp)
                 ) {
-                    val safeDuration = durationMs.coerceAtLeast(1L)
-                    val displayPosMs = if (isScrubbing) {
-                        (scrubFraction * safeDuration).toLong()
-                    } else {
-                        positionMs.coerceIn(0L, safeDuration)
-                    }
-                    val sliderValue = if (isScrubbing) {
-                        scrubFraction
-                    } else {
-                        (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-                    }
-                    val bufferedFraction = (bufferedPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                    TeleVaultVideoSeekBar(
+                        positionMs = positionMs,
+                        bufferedPositionMs = bufferedPositionMs,
+                        durationMs = durationMs,
+                        onScrubCommit = onSeekToMs,
+                        seekBarTestTag = "player_seek_bar",
+                        currentTimeTestTag = "player_current_time",
+                        remainingTimeTestTag = "player_total_duration"
+                    )
 
-                    // Time labels
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp)
-                    ) {
-                        Text(
-                            text = VideoPlayerMath.formatTimestamp(displayPosMs),
-                            color = PlayerDarkColors.TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.testTag("player_current_time")
-                        )
-                        Text(
-                            text = VideoPlayerMath.formatTimestamp(durationMs),
-                            color = PlayerDarkColors.TextSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.testTag("player_total_duration")
-                        )
-                    }
-
-                    // Orange seek bar with buffered indicator overlay
-                    Box(
-                        contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(PlayerDarkColors.InactiveTrack)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(bufferedFraction)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(PlayerDarkColors.BufferedTrack)
-                            )
-                        }
-                        Slider(
-                            value = sliderValue,
-                            onValueChange = { fraction ->
-                                isScrubbing = true
-                                scrubFraction = fraction
-                            },
-                            onValueChangeFinished = {
-                                val target = (scrubFraction * safeDuration).toLong()
-                                onSeekToMs(target)
-                                isScrubbing = false
-                            },
-                            enabled = durationMs > 0L,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PlayerDarkColors.AccentOrange,
-                                activeTrackColor = PlayerDarkColors.AccentOrange,
-                                inactiveTrackColor = Color.Transparent,
-                                disabledThumbColor = PlayerDarkColors.IconMuted,
-                                disabledActiveTrackColor = PlayerDarkColors.InactiveTrack,
-                                disabledInactiveTrackColor = Color.Transparent
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("player_seek_bar")
-                        )
-                    }
-
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(6.dp))
 
                     // Bottom control row: Aspect Ratio, Speed (0.25x-2x), Loop, PiP, Rotate
                     Row(

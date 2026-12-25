@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -79,6 +80,7 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -88,13 +90,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -637,213 +648,375 @@ fun VideoPlayerBottomBar(
     onToggleFullscreenRotate: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val palette = TeleVaultTheme.colors
-    var isDraggingBar by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-
-    val safeDuration = durationMs.coerceAtLeast(1L)
-    val playedFraction = if (isDraggingBar) {
-        dragFraction
-    } else {
-        (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-    }
-    val bufferedFraction = (bufferedPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-    val displayPosMs = if (isDraggingBar) (dragFraction * safeDuration).toLong() else positionMs
-
     Column(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
         modifier = modifier
             .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color(0x99000000),
+                        Color(0xE6000000)
+                    )
+                )
+            )
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 10.dp)
     ) {
-        GlassSurface(
-            shape = RoundedCornerShape(TeleVaultTheme.Radii.Card),
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 680.dp)
                 .align(Alignment.CenterHorizontally)
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
+            TeleVaultVideoSeekBar(
+                positionMs = positionMs,
+                bufferedPositionMs = bufferedPositionMs,
+                durationMs = durationMs,
+                scrubPreviewBitmap = scrubPreviewBitmap,
+                onScrubStart = onScrubStart,
+                onScrubPreviewPosition = onScrubPreviewPosition,
+                onScrubCommit = onScrubCommit,
+                seekBarTestTag = "video_seek_bar",
+                currentTimeTestTag = "video_current_time",
+                remainingTimeTestTag = "video_remaining_time"
+            )
+
+            // Utility action row below the seek bar & timestamps
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                // Seek preview tooltip above bar when dragging
-                if (isDraggingBar) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.align(Alignment.CenterHorizontally)
-                    ) {
-                        if (scrubPreviewBitmap != null) {
-                            Image(
-                                bitmap = scrubPreviewBitmap.asImageBitmap(),
-                                contentDescription = "Frame preview",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(width = 92.dp, height = 54.dp)
-                                    .clip(RoundedCornerShape(TeleVaultTheme.Radii.Thumbnail))
-                            )
-                        }
-                        Text(
-                            text = "${VideoPlayerMath.formatTimestamp(displayPosMs)} / ${VideoPlayerMath.formatTimestamp(durationMs)}",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = palette.textPrimary
-                        )
-                    }
-                }
-
-                // 3-layer interactive Seekbar (dim track -> buffered -> played accent)
-                BoxWithConstraints(
-                    contentAlignment = Alignment.CenterStart,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("video_seek_bar")
-                        .pointerInput(durationMs) {
-                            detectTapGestures { offset ->
-                                if (durationMs <= 0L) return@detectTapGestures
-                                val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                val target = (frac * durationMs).toLong()
-                                onScrubCommit(target)
-                            }
-                        }
-                        .pointerInput(durationMs) {
-                            detectHorizontalDragGestures(
-                                onDragStart = { offset ->
-                                    if (durationMs <= 0L) return@detectHorizontalDragGestures
-                                    isDraggingBar = true
-                                    onScrubStart()
-                                    val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                    dragFraction = frac
-                                    onScrubPreviewPosition((frac * durationMs).toLong())
-                                },
-                                onHorizontalDrag = { change, _ ->
-                                    if (durationMs <= 0L) return@detectHorizontalDragGestures
-                                    change.consume()
-                                    val frac = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                    dragFraction = frac
-                                    onScrubPreviewPosition((frac * durationMs).toLong())
-                                },
-                                onDragEnd = {
-                                    if (isDraggingBar) {
-                                        isDraggingBar = false
-                                        onScrubCommit((dragFraction * durationMs).toLong())
-                                    }
-                                },
-                                onDragCancel = {
-                                    isDraggingBar = false
-                                }
-                            )
-                        }
-                ) {
-                    val trackColor = palette.textPrimary.copy(alpha = 0.22f)
-                    val bufferColor = palette.accent.copy(alpha = 0.42f)
-                    val playedColor = palette.accent
-                    val thumbColor = palette.onAccent
-
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val barH = 4.dp.toPx()
-                        val cy = size.height / 2f
-                        val topY = cy - barH / 2f
-                        val radius = CornerRadius(barH / 2f, barH / 2f)
-
-                        // Background track
-                        drawRoundRect(
-                            color = trackColor,
-                            topLeft = Offset(0f, topY),
-                            size = Size(size.width, barH),
-                            cornerRadius = radius
-                        )
-                        // Buffered layer
-                        if (bufferedFraction > 0f) {
-                            drawRoundRect(
-                                color = bufferColor,
-                                topLeft = Offset(0f, topY),
-                                size = Size(size.width * bufferedFraction, barH),
-                                cornerRadius = radius
-                            )
-                        }
-                        // Played accent layer
-                        val playedWidth = size.width * playedFraction
-                        if (playedWidth > 0f) {
-                            drawRoundRect(
-                                color = playedColor,
-                                topLeft = Offset(0f, topY),
-                                size = Size(playedWidth, barH),
-                                cornerRadius = radius
-                            )
-                        }
-                        // Thumb circle
-                        val thumbR = if (isDraggingBar) 9.dp.toPx() else 7.dp.toPx()
-                        drawCircle(
-                            color = playedColor,
-                            radius = thumbR,
-                            center = Offset(playedWidth.coerceIn(thumbR, size.width - thumbR), cy)
-                        )
-                        drawCircle(
-                            color = thumbColor,
-                            radius = thumbR * 0.45f,
-                            center = Offset(playedWidth.coerceIn(thumbR, size.width - thumbR), cy)
-                        )
-                    }
-                }
-
-                // Bottom row: time readout + Lock, Loop, PiP, Rotate
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Text(
-                        text = "${VideoPlayerMath.formatTimestamp(displayPosMs)} / ${VideoPlayerMath.formatTimestamp(durationMs)}",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        color = palette.textPrimary
+                    BottomUtilityIcon(
+                        icon = if (isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                        label = "Lock",
+                        isActive = isLocked,
+                        onClick = onToggleLock,
+                        testTag = "video_lock_button"
                     )
+                    BottomUtilityIcon(
+                        icon = if (isLooping) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                        label = "Loop",
+                        isActive = isLooping,
+                        onClick = onToggleLoop,
+                        testTag = "video_loop_button"
+                    )
+                    if (showPipButton) {
+                        BottomUtilityIcon(
+                            icon = Icons.Default.PictureInPictureAlt,
+                            label = "PiP",
+                            isActive = false,
+                            onClick = onEnterPip,
+                            testTag = "video_pip_button"
+                        )
+                    }
+                    BottomUtilityIcon(
+                        icon = Icons.Default.ScreenRotation,
+                        label = if (isLandscapeLocked) "Portrait" else "Rotate",
+                        isActive = isLandscapeLocked,
+                        onClick = onToggleFullscreenRotate,
+                        testTag = "video_rotate_button"
+                    )
+                }
+            }
+        }
+    }
+}
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+/**
+ * Exact shared video seek bar matching the visual target (`Main_2x_315dbb67.png`):
+ * - Floating white rounded pill tooltip above the thumb showing the scrub timestamp (plus optional frame preview).
+ * - Rounded 6.dp track: dark charcoal inactive -> medium grey buffered -> vibrant orange played.
+ * - Bright orange thumb with a soft translucent orange outer halo (expands while scrubbing).
+ * - Bottom row: elapsed time (white, left) and negative remaining time (muted grey, right) in tabular digits.
+ */
+@Composable
+fun TeleVaultVideoSeekBar(
+    positionMs: Long,
+    bufferedPositionMs: Long,
+    durationMs: Long,
+    modifier: Modifier = Modifier,
+    scrubPreviewBitmap: Bitmap? = null,
+    onScrubStart: () -> Unit = {},
+    onScrubPreviewPosition: (Long) -> Unit = {},
+    onScrubCommit: (Long) -> Unit,
+    seekBarTestTag: String = "video_seek_bar",
+    currentTimeTestTag: String = "player_current_time",
+    remainingTimeTestTag: String = "player_total_duration"
+) {
+    var isDraggingBar by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var barWidthPx by remember { mutableIntStateOf(0) }
+    var tooltipWidthPx by remember { mutableIntStateOf(0) }
+
+    val density = LocalDensity.current
+    val safeDuration = durationMs.coerceAtLeast(1L)
+    val hasValidDuration = durationMs > 0L
+    val playedFraction = if (isDraggingBar) {
+        dragFraction
+    } else if (hasValidDuration) {
+        (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val bufferedFraction = if (hasValidDuration) {
+        (bufferedPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val displayPosMs = if (isDraggingBar) {
+        (dragFraction * safeDuration).toLong()
+    } else {
+        positionMs.coerceIn(0L, safeDuration)
+    }
+
+    val haloScale by animateFloatAsState(
+        targetValue = if (isDraggingBar) 1.0f else 0.78f,
+        animationSpec = tween(durationMillis = 120),
+        label = "seekThumbHalo"
+    )
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isDraggingBar) 1.08f else 1.0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "seekThumbInner"
+    )
+
+    val playedColor = Color(0xFFFF8A00)
+    val thumbHaloColor = Color(0x4DFF8A00)
+    val bufferedColor = Color(0xFF8E8E93)
+    val inactiveTrackColor = Color(0xFF3E3E40)
+    val tooltipBgColor = Color(0xFFFFFFFF)
+    val tooltipTextColor = Color(0xFF0A0A0A)
+    val elapsedTextColor = Color(0xFFFFFFFF)
+    val remainingTextColor = Color(0xFF9E9E9E)
+
+    val trackInsetPx = with(density) { 10.dp.toPx() }
+    val usableWidthPx = (barWidthPx - trackInsetPx * 2f).coerceAtLeast(1f)
+    val thumbCenterPx = trackInsetPx + (usableWidthPx * playedFraction)
+    val tooltipGapPx = with(density) { 6.dp.toPx() }
+
+    fun fractionFromX(xPx: Float): Float {
+        if (barWidthPx <= 0) return 0f
+        return ((xPx - trackInsetPx) / usableWidthPx).coerceIn(0f, 1f)
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth()
+    ) {
+        // Floating tooltip area positioned directly above the thumb while scrubbing
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (scrubPreviewBitmap != null && isDraggingBar) 92.dp else 40.dp),
+            contentAlignment = Alignment.BottomStart
+        ) {
+            AnimatedVisibility(
+                visible = isDraggingBar && hasValidDuration,
+                enter = fadeIn(tween(100)),
+                exit = fadeOut(tween(140)),
+                modifier = Modifier.offset {
+                    val maxX = (barWidthPx - tooltipWidthPx).coerceAtLeast(0)
+                    val desiredX = (thumbCenterPx - (tooltipWidthPx / 2f)).roundToInt().coerceIn(0, maxX)
+                    IntOffset(x = desiredX, y = (-tooltipGapPx).roundToInt())
+                }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.onSizeChanged { sz ->
+                        if (sz.width > 0) tooltipWidthPx = sz.width
+                    }
+                ) {
+                    if (scrubPreviewBitmap != null) {
+                        Image(
+                            bitmap = scrubPreviewBitmap.asImageBitmap(),
+                            contentDescription = "Frame preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(width = 96.dp, height = 54.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(tooltipBgColor)
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        BottomUtilityIcon(
-                            icon = if (isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                            label = "Lock",
-                            isActive = isLocked,
-                            onClick = onToggleLock,
-                            testTag = "video_lock_button"
-                        )
-                        BottomUtilityIcon(
-                            icon = if (isLooping) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                            label = "Loop",
-                            isActive = isLooping,
-                            onClick = onToggleLoop,
-                            testTag = "video_loop_button"
-                        )
-                        if (showPipButton) {
-                            BottomUtilityIcon(
-                                icon = Icons.Default.PictureInPictureAlt,
-                                label = "PiP",
-                                isActive = false,
-                                onClick = onEnterPip,
-                                testTag = "video_pip_button"
-                            )
-                        }
-                        BottomUtilityIcon(
-                            icon = Icons.Default.ScreenRotation,
-                            label = if (isLandscapeLocked) "Portrait" else "Rotate",
-                            isActive = isLandscapeLocked,
-                            onClick = onToggleFullscreenRotate,
-                            testTag = "video_rotate_button"
+                        Text(
+                            text = VideoPlayerMath.formatTimestamp(displayPosMs),
+                            style = TextStyle(
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = tooltipTextColor,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            maxLines = 1
                         )
                     }
                 }
             }
+        }
+
+        // Interactive 3-layer seek bar (48.dp touch target)
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .onSizeChanged { sz ->
+                    if (sz.width > 0) barWidthPx = sz.width
+                }
+                .semantics {
+                    contentDescription = "Video progress"
+                    stateDescription = if (hasValidDuration) {
+                        "${VideoPlayerMath.formatTimestamp(displayPosMs)} of ${VideoPlayerMath.formatTimestamp(durationMs)}"
+                    } else {
+                        "Loading duration"
+                    }
+                    progressBarRangeInfo = ProgressBarRangeInfo(
+                        current = playedFraction,
+                        range = 0f..1f
+                    )
+                    setProgress(label = "Seek video") { targetFraction ->
+                        if (!hasValidDuration) return@setProgress false
+                        val clamped = targetFraction.coerceIn(0f, 1f)
+                        onScrubCommit((clamped * durationMs).toLong())
+                        true
+                    }
+                }
+                .testTag(seekBarTestTag)
+                .pointerInput(durationMs, barWidthPx) {
+                    detectTapGestures { offset ->
+                        if (!hasValidDuration) return@detectTapGestures
+                        val frac = fractionFromX(offset.x)
+                        onScrubCommit((frac * durationMs).toLong())
+                    }
+                }
+                .pointerInput(durationMs, barWidthPx) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            if (!hasValidDuration) return@detectHorizontalDragGestures
+                            isDraggingBar = true
+                            onScrubStart()
+                            val frac = fractionFromX(offset.x)
+                            dragFraction = frac
+                            onScrubPreviewPosition((frac * durationMs).toLong())
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            if (!hasValidDuration) return@detectHorizontalDragGestures
+                            change.consume()
+                            val frac = fractionFromX(change.position.x)
+                            dragFraction = frac
+                            onScrubPreviewPosition((frac * durationMs).toLong())
+                        },
+                        onDragEnd = {
+                            if (isDraggingBar) {
+                                val target = (dragFraction * durationMs).toLong()
+                                isDraggingBar = false
+                                onScrubCommit(target)
+                            }
+                        },
+                        onDragCancel = {
+                            isDraggingBar = false
+                        }
+                    )
+                }
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val barH = 6.dp.toPx()
+                val cy = size.height / 2f
+                val topY = cy - barH / 2f
+                val radius = CornerRadius(barH / 2f, barH / 2f)
+                val inset = 10.dp.toPx()
+                val usableW = (size.width - inset * 2f).coerceAtLeast(1f)
+
+                // Inactive dark charcoal track
+                drawRoundRect(
+                    color = inactiveTrackColor,
+                    topLeft = Offset(inset, topY),
+                    size = Size(usableW, barH),
+                    cornerRadius = radius
+                )
+                // Buffered medium-grey track
+                if (bufferedFraction > 0f) {
+                    drawRoundRect(
+                        color = bufferedColor,
+                        topLeft = Offset(inset, topY),
+                        size = Size(usableW * bufferedFraction, barH),
+                        cornerRadius = radius
+                    )
+                }
+                // Played vibrant orange track
+                val playedW = usableW * playedFraction
+                if (playedW > 0f) {
+                    drawRoundRect(
+                        color = playedColor,
+                        topLeft = Offset(inset, topY),
+                        size = Size(playedW, barH),
+                        cornerRadius = radius
+                    )
+                }
+                // Thumb halo + solid orange inner circle
+                val cx = (inset + playedW).coerceIn(inset, size.width - inset)
+                val haloR = 18.dp.toPx() * haloScale
+                val thumbR = 8.5.dp.toPx() * thumbScale
+                drawCircle(
+                    color = thumbHaloColor,
+                    radius = haloR,
+                    center = Offset(cx, cy)
+                )
+                drawCircle(
+                    color = if (hasValidDuration) playedColor else bufferedColor,
+                    radius = thumbR,
+                    center = Offset(cx, cy)
+                )
+            }
+        }
+
+        // Elapsed (left, white) and remaining (right, muted grey, leading minus)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp)
+        ) {
+            Text(
+                text = VideoPlayerMath.formatTimestamp(displayPosMs),
+                style = TextStyle(
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                    color = elapsedTextColor,
+                    fontFeatureSettings = "tnum"
+                ),
+                maxLines = 1,
+                modifier = Modifier.testTag(currentTimeTestTag)
+            )
+            Text(
+                text = if (hasValidDuration) {
+                    VideoPlayerMath.formatRemainingTimestamp(displayPosMs, durationMs)
+                } else {
+                    "-0:00"
+                },
+                style = TextStyle(
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                    color = remainingTextColor,
+                    fontFeatureSettings = "tnum"
+                ),
+                maxLines = 1,
+                modifier = Modifier.testTag(remainingTimeTestTag)
+            )
         }
     }
 }

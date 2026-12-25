@@ -49,6 +49,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -67,6 +68,7 @@ import com.example.database.PhotoAlbumEntity
 import com.example.gallery.UriRecoveryResult
 import com.example.gallery.ViewerImageCacheHelper
 import com.example.gallery.ViewerPaginationHelper
+import com.example.share.ShareSheetHelper
 import com.example.storage.DeleteMediaScope
 import com.example.storage.DownloadToGalleryOutcome
 import com.example.storage.EditedSaveMode
@@ -86,6 +88,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -186,17 +189,31 @@ fun TeleVaultPhotoViewer(
     }
     var hasAlignedInitialPage by remember(initialMediaId) { mutableStateOf(false) }
     var isProgrammaticScroll by remember(initialMediaId) { mutableStateOf(false) }
+    var lastAlignedIds by remember(initialMediaId) { mutableStateOf<List<String>>(emptyList()) }
 
     LaunchedEffect(pagerPhotos, initialMediaId) {
         if (pagerPhotos.isEmpty()) return@LaunchedEffect
+        val currentIds = pagerPhotos.map { it.id }
+        if (hasAlignedInitialPage && currentIds == lastAlignedIds) {
+            return@LaunchedEffect
+        }
         val desiredId = if (!hasAlignedInitialPage && initialMediaId.isNotBlank()) {
             initialMediaId
         } else {
             committedMediaId.ifBlank { initialMediaId }
         }
+        if (hasAlignedInitialPage && pagerState.isScrollInProgress) {
+            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+            val userSettledId = pagerPhotos.getOrNull(pagerState.settledPage)?.id
+            if (!userSettledId.isNullOrBlank()) {
+                committedMediaId = userSettledId
+                lastAlignedIds = currentIds
+                return@LaunchedEffect
+            }
+        }
         val targetIdx = pagerPhotos.indexOfFirst { it.id == desiredId }
         if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx) {
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
                 isProgrammaticScroll = true
                 try {
                     pagerState.scrollToPage(targetIdx)
@@ -206,12 +223,13 @@ fun TeleVaultPhotoViewer(
             }
             committedMediaId = desiredId
             hasAlignedInitialPage = true
+            lastAlignedIds = currentIds
         } else if (hasAlignedInitialPage && pagerPhotos.isNotEmpty()) {
             val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
             val neighbor = pagerPhotos.getOrNull(fallbackIdx)
             if (neighbor != null) {
                 committedMediaId = neighbor.id
-                if (pagerState.currentPage != fallbackIdx) {
+                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress) {
                     isProgrammaticScroll = true
                     try {
                         pagerState.scrollToPage(fallbackIdx)
@@ -221,8 +239,10 @@ fun TeleVaultPhotoViewer(
                 }
                 onActivePhotoChanged(neighbor)
             }
+            lastAlignedIds = currentIds
         } else if (!hasAlignedInitialPage) {
             hasAlignedInitialPage = true
+            lastAlignedIds = currentIds
         }
     }
 
@@ -487,23 +507,20 @@ fun TeleVaultPhotoViewer(
             val result = onPrepareShare(item) { pct -> shareProgressPct = pct }
             shareTargetItem = null
             result.onSuccess { payload ->
-                val intent = if (externalViewOnly) {
-                    Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(payload.contentUri, payload.mimeType)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+                val chooser = if (externalViewOnly) {
+                    ShareSheetHelper.buildViewChooserIntent(
+                        uri = payload.contentUri,
+                        mimeType = payload.mimeType,
+                        title = "Open ${item.displayName} with",
+                        contentResolver = context.contentResolver
+                    )
                 } else {
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = payload.mimeType
-                        putExtra(Intent.EXTRA_STREAM, payload.contentUri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                }
-                val chooser = Intent.createChooser(
-                    intent,
-                    if (externalViewOnly) "Open ${item.displayName} with" else "Share ${item.displayName}"
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ShareSheetHelper.buildSendChooserIntent(
+                        uris = listOf(payload.contentUri),
+                        mimeType = payload.mimeType,
+                        title = "Share ${item.displayName}",
+                        contentResolver = context.contentResolver
+                    )
                 }
                 runCatching { context.startActivity(chooser) }
                     .onFailure { onNotifyUser("No app available to open this photo") }

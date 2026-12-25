@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
@@ -56,6 +57,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
+import com.example.core.prefs.AppSettingsRepository
 import com.example.database.CloudFileEntity
 import com.example.storage.StorageRepository
 import com.example.storage.VideoPlayTarget
@@ -85,6 +87,9 @@ class PlayerActivity : ComponentActivity() {
     @Inject
     lateinit var playbackBridge: VideoPlaybackBridge
 
+    @Inject
+    lateinit var settingsRepository: AppSettingsRepository
+
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var unregisterPipReceiver: (() -> Unit)? = null
@@ -110,6 +115,15 @@ class PlayerActivity : ComponentActivity() {
         // Start in UNSPECIFIED so the player naturally obeys the phone's rotation lock.
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
+        lifecycleScope.launch {
+            settingsRepository.settingsFlow.collect { appSettings ->
+                playbackBridge.videoCacheLimitBytes = (appSettings.maxCacheSizeMb.toLong() * 1024L * 1024L)
+                    .coerceIn(
+                        VideoPlaybackBridge.MIN_VIDEO_CACHE_BYTES,
+                        VideoPlaybackBridge.MAX_VIDEO_CACHE_BYTES
+                    )
+            }
+        }
         currentRequestState.value = parseLaunchRequest(intent)
         connectToPlaybackService()
 
@@ -320,15 +334,20 @@ class PlayerActivity : ComponentActivity() {
                     }
                     is VideoPlayTarget.CloudStream -> {
                         storageRepository.setActiveVideoStream(internalId, target.fileId)
+                        val resolvedMime = VideoPlayerMath.resolveVideoMimeType(
+                            mimeTypeHint = target.mimeType,
+                            fileName = target.fileName
+                        )
                         Result.success(
                             ResolvedVideoSource(
                                 uri = VideoPlaybackBridge.buildTdLibStreamUri(
                                     fileId = target.fileId,
                                     fileSize = target.fileSize,
                                     fileName = target.fileName,
-                                    mimeType = target.mimeType
+                                    mimeType = resolvedMime.orEmpty(),
+                                    internalId = internalId
                                 ),
-                                mimeType = target.mimeType.takeIf { it.isNotBlank() },
+                                mimeType = resolvedMime,
                                 isNetworkStream = true
                             )
                         )
@@ -600,9 +619,19 @@ private fun PlayerScreenRoot(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val httpStatus = TeleVaultVideoStreamCache.extractHttpStatusCode(error)
+                Log.w(
+                    "PlayerActivity",
+                    "Player error code=${error.errorCodeName}(${error.errorCode}) http=${httpStatus ?: -1} cause=${error.cause?.message ?: error.message}"
+                )
+                val decision = VideoPlayerMath.classifyVideoPlaybackError(
+                    errorCode = error.errorCode,
+                    httpStatusCode = httpStatus,
+                    message = error.cause?.message ?: error.message,
+                    retryAttempt = VideoPlayerMath.MAX_AUTO_RETRIES
+                )
                 isBuffering = false
-                errorMessage = error.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Unable to play this video."
+                errorMessage = decision.userMessage
             }
         }
         controller.addListener(listener)
@@ -674,6 +703,15 @@ private fun PlayerScreenRoot(
         playbackBridge.activeInternalId = request.cloudInternalId
         playbackBridge.updateWakeMode(resolved.isNetworkStream)
 
+        val resolvedMime = resolved.mimeType?.takeIf { it.isNotBlank() }
+            ?: VideoPlayerMath.resolveVideoMimeType(
+                mimeTypeHint = request.mimeType,
+                fileName = request.title,
+                uriString = resolved.uri.toString()
+            )
+            ?: withContext(Dispatchers.IO) {
+                TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, resolved.uri)
+            }
         val itemBuilder = MediaItem.Builder()
             .setMediaId(request.mediaKey)
             .setUri(resolved.uri)
@@ -682,8 +720,8 @@ private fun PlayerScreenRoot(
                     .setTitle(request.title)
                     .build()
             )
-        if (!resolved.mimeType.isNullOrBlank()) {
-            itemBuilder.setMimeType(resolved.mimeType)
+        if (!resolvedMime.isNullOrBlank()) {
+            itemBuilder.setMimeType(resolvedMime)
         }
 
         controller.setMediaItem(itemBuilder.build(), request.startPositionMs)

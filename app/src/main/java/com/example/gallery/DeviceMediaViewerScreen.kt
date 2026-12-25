@@ -59,6 +59,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,6 +86,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -132,17 +134,31 @@ fun DeviceMediaViewerScreen(
     val animationsEnabled = LocalAnimationsEnabled.current
     var hasAligned by remember(initialUniqueKey) { mutableStateOf(false) }
     var isProgrammaticScroll by remember(initialUniqueKey) { mutableStateOf(false) }
+    var lastAlignedKeys by remember(initialUniqueKey) { mutableStateOf<List<String>>(emptyList()) }
 
     LaunchedEffect(initialUniqueKey, pagerItems) {
         if (pagerItems.isEmpty()) return@LaunchedEffect
+        val currentKeys = pagerItems.map { it.uniqueKey }
+        if (hasAligned && currentKeys == lastAlignedKeys) {
+            return@LaunchedEffect
+        }
         val desiredKey = if (!hasAligned && initialUniqueKey.isNotBlank()) {
             initialUniqueKey
         } else {
             committedUniqueKey.ifBlank { initialUniqueKey }
         }
+        if (hasAligned && pagerState.isScrollInProgress) {
+            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+            val userSettledKey = pagerItems.getOrNull(pagerState.settledPage)?.uniqueKey
+            if (!userSettledKey.isNullOrBlank()) {
+                committedUniqueKey = userSettledKey
+                lastAlignedKeys = currentKeys
+                return@LaunchedEffect
+            }
+        }
         val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == desiredKey }
         if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx) {
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
                 isProgrammaticScroll = true
                 try {
                     pagerState.scrollToPage(targetIdx)
@@ -152,12 +168,13 @@ fun DeviceMediaViewerScreen(
             }
             committedUniqueKey = desiredKey
             hasAligned = true
+            lastAlignedKeys = currentKeys
         } else if (hasAligned && pagerItems.isNotEmpty()) {
             val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
             val neighbor = pagerItems.getOrNull(fallbackIdx)
             if (neighbor != null) {
                 committedUniqueKey = neighbor.uniqueKey
-                if (pagerState.currentPage != fallbackIdx) {
+                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress) {
                     isProgrammaticScroll = true
                     try {
                         pagerState.scrollToPage(fallbackIdx)
@@ -166,8 +183,10 @@ fun DeviceMediaViewerScreen(
                     }
                 }
             }
+            lastAlignedKeys = currentKeys
         } else if (!hasAligned) {
             hasAligned = true
+            lastAlignedKeys = currentKeys
         }
     }
 
@@ -514,6 +533,8 @@ fun DeviceMediaViewerScreen(
                             Media3VideoPlayer(
                                 streamUri = pageItem.contentUri(),
                                 streamKey = streamKey,
+                                mimeType = pageItem.mimeType,
+                                fileName = pageItem.displayName,
                                 isActivePage = (pageIndex == pagerState.settledPage),
                                 modifier = Modifier.fillMaxSize()
                             )
