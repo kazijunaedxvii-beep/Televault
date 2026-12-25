@@ -207,6 +207,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 
 private enum class VideoBackupUiStatus {
     BACKED_UP,
@@ -3102,7 +3103,7 @@ fun Media3VideoPlayer(
             streamUri
         ) {
             mutableStateOf<String?>(
-                VideoPlayerMath.resolveVideoMimeType(
+                resolveVideoMimeTypeLocal(
                     mimeTypeHint = mimeType,
                     fileName = fileName ?: videoFile?.name,
                     uriString = streamUri?.toString()
@@ -3361,6 +3362,51 @@ fun Media3VideoPlayer(
                 }
             }
         }
+    }
+}
+
+private fun resolveVideoMimeTypeLocal(
+    mimeTypeHint: String?,
+    fileName: String? = null,
+    uriString: String? = null
+): String? {
+    val cleaned = mimeTypeHint?.trim()?.lowercase(Locale.US).orEmpty()
+    val isConcreteVideo = cleaned.startsWith("video/") &&
+        cleaned != "video/*" &&
+        cleaned != "video/unknown" &&
+        cleaned != "video/octet-stream"
+    if (isConcreteVideo) {
+        return when (cleaned) {
+            "video/mkv", "video/matroska" -> "video/x-matroska"
+            "video/m4v", "video/mp4v-es" -> "video/mp4"
+            "video/mov" -> "video/quicktime"
+            "video/avi", "video/msvideo" -> "video/x-msvideo"
+            else -> cleaned
+        }
+    }
+    return inferVideoMimeFromPathLocal(fileName) ?: inferVideoMimeFromPathLocal(uriString)
+}
+
+private fun inferVideoMimeFromPathLocal(raw: String?): String? {
+    val candidate = raw.orEmpty()
+        .trim()
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringAfterLast('/')
+        .lowercase(Locale.US)
+    if (candidate.isEmpty() || !candidate.contains('.')) return null
+    val ext = candidate.substringAfterLast('.', "")
+    return when (ext) {
+        "mp4", "m4v", "f4v" -> "video/mp4"
+        "mov", "qt" -> "video/quicktime"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "3gp", "3gpp", "3g2" -> "video/3gpp"
+        "avi" -> "video/x-msvideo"
+        "mpg", "mpeg", "mpe" -> "video/mpeg"
+        "ts", "m2ts", "mts" -> "video/mp2t"
+        "flv" -> "video/x-flv"
+        else -> null
     }
 }
 
