@@ -3,6 +3,7 @@ package com.example.gallery
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.drawable.BitmapDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -297,7 +298,7 @@ class DeviceMediaThumbnailFetcher(
         ): String {
             val uriHash = stableUriHash(contentUriString)
             val vol = normalizeVolume(volumeName)
-            return "mediastore_thumb_${uniqueKey}_${vol}_${uriHash}_${dateModifiedSec}_${sizeBytes}_${widthPx}x${heightPx}"
+            return "mediastore_thumb_v2_${uniqueKey}_${vol}_${uriHash}_${dateModifiedSec}_${sizeBytes}_${widthPx}x${heightPx}"
         }
 
         fun buildThumbnailCacheKey(
@@ -385,6 +386,7 @@ class DeviceMediaThumbnailFetcher(
             allKnownDiskKeysByUniqueKey.remove(uniqueKey)?.let { keysToEvict.addAll(it) }
             if (memCache != null) {
                 val prefixes = listOf(
+                    "mediastore_thumb_v2_${uniqueKey}_",
                     "mediastore_thumb_${uniqueKey}_",
                     "device_gallery_${uniqueKey}_",
                     "dev_photo_${uniqueKey}_"
@@ -488,6 +490,7 @@ class DeviceMediaThumbnailFetcher(
             val candidateSizes = intArrayOf(288, 256, 320, 224, 352, 192, 384, 420)
             for (px in candidateSizes) {
                 val legacyKeys = listOf(
+                    "mediastore_thumb_v2_${uniqueKey}_${dateModifiedSec}_${sizeBytes}_${px}x${px}",
                     "device_gallery_${uniqueKey}_${dateModifiedSec}_${sizeBytes}_$px",
                     "mediastore_thumb_${uniqueKey}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
                 )
@@ -561,6 +564,26 @@ class DeviceMediaThumbnailFetcher(
         }
     }
 
+    private fun rotateBitmap(bmp: Bitmap, degrees: Float): Bitmap {
+        if (degrees % 360f == 0f) return bmp
+        val matrix = Matrix().apply { postRotate(degrees) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+        if (rotated !== bmp) bmp.recycle()
+        return rotated
+    }
+
+    private fun extractVideoRotation(context: Context, uri: Uri): Int {
+        return runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            } finally {
+                retriever.release()
+            }
+        }.getOrDefault(0)
+    }
+
     @Suppress("DEPRECATION")
     private fun loadThumbnailBitmap(
         uri: Uri,
@@ -571,11 +594,22 @@ class DeviceMediaThumbnailFetcher(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
-                return context.contentResolver.loadThumbnail(
+                val thumb = context.contentResolver.loadThumbnail(
                     uri,
                     Size(targetW, targetH),
                     cancellationSignal
                 )
+                if (thumb != null) {
+                    if (data.isVideo) {
+                        val rot = extractVideoRotation(context, uri)
+                        if ((rot == 90 || rot == 270) && thumb.width > thumb.height) {
+                            return rotateBitmap(thumb, rot.toFloat())
+                        } else if (rot == 180) {
+                            return rotateBitmap(thumb, 180f)
+                        }
+                    }
+                    return thumb
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: OutOfMemoryError) {
@@ -603,14 +637,22 @@ class DeviceMediaThumbnailFetcher(
                 )
             }
         }.getOrNull()
-        if (legacyThumb != null) return legacyThumb
+        if (legacyThumb != null) {
+            if (data.isVideo) {
+                val rot = extractVideoRotation(context, uri)
+                if (rot != 0) {
+                    return rotateBitmap(legacyThumb, rot.toFloat())
+                }
+            }
+            return legacyThumb
+        }
 
         if (data.isVideo && !cancellationSignal.isCanceled) {
             return runCatching {
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(context, uri)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    val rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                         retriever.getScaledFrameAtTime(
                             -1L,
                             MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
@@ -619,6 +661,12 @@ class DeviceMediaThumbnailFetcher(
                         )
                     } else {
                         retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }
+                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if (rawBmp != null && rot != 0) {
+                        rotateBitmap(rawBmp, rot.toFloat())
+                    } else {
+                        rawBmp
                     }
                 } finally {
                     retriever.release()

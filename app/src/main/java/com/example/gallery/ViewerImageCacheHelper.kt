@@ -275,6 +275,10 @@ object ViewerImageCacheHelper {
                 if (memCache[MemoryCache.Key(legacyGalleryKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
                     return legacyGalleryKey
                 }
+                val thumbKeyV2 = "mediastore_thumb_v2_${deviceUniqueKey}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
+                if (memCache[MemoryCache.Key(thumbKeyV2)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                    return thumbKeyV2
+                }
                 val thumbKey = "mediastore_thumb_${deviceUniqueKey}_${dateModifiedSec}_${sizeBytes}_${px}x${px}"
                 if (memCache[MemoryCache.Key(thumbKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
                     return thumbKey

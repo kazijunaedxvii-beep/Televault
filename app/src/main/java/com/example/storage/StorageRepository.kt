@@ -5381,13 +5381,29 @@ class StorageRepository @Inject constructor(
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(file.absolutePath)
-                    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    var w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    var h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if (rot == 90 || rot == 270) {
+                        val tmp = w
+                        w = h
+                        h = tmp
+                    }
+                    width = w
+                    height = h
                     val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                     duration = (durMs / 1000L).toInt()
-                    val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    val rawFrame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         ?: retriever.frameAtTime
-                    if (frame != null) {
+                    if (rawFrame != null) {
+                        val frame = if (rot != 0) {
+                            val matrix = android.graphics.Matrix().apply { postRotate(rot.toFloat()) }
+                            val rotated = Bitmap.createBitmap(rawFrame, 0, 0, rawFrame.width, rawFrame.height, matrix, true)
+                            if (rotated !== rawFrame) rawFrame.recycle()
+                            rotated
+                        } else {
+                            rawFrame
+                        }
                         val out = File(thumbDir, "${uploadId}_thumb.jpg")
                         val scaled = scaleBitmapMax(frame, 320)
                         FileOutputStream(out).use { fos ->

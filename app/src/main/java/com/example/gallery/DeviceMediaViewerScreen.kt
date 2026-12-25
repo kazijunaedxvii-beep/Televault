@@ -131,36 +131,44 @@ fun DeviceMediaViewerScreen(
         pageCount = { pagerItems.size.coerceAtLeast(1) }
     )
 
-    var committedUniqueKey by remember(initialUniqueKey) {
+    var trackedUniqueKey by remember {
         mutableStateOf(initialUniqueKey.ifBlank { pagerItems.firstOrNull()?.uniqueKey.orEmpty() })
     }
     val animationsEnabled = LocalAnimationsEnabled.current
-    var hasAligned by remember(initialUniqueKey) { mutableStateOf(false) }
-    var isProgrammaticScroll by remember(initialUniqueKey) { mutableStateOf(false) }
-    var lastAlignedKeys by remember(initialUniqueKey) { mutableStateOf<List<String>>(emptyList()) }
+    var lastHandledExternalKey by remember { mutableStateOf<String?>(null) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(initialUniqueKey, pagerItems) {
-        if (pagerItems.isEmpty()) return@LaunchedEffect
-        val currentKeys = pagerItems.map { it.uniqueKey }
-        if (hasAligned && currentKeys == lastAlignedKeys) {
-            return@LaunchedEffect
-        }
-        if (hasAligned && (pagerState.isScrollInProgress || pagerState.currentPage != pagerState.settledPage)) {
-            snapshotFlow { !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage }
-                .first { it }
-            val userSettledKey = pagerItems.getOrNull(pagerState.settledPage)?.uniqueKey
-            if (!userSettledKey.isNullOrBlank()) {
-                committedUniqueKey = userSettledKey
-                lastAlignedKeys = currentKeys
-                return@LaunchedEffect
+    // 1. Explicit external jump / initial media alignment
+    LaunchedEffect(initialUniqueKey, pagerItems.size) {
+        if (pagerItems.isEmpty() || initialUniqueKey.isBlank() || initialUniqueKey == lastHandledExternalKey) return@LaunchedEffect
+        val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == initialUniqueKey }
+        if (targetIdx >= 0) {
+            lastHandledExternalKey = initialUniqueKey
+            trackedUniqueKey = initialUniqueKey
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
+                isProgrammaticScroll = true
+                try {
+                    pagerState.scrollToPage(targetIdx)
+                } finally {
+                    isProgrammaticScroll = false
+                }
             }
         }
-        val desiredKey = if (!hasAligned && initialUniqueKey.isNotBlank()) {
-            initialUniqueKey
-        } else {
-            committedUniqueKey.ifBlank { initialUniqueKey }
+    }
+
+    // 2. Track currently visible page during user swipes (never triggers programmatic scroll)
+    LaunchedEffect(pagerState.currentPage, pagerItems) {
+        if (pagerItems.isEmpty() || isProgrammaticScroll) return@LaunchedEffect
+        val current = pagerItems.getOrNull(pagerState.currentPage)
+        if (current != null) {
+            trackedUniqueKey = current.uniqueKey
         }
-        val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == desiredKey }
+    }
+
+    // 3. React to dataset changes (deletion fallback or list shift)
+    LaunchedEffect(pagerItems) {
+        if (pagerItems.isEmpty() || lastHandledExternalKey == null) return@LaunchedEffect
+        val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == trackedUniqueKey }
         if (targetIdx >= 0) {
             if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                 isProgrammaticScroll = true
@@ -170,14 +178,11 @@ fun DeviceMediaViewerScreen(
                     isProgrammaticScroll = false
                 }
             }
-            committedUniqueKey = pagerItems.getOrNull(pagerState.currentPage)?.uniqueKey ?: desiredKey
-            hasAligned = true
-            lastAlignedKeys = currentKeys
-        } else if (hasAligned && pagerItems.isNotEmpty()) {
-            val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
+        } else {
+            val fallbackIdx = if (pagerItems.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
             val neighbor = pagerItems.getOrNull(fallbackIdx)
             if (neighbor != null) {
-                committedUniqueKey = neighbor.uniqueKey
+                trackedUniqueKey = neighbor.uniqueKey
                 if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                     isProgrammaticScroll = true
                     try {
@@ -187,26 +192,6 @@ fun DeviceMediaViewerScreen(
                     }
                 }
             }
-            lastAlignedKeys = currentKeys
-        } else if (!hasAligned) {
-            hasAligned = true
-            lastAlignedKeys = currentKeys
-        }
-    }
-
-    LaunchedEffect(pagerState.currentPage, pagerItems, hasAligned) {
-        if (!hasAligned || isProgrammaticScroll || pagerItems.isEmpty()) return@LaunchedEffect
-        val visible = pagerItems.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
-        if (pagerItems.map { it.uniqueKey } == lastAlignedKeys) {
-            committedUniqueKey = visible.uniqueKey
-        }
-    }
-
-    LaunchedEffect(pagerState.settledPage) {
-        if (!hasAligned || isProgrammaticScroll) return@LaunchedEffect
-        val settledItem = pagerItems.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
-        if (settledItem.uniqueKey != committedUniqueKey) {
-            committedUniqueKey = settledItem.uniqueKey
         }
     }
 
@@ -256,8 +241,8 @@ fun DeviceMediaViewerScreen(
     }
 
     // Sliding-window eviction for offscreen pages after settle
-    LaunchedEffect(pagerState.settledPage, pagerItems.size, viewerTargetPx, hasAligned) {
-        if (!hasAligned || pagerItems.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(pagerState.settledPage, pagerItems.size, viewerTargetPx, lastHandledExternalKey) {
+        if (lastHandledExternalKey == null || pagerItems.isEmpty()) return@LaunchedEffect
         val settled = pagerState.settledPage
         val minKeep = (settled - 2).coerceAtLeast(0)
         val maxKeep = (settled + 2).coerceAtMost(pagerItems.lastIndex)
@@ -294,8 +279,8 @@ fun DeviceMediaViewerScreen(
             activePreloadHandles.clear()
         }
     }
-    LaunchedEffect(pagerState.currentPage, pagerItems, viewerTargetPx, hasAligned) {
-        if (!hasAligned || pagerItems.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(pagerState.currentPage, pagerItems, viewerTargetPx, lastHandledExternalKey) {
+        if (lastHandledExternalKey == null || pagerItems.isEmpty()) return@LaunchedEffect
         val current = pagerState.currentPage
         val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, viewerTargetPx)
         val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
@@ -410,7 +395,7 @@ fun DeviceMediaViewerScreen(
         if (currentIdx >= 0) {
             val neighbor = pagerItems.getOrNull(currentIdx + 1) ?: pagerItems.getOrNull(currentIdx - 1)
             if (neighbor != null) {
-                committedUniqueKey = neighbor.uniqueKey
+                trackedUniqueKey = neighbor.uniqueKey
             }
         }
     }
@@ -527,11 +512,11 @@ fun DeviceMediaViewerScreen(
             )
             HorizontalPager(
                 state = pagerState,
-                key = { idx -> pagerItems[idx].uniqueKey },
+                key = { idx -> pagerItems.getOrNull(idx)?.uniqueKey?.ifBlank { "dev_$idx" } ?: "dev_$idx" },
                 pageSpacing = 12.dp,
                 beyondViewportPageCount = 1,
                 flingBehavior = singlePageFling,
-                userScrollEnabled = !isActiveZoomed,
+                userScrollEnabled = !isDeleting,
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("device_media_viewer_pager")

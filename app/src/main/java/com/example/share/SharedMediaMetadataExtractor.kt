@@ -2,6 +2,7 @@ package com.example.share
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import androidx.exifinterface.media.ExifInterface
 import com.example.search.ContentIndexer
@@ -148,9 +149,17 @@ class SharedMediaMetadataExtractor @Inject constructor(
             val captureMs = parseVideoDateMs(dateRaw)
 
             val thumbPath = runCatching {
-                val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val rawFrame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.frameAtTime
-                if (frame != null) {
+                if (rawFrame != null) {
+                    val frame = if (rot != 0) {
+                        val matrix = Matrix().apply { postRotate(rot.toFloat()) }
+                        val rotated = Bitmap.createBitmap(rawFrame, 0, 0, rawFrame.width, rawFrame.height, matrix, true)
+                        if (rotated !== rawFrame) rawFrame.recycle()
+                        rotated
+                    } else {
+                        rawFrame
+                    }
                     saveScaledThumb(frame, File(thumbDir, "${internalId}_vid_thumb.jpg"), 480)
                         .also { frame.recycle() }
                 } else null

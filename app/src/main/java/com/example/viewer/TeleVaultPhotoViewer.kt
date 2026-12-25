@@ -188,35 +188,43 @@ fun TeleVaultPhotoViewer(
         initialPage = initialIndex,
         pageCount = { pagerPhotos.size.coerceAtLeast(1) }
     )
-    var trackedMediaId by remember(initialMediaId) {
+    var trackedMediaId by remember {
         mutableStateOf(initialMediaId.ifBlank { pagerPhotos.firstOrNull()?.id.orEmpty() })
     }
-    var hasAlignedInitialPage by remember(initialMediaId) { mutableStateOf(false) }
-    var isProgrammaticScroll by remember(initialMediaId) { mutableStateOf(false) }
-    var lastAlignedIds by remember(initialMediaId) { mutableStateOf<List<String>>(emptyList()) }
+    var lastHandledExternalId by remember { mutableStateOf<String?>(null) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pagerPhotos, initialMediaId) {
-        if (pagerPhotos.isEmpty()) return@LaunchedEffect
-        val currentIds = pagerPhotos.map { it.id }
-        if (hasAlignedInitialPage && currentIds == lastAlignedIds) {
-            return@LaunchedEffect
-        }
-        if (hasAlignedInitialPage && (pagerState.isScrollInProgress || pagerState.currentPage != pagerState.settledPage)) {
-            snapshotFlow { !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage }
-                .first { it }
-            val userSettledId = pagerPhotos.getOrNull(pagerState.settledPage)?.id
-            if (!userSettledId.isNullOrBlank()) {
-                trackedMediaId = userSettledId
-                lastAlignedIds = currentIds
-                return@LaunchedEffect
+    // 1. Explicit external jump / initial media alignment
+    LaunchedEffect(initialMediaId, pagerPhotos.size) {
+        if (pagerPhotos.isEmpty() || initialMediaId.isBlank() || initialMediaId == lastHandledExternalId) return@LaunchedEffect
+        val targetIdx = pagerPhotos.indexOfFirst { it.id == initialMediaId }
+        if (targetIdx >= 0) {
+            lastHandledExternalId = initialMediaId
+            trackedMediaId = initialMediaId
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
+                isProgrammaticScroll = true
+                try {
+                    pagerState.scrollToPage(targetIdx)
+                } finally {
+                    isProgrammaticScroll = false
+                }
             }
         }
-        val desiredId = if (!hasAlignedInitialPage && initialMediaId.isNotBlank()) {
-            initialMediaId
-        } else {
-            trackedMediaId.ifBlank { initialMediaId }
+    }
+
+    // 2. Track currently visible page during user swipes (never triggers programmatic scroll)
+    LaunchedEffect(pagerState.currentPage, pagerPhotos) {
+        if (pagerPhotos.isEmpty() || isProgrammaticScroll) return@LaunchedEffect
+        val current = pagerPhotos.getOrNull(pagerState.currentPage)
+        if (current != null) {
+            trackedMediaId = current.id
         }
-        val targetIdx = pagerPhotos.indexOfFirst { it.id == desiredId }
+    }
+
+    // 3. React to dataset changes (deletion fallback or list shift)
+    LaunchedEffect(pagerPhotos) {
+        if (pagerPhotos.isEmpty() || lastHandledExternalId == null) return@LaunchedEffect
+        val targetIdx = pagerPhotos.indexOfFirst { it.id == trackedMediaId }
         if (targetIdx >= 0) {
             if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                 isProgrammaticScroll = true
@@ -226,11 +234,8 @@ fun TeleVaultPhotoViewer(
                     isProgrammaticScroll = false
                 }
             }
-            trackedMediaId = pagerPhotos.getOrNull(pagerState.currentPage)?.id ?: desiredId
-            hasAlignedInitialPage = true
-            lastAlignedIds = currentIds
-        } else if (hasAlignedInitialPage && pagerPhotos.isNotEmpty()) {
-            val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
+        } else {
+            val fallbackIdx = if (pagerPhotos.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
             val neighbor = pagerPhotos.getOrNull(fallbackIdx)
             if (neighbor != null) {
                 trackedMediaId = neighbor.id
@@ -244,18 +249,6 @@ fun TeleVaultPhotoViewer(
                 }
                 onActivePhotoChanged(neighbor)
             }
-            lastAlignedIds = currentIds
-        } else if (!hasAlignedInitialPage) {
-            hasAlignedInitialPage = true
-            lastAlignedIds = currentIds
-        }
-    }
-
-    LaunchedEffect(pagerState.currentPage, pagerPhotos, hasAlignedInitialPage) {
-        if (!hasAlignedInitialPage || isProgrammaticScroll || pagerPhotos.isEmpty()) return@LaunchedEffect
-        val visible = pagerPhotos.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
-        if (pagerPhotos.map { it.id } == lastAlignedIds) {
-            trackedMediaId = visible.id
         }
     }
 
@@ -306,11 +299,11 @@ fun TeleVaultPhotoViewer(
     }
 
     // Synchronize active item callback and sliding-window memory eviction on page settle
-    LaunchedEffect(pagerPhotos, hasAlignedInitialPage) {
+    LaunchedEffect(pagerPhotos, lastHandledExternalId) {
         snapshotFlow { pagerState.settledPage }
             .distinctUntilChanged()
             .collect { settledIdx ->
-                if (!hasAlignedInitialPage || isProgrammaticScroll || pagerPhotos.isEmpty()) return@collect
+                if (lastHandledExternalId == null || isProgrammaticScroll || pagerPhotos.isEmpty()) return@collect
                 isZoomed = false
                 isInlineRotating = false
                 pendingRotationDeg = 0
@@ -367,12 +360,12 @@ fun TeleVaultPhotoViewer(
     LaunchedEffect(
         pagerState.currentPage,
         pagerPhotos.size,
-        hasAlignedInitialPage,
+        lastHandledExternalId,
         networkTier,
         viewerContainerW,
         viewerContainerH
     ) {
-        if (!hasAlignedInitialPage || pagerPhotos.isEmpty()) return@LaunchedEffect
+        if (lastHandledExternalId == null || pagerPhotos.isEmpty()) return@LaunchedEffect
         val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(viewerContainerW, viewerContainerH)
         val currentIdx = pagerState.currentPage
         val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, baseTargetPx)
@@ -689,11 +682,11 @@ fun TeleVaultPhotoViewer(
             )
             HorizontalPager(
                 state = pagerState,
-                key = { idx -> pagerPhotos[idx].id.ifBlank { "photo_$idx" } },
+                key = { idx -> pagerPhotos.getOrNull(idx)?.id?.ifBlank { "photo_$idx" } ?: "photo_$idx" },
                 pageSpacing = 12.dp,
                 beyondViewportPageCount = 1,
                 flingBehavior = singlePageFling,
-                userScrollEnabled = !isZoomed && !isInlineRotating && !isCropMode,
+                userScrollEnabled = !isInlineRotating && !isCropMode,
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("photo_viewer_pager")

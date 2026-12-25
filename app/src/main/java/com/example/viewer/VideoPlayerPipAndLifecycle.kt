@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.drawable.Icon
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -198,7 +199,15 @@ class LocalVideoFrameExtractor(
             } else {
                 retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }
-            raw
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (raw != null && rot != 0) {
+                val matrix = Matrix().apply { postRotate(rot.toFloat()) }
+                val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                if (rotated !== raw) raw.recycle()
+                rotated
+            } else {
+                raw
+            }
         }.getOrNull()
         runCatching { retriever.release() }
         if (extracted != null) {

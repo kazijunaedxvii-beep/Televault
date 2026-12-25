@@ -429,10 +429,23 @@ fun SubsampledPhotoCanvas(
                                             imageWidth = decodedImageW,
                                             imageHeight = decodedImageH
                                         )
+                                        val (renderedW, _) = MediaViewerMetadataHelper.computeFitImageSize(
+                                            imageWidth = decodedImageW,
+                                            imageHeight = decodedImageH,
+                                            containerWidth = containerWidthPx,
+                                            containerHeight = containerHeightPx
+                                        )
+                                        val maxX = ((renderedW * newScale - containerWidthPx) * 0.5f).coerceAtLeast(0f)
+                                        val atLeftEdge = offsetX >= maxX - 1.5f && panChange.x > 0.5f
+                                        val atRightEdge = offsetX <= -maxX + 1.5f && panChange.x < -0.5f
+                                        val isEdgePan = pressedCount == 1 && (atLeftEdge || atRightEdge)
+
                                         scale = newScale
                                         offsetX = cx
                                         offsetY = cy
-                                        event.changes.forEach { ch -> if (ch.positionChanged()) ch.consume() }
+                                        if (!isEdgePan) {
+                                            event.changes.forEach { ch -> if (ch.positionChanged()) ch.consume() }
+                                        }
                                     }
                                 } else if (!isRotationPreview && pressedCount == 1 && !horizontalSwipeActive) {
                                     val change = event.changes.first()
