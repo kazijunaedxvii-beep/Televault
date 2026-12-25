@@ -87,7 +87,7 @@ object NeumorphicColors {
     val GraphiteDocsColor = Color(0xFFF7CE38)
     val GraphiteOthersColor = Color(0xFFFB9638)
 
-    val ViewerFullScreenBlack = Color(0xFF1B1F26)
+    val ViewerFullScreenBlack = Color(0xFF000000)
 }
 
 /**

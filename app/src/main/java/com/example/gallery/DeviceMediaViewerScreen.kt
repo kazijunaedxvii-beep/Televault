@@ -9,6 +9,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -63,6 +65,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
@@ -142,13 +145,9 @@ fun DeviceMediaViewerScreen(
         if (hasAligned && currentKeys == lastAlignedKeys) {
             return@LaunchedEffect
         }
-        val desiredKey = if (!hasAligned && initialUniqueKey.isNotBlank()) {
-            initialUniqueKey
-        } else {
-            committedUniqueKey.ifBlank { initialUniqueKey }
-        }
-        if (hasAligned && pagerState.isScrollInProgress) {
-            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+        if (hasAligned && (pagerState.isScrollInProgress || pagerState.currentPage != pagerState.settledPage)) {
+            snapshotFlow { !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage }
+                .first { it }
             val userSettledKey = pagerItems.getOrNull(pagerState.settledPage)?.uniqueKey
             if (!userSettledKey.isNullOrBlank()) {
                 committedUniqueKey = userSettledKey
@@ -156,9 +155,14 @@ fun DeviceMediaViewerScreen(
                 return@LaunchedEffect
             }
         }
+        val desiredKey = if (!hasAligned && initialUniqueKey.isNotBlank()) {
+            initialUniqueKey
+        } else {
+            committedUniqueKey.ifBlank { initialUniqueKey }
+        }
         val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == desiredKey }
         if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                 isProgrammaticScroll = true
                 try {
                     pagerState.scrollToPage(targetIdx)
@@ -166,7 +170,7 @@ fun DeviceMediaViewerScreen(
                     isProgrammaticScroll = false
                 }
             }
-            committedUniqueKey = desiredKey
+            committedUniqueKey = pagerItems.getOrNull(pagerState.currentPage)?.uniqueKey ?: desiredKey
             hasAligned = true
             lastAlignedKeys = currentKeys
         } else if (hasAligned && pagerItems.isNotEmpty()) {
@@ -174,7 +178,7 @@ fun DeviceMediaViewerScreen(
             val neighbor = pagerItems.getOrNull(fallbackIdx)
             if (neighbor != null) {
                 committedUniqueKey = neighbor.uniqueKey
-                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress) {
+                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                     isProgrammaticScroll = true
                     try {
                         pagerState.scrollToPage(fallbackIdx)
@@ -190,6 +194,14 @@ fun DeviceMediaViewerScreen(
         }
     }
 
+    LaunchedEffect(pagerState.currentPage, pagerItems, hasAligned) {
+        if (!hasAligned || isProgrammaticScroll || pagerItems.isEmpty()) return@LaunchedEffect
+        val visible = pagerItems.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        if (pagerItems.map { it.uniqueKey } == lastAlignedKeys) {
+            committedUniqueKey = visible.uniqueKey
+        }
+    }
+
     LaunchedEffect(pagerState.settledPage) {
         if (!hasAligned || isProgrammaticScroll) return@LaunchedEffect
         val settledItem = pagerItems.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
@@ -198,8 +210,8 @@ fun DeviceMediaViewerScreen(
         }
     }
 
-    val activeItem = pagerItems.firstOrNull { it.uniqueKey == committedUniqueKey }
-        ?: pagerItems.getOrNull(pagerState.currentPage)
+    val currentPageIndex = if (pagerItems.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
+    val activeItem = pagerItems.getOrNull(currentPageIndex)
     var isActiveZoomed by remember { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
@@ -477,7 +489,7 @@ fun DeviceMediaViewerScreen(
         }
     }
 
-    val viewerBackdrop = palette.background
+    val viewerBackdrop = palette.viewerBlack
     val chromeBg = palette.surface.copy(alpha = 0.92f)
 
     Box(
@@ -507,12 +519,17 @@ fun DeviceMediaViewerScreen(
             val singlePageFling = PagerDefaults.flingBehavior(
                 state = pagerState,
                 pagerSnapDistance = PagerSnapDistance.atMost(1),
-                snapPositionalThreshold = 0.2f
+                snapPositionalThreshold = 0.25f,
+                snapAnimationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
             )
             HorizontalPager(
                 state = pagerState,
                 key = { idx -> pagerItems[idx].uniqueKey },
-                beyondViewportPageCount = 2,
+                pageSpacing = 12.dp,
+                beyondViewportPageCount = 1,
                 flingBehavior = singlePageFling,
                 userScrollEnabled = !isActiveZoomed,
                 modifier = Modifier
@@ -525,7 +542,9 @@ fun DeviceMediaViewerScreen(
 
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
                 ) {
                     if (pageItem.isVideo) {
                         val streamKey = "dev_video_$resetKey"
@@ -684,8 +703,8 @@ fun DeviceMediaViewerScreen(
         // Top floating chrome bar
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn(tween(if (animationsEnabled) 180 else 0, easing = TeleVaultMotion.DefaultEasing)),
-            exit = fadeOut(tween(if (animationsEnabled) 180 else 0, easing = TeleVaultMotion.DefaultEasing)),
+            enter = fadeIn(tween(if (animationsEnabled) 150 else 0, easing = TeleVaultMotion.DefaultEasing)),
+            exit = fadeOut(tween(if (animationsEnabled) 150 else 0, easing = TeleVaultMotion.DefaultEasing)),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Row(
@@ -721,7 +740,7 @@ fun DeviceMediaViewerScreen(
                     )
                     if (pagerItems.size > 1) {
                         Text(
-                            text = "${pagerState.currentPage + 1} / ${pagerItems.size}",
+                            text = "${currentPageIndex + 1} / ${pagerItems.size}",
                             fontFamily = RobotoBoldFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
@@ -756,8 +775,8 @@ fun DeviceMediaViewerScreen(
         // Bottom floating quick action bar
         AnimatedVisibility(
             visible = chromeVisible && activeItem != null,
-            enter = fadeIn(tween(if (animationsEnabled) 180 else 0, easing = TeleVaultMotion.DefaultEasing)),
-            exit = fadeOut(tween(if (animationsEnabled) 180 else 0, easing = TeleVaultMotion.DefaultEasing)),
+            enter = fadeIn(tween(if (animationsEnabled) 150 else 0, easing = TeleVaultMotion.DefaultEasing)),
+            exit = fadeOut(tween(if (animationsEnabled) 150 else 0, easing = TeleVaultMotion.DefaultEasing)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             val current = activeItem

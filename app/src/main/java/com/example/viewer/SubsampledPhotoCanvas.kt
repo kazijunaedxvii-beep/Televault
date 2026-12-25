@@ -11,7 +11,6 @@ import android.os.Build
 import android.util.Log
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -53,7 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -162,9 +161,22 @@ fun SubsampledPhotoCanvas(
         onHeroDragFractionChanged(frac)
     }
 
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage) {
+            activeAnimJob?.cancel()
+            if (scale != 1f || offsetX != 0f || offsetY != 0f || dismissDragY != 0f) {
+                scale = 1f
+                offsetX = 0f
+                offsetY = 0f
+                dismissDragY = 0f
+                onZoomChanged(false)
+            }
+        }
+    }
+
     BoxWithConstraints(
         contentAlignment = Alignment.Center,
-        modifier = modifier
+        modifier = modifier.clipToBounds()
     ) {
         val density = LocalDensity.current
         val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -272,17 +284,13 @@ fun SubsampledPhotoCanvas(
         val activeFallbackBitmap = fallbackBitmap?.takeIf { !it.isRecycled }
         val hasError = effectiveError != null || (!combinedLoading && fullRequest == null && activeFallbackBitmap == null)
 
-        // Instant zero-crossfade swap from cached preview thumbnail to decoded full image for lag-free swiping.
-        val transitionMs = 0
+        // Smooth 150ms fade reveal over an already-visible thumbnail without blur pop or blank flash;
+        // memory-cached frames and thumbnail-less loads remain instant (0ms).
+        val transitionMs = if (animationsEnabled && hasThumbnailPreview && !resolvedInstantly) 150 else 0
         val fullRevealAlpha by animateFloatAsState(
             targetValue = if (fullLoaded) 1f else 0f,
             animationSpec = tween(durationMillis = transitionMs, easing = FastOutSlowInEasing),
             label = "fullPhotoRevealAlpha"
-        )
-        val previewBlurRadius by animateDpAsState(
-            targetValue = 0.dp,
-            animationSpec = tween(durationMillis = 0, easing = FastOutSlowInEasing),
-            label = "previewBlurToClear"
         )
 
         // High-res 1:1 viewport-sharp region decode overlay when zoomed (> 1.55x) on current page only.
@@ -386,6 +394,7 @@ fun SubsampledPhotoCanvas(
                         var totalVerticalDelta = 0f
                         var totalHorizontalDelta = 0f
                         var verticalGestureLocked = false
+                        var horizontalSwipeActive = false
                         var zoomGestureActive = false
                         var triggeredSwipeUp = false
 
@@ -402,6 +411,7 @@ fun SubsampledPhotoCanvas(
                                         activeAnimJob?.cancel()
                                         dismissDragY = 0f
                                         verticalGestureLocked = false
+                                        horizontalSwipeActive = false
                                         val zoomChange = event.calculateZoom()
                                         val panChange = event.calculatePan()
                                         val centroid = event.calculateCentroid(useCurrent = false)
@@ -424,13 +434,18 @@ fun SubsampledPhotoCanvas(
                                         offsetY = cy
                                         event.changes.forEach { ch -> if (ch.positionChanged()) ch.consume() }
                                     }
-                                } else if (!isRotationPreview && pressedCount == 1) {
+                                } else if (!isRotationPreview && pressedCount == 1 && !horizontalSwipeActive) {
                                     val change = event.changes.first()
                                     val delta = change.position - change.previousPosition
                                     totalVerticalDelta += delta.y
                                     totalHorizontalDelta += delta.x
 
                                     if (!verticalGestureLocked &&
+                                        abs(totalHorizontalDelta) > touchSlopPx &&
+                                        abs(totalHorizontalDelta) > abs(totalVerticalDelta) * 1.15f
+                                    ) {
+                                        horizontalSwipeActive = true
+                                    } else if (!verticalGestureLocked &&
                                         abs(totalVerticalDelta) > touchSlopPx * 1.5f &&
                                         abs(totalVerticalDelta) > abs(totalHorizontalDelta) * 1.85f &&
                                         abs(totalHorizontalDelta) < touchSlopPx * 1.6f
@@ -533,10 +548,10 @@ fun SubsampledPhotoCanvas(
 
             // 2. Full-resolution Coil image (or safe software-decoded fallback bitmap)
             val fullImageTransformModifier = transformModifier.graphicsLayer {
-                alpha = if (resolvedInstantly) {
-                    if (fullLoaded) 1f else 0f
-                } else {
-                    fullRevealAlpha
+                alpha = when {
+                    resolvedInstantly -> if (fullLoaded) 1f else 0f
+                    !hasThumbnailPreview -> 1f
+                    else -> fullRevealAlpha
                 }
             }
             if (activeFallbackBitmap != null) {

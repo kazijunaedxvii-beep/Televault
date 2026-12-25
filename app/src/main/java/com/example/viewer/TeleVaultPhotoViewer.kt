@@ -10,7 +10,9 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -52,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -88,6 +91,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -184,7 +188,7 @@ fun TeleVaultPhotoViewer(
         initialPage = initialIndex,
         pageCount = { pagerPhotos.size.coerceAtLeast(1) }
     )
-    var committedMediaId by remember(initialMediaId) {
+    var trackedMediaId by remember(initialMediaId) {
         mutableStateOf(initialMediaId.ifBlank { pagerPhotos.firstOrNull()?.id.orEmpty() })
     }
     var hasAlignedInitialPage by remember(initialMediaId) { mutableStateOf(false) }
@@ -197,23 +201,24 @@ fun TeleVaultPhotoViewer(
         if (hasAlignedInitialPage && currentIds == lastAlignedIds) {
             return@LaunchedEffect
         }
-        val desiredId = if (!hasAlignedInitialPage && initialMediaId.isNotBlank()) {
-            initialMediaId
-        } else {
-            committedMediaId.ifBlank { initialMediaId }
-        }
-        if (hasAlignedInitialPage && pagerState.isScrollInProgress) {
-            snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+        if (hasAlignedInitialPage && (pagerState.isScrollInProgress || pagerState.currentPage != pagerState.settledPage)) {
+            snapshotFlow { !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage }
+                .first { it }
             val userSettledId = pagerPhotos.getOrNull(pagerState.settledPage)?.id
             if (!userSettledId.isNullOrBlank()) {
-                committedMediaId = userSettledId
+                trackedMediaId = userSettledId
                 lastAlignedIds = currentIds
                 return@LaunchedEffect
             }
         }
+        val desiredId = if (!hasAlignedInitialPage && initialMediaId.isNotBlank()) {
+            initialMediaId
+        } else {
+            trackedMediaId.ifBlank { initialMediaId }
+        }
         val targetIdx = pagerPhotos.indexOfFirst { it.id == desiredId }
         if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress) {
+            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                 isProgrammaticScroll = true
                 try {
                     pagerState.scrollToPage(targetIdx)
@@ -221,15 +226,15 @@ fun TeleVaultPhotoViewer(
                     isProgrammaticScroll = false
                 }
             }
-            committedMediaId = desiredId
+            trackedMediaId = pagerPhotos.getOrNull(pagerState.currentPage)?.id ?: desiredId
             hasAlignedInitialPage = true
             lastAlignedIds = currentIds
         } else if (hasAlignedInitialPage && pagerPhotos.isNotEmpty()) {
             val fallbackIdx = pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
             val neighbor = pagerPhotos.getOrNull(fallbackIdx)
             if (neighbor != null) {
-                committedMediaId = neighbor.id
-                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress) {
+                trackedMediaId = neighbor.id
+                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                     isProgrammaticScroll = true
                     try {
                         pagerState.scrollToPage(fallbackIdx)
@@ -243,6 +248,14 @@ fun TeleVaultPhotoViewer(
         } else if (!hasAlignedInitialPage) {
             hasAlignedInitialPage = true
             lastAlignedIds = currentIds
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, pagerPhotos, hasAlignedInitialPage) {
+        if (!hasAlignedInitialPage || isProgrammaticScroll || pagerPhotos.isEmpty()) return@LaunchedEffect
+        val visible = pagerPhotos.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        if (pagerPhotos.map { it.id } == lastAlignedIds) {
+            trackedMediaId = visible.id
         }
     }
 
@@ -276,8 +289,8 @@ fun TeleVaultPhotoViewer(
     var shareProgressPct by remember { mutableIntStateOf(0) }
     var failedDownloadOutcome by remember { mutableStateOf<Pair<MediaItemEntity, DownloadToGalleryOutcome.Failure>?>(null) }
 
-    val activePhoto = pagerPhotos.firstOrNull { it.id == committedMediaId }
-        ?: pagerPhotos.getOrNull(pagerState.currentPage)
+    val currentPageIndex = if (pagerPhotos.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
+    val activePhoto = pagerPhotos.getOrNull(currentPageIndex)
     val localResolveStates = remember { mutableStateMapOf<String, LocalUriResolveState>() }
     val cloudResolveStates = remember { mutableStateMapOf<String, CloudImageResolveState>() }
     val retryNonceById = remember { mutableStateMapOf<String, Int>() }
@@ -293,49 +306,49 @@ fun TeleVaultPhotoViewer(
     }
 
     // Synchronize active item callback and sliding-window memory eviction on page settle
-    LaunchedEffect(pagerState.settledPage, pagerPhotos.size, hasAlignedInitialPage) {
-        if (!hasAlignedInitialPage || isProgrammaticScroll) return@LaunchedEffect
-        isZoomed = false
-        isInlineRotating = false
-        pendingRotationDeg = 0
-        val settledIdx = pagerState.settledPage
-        val current = pagerPhotos.getOrNull(settledIdx)
-        if (current != null) {
-            if (current.id != committedMediaId) {
-                committedMediaId = current.id
-            }
-            onActivePhotoChanged(current)
-        }
-        if (pagerPhotos.isNotEmpty()) {
-            val minKeep = (settledIdx - 2).coerceAtLeast(0)
-            val maxKeep = (settledIdx + 2).coerceAtMost(pagerPhotos.lastIndex)
-            val keepIds = (minKeep..maxKeep).map { pagerPhotos[it].id }.toSet()
-            val dm = context.resources.displayMetrics
-            val targetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
-            val staleIds = (localResolveStates.keys + cloudResolveStates.keys + retryNonceById.keys + autoRecoverAttemptedUriById.keys)
-                .filter { it !in keepIds }
-                .distinct()
-            for (staleId in staleIds) {
-                val resolvedLocal = (localResolveStates[staleId] as? LocalUriResolveState.Ready)?.uriString
-                localResolveStates.remove(staleId)
-                cloudResolveStates.remove(staleId)
-                autoRecoverAttemptedUriById.remove(staleId)
-                val staleNonce = retryNonceById.remove(staleId) ?: 0
-                pagerPhotos.firstOrNull { it.id == staleId }?.let { staleItem ->
-                    val staleBase = buildStablePhotoCacheKey(
-                        item = staleItem,
-                        resolvedUri = resolvedLocal ?: staleItem.localUri,
-                        cloudUniqueId = staleItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
-                    ) + if (staleNonce > 0) "_r$staleNonce" else ""
-                    ViewerImageCacheHelper.evictViewerKeysForBaseKey(context, staleBase, targetPx)
+    LaunchedEffect(pagerPhotos, hasAlignedInitialPage) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { settledIdx ->
+                if (!hasAlignedInitialPage || isProgrammaticScroll || pagerPhotos.isEmpty()) return@collect
+                isZoomed = false
+                isInlineRotating = false
+                pendingRotationDeg = 0
+                val current = pagerPhotos.getOrNull(settledIdx)
+                if (current != null) {
+                    trackedMediaId = current.id
+                    onActivePhotoChanged(current)
+                }
+                val minKeep = (settledIdx - 2).coerceAtLeast(0)
+                val maxKeep = (settledIdx + 2).coerceAtMost(pagerPhotos.lastIndex)
+                val keepIds = (minKeep..maxKeep).map { pagerPhotos[it].id }.toSet()
+                val dm = context.resources.displayMetrics
+                val targetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
+                val staleIds = (localResolveStates.keys + cloudResolveStates.keys + retryNonceById.keys + autoRecoverAttemptedUriById.keys)
+                    .filter { it !in keepIds }
+                    .distinct()
+                for (staleId in staleIds) {
+                    val resolvedLocal = (localResolveStates[staleId] as? LocalUriResolveState.Ready)?.uriString
+                    localResolveStates.remove(staleId)
+                    cloudResolveStates.remove(staleId)
+                    autoRecoverAttemptedUriById.remove(staleId)
+                    val staleNonce = retryNonceById.remove(staleId) ?: 0
+                    pagerPhotos.firstOrNull { it.id == staleId }?.let { staleItem ->
+                        val staleBase = buildStablePhotoCacheKey(
+                            item = staleItem,
+                            resolvedUri = resolvedLocal ?: staleItem.localUri,
+                            cloudUniqueId = staleItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                        ) + if (staleNonce > 0) "_r$staleNonce" else ""
+                        ViewerImageCacheHelper.evictViewerKeysForBaseKey(context, staleBase, targetPx)
+                    }
                 }
             }
-        }
     }
 
     // Reset zoom immediately on page change so HorizontalPager never stays locked.
     LaunchedEffect(pagerState.currentPage) {
         isZoomed = false
+        heroDragFraction = 0f
     }
 
     val networkTier = remember(pagerState.settledPage, context) {
@@ -668,12 +681,17 @@ fun TeleVaultPhotoViewer(
             val singlePageFling = PagerDefaults.flingBehavior(
                 state = pagerState,
                 pagerSnapDistance = PagerSnapDistance.atMost(1),
-                snapPositionalThreshold = 0.2f
+                snapPositionalThreshold = 0.25f,
+                snapAnimationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
             )
             HorizontalPager(
                 state = pagerState,
-                key = { idx -> pagerPhotos[idx].id },
-                beyondViewportPageCount = 2,
+                key = { idx -> pagerPhotos[idx].id.ifBlank { "photo_$idx" } },
+                pageSpacing = 12.dp,
+                beyondViewportPageCount = 1,
                 flingBehavior = singlePageFling,
                 userScrollEnabled = !isZoomed && !isInlineRotating && !isCropMode,
                 modifier = Modifier
@@ -681,7 +699,11 @@ fun TeleVaultPhotoViewer(
                     .testTag("photo_viewer_pager")
             ) { pageIndex ->
                 val pageItem = pagerPhotos.getOrNull(pageIndex) ?: return@HorizontalPager
-                key(pageItem.id) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                ) {
                 val retryNonce = retryNonceById[pageItem.id] ?: 0
                 val localState = localResolveStates[pageItem.id]
                 val cloudState = cloudResolveStates[pageItem.id]
@@ -934,18 +956,17 @@ fun TeleVaultPhotoViewer(
 
         if (activePhoto != null && !isCropMode) {
                 val viewerAnimsEnabled = com.example.ui.theme.LocalAnimationsEnabled.current
-                val viewerEnterMs = if (viewerAnimsEnabled) com.example.ui.theme.TeleVaultMotion.MenuCloseMs else 0
-                val viewerExitMs = if (viewerAnimsEnabled) com.example.ui.theme.TeleVaultMotion.TabCrossfadeMs else 0
+                val viewerFadeMs = if (viewerAnimsEnabled) 150 else 0
                 AnimatedVisibility(
                     visible = (chromeVisible || isInlineRotating) && !isSlideshowActive,
-                    enter = fadeIn(tween(viewerEnterMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
-                    exit = fadeOut(tween(viewerExitMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    enter = fadeIn(tween(viewerFadeMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    exit = fadeOut(tween(viewerFadeMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
                     modifier = Modifier.align(Alignment.TopCenter)
                 ) {
                     val activeTransfer = transferStates[activePhoto.id]
                     PhotoViewerTopChrome(
                         item = activePhoto,
-                        positionIndex = pagerState.currentPage,
+                        positionIndex = currentPageIndex,
                         totalCount = pagerPhotos.size,
                         transferState = activeTransfer,
                         onBack = onBack,
@@ -975,8 +996,8 @@ fun TeleVaultPhotoViewer(
 
                 AnimatedVisibility(
                     visible = chromeVisible || isInlineRotating,
-                    enter = fadeIn(tween(viewerEnterMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
-                    exit = fadeOut(tween(viewerExitMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    enter = fadeIn(tween(viewerFadeMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
+                    exit = fadeOut(tween(viewerFadeMs, easing = com.example.ui.theme.TeleVaultMotion.DefaultEasing)),
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
                     if (!isSlideshowActive) {
