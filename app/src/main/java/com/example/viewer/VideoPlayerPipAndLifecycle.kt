@@ -181,7 +181,7 @@ class LocalVideoFrameExtractor(
         if (localFile == null && contentUri == null) return@withContext null
 
         val retriever = MediaMetadataRetriever()
-        val extracted = runCatching {
+        val extracted: Bitmap? = runCatching<Bitmap?> {
             when {
                 localFile != null && localFile.exists() -> retriever.setDataSource(localFile.absolutePath)
                 contentUri != null -> retriever.setDataSource(context, contentUri)

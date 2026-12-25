@@ -817,7 +817,7 @@ fun TeleVaultVideoSeekBar(
                 .height(if (scrubPreviewBitmap != null && isDraggingBar) 92.dp else 40.dp),
             contentAlignment = Alignment.BottomStart
         ) {
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = isDraggingBar && hasValidDuration,
                 enter = fadeIn(tween(100)),
                 exit = fadeOut(tween(140)),

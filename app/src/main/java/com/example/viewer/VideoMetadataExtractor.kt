@@ -8,10 +8,12 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.annotation.OptIn
 import androidx.compose.runtime.Immutable
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
 import com.example.database.MediaItemEntity
@@ -75,6 +77,7 @@ object VideoMetadataExtractor {
     /**
      * Reads live track & format hints safely on the main thread from a [Player].
      */
+    @OptIn(UnstableApi::class)
     fun captureLivePlayerHints(player: Player?): LivePlayerTrackHints {
         if (player == null) return LivePlayerTrackHints()
         val videoSize = runCatching { player.videoSize }.getOrNull()

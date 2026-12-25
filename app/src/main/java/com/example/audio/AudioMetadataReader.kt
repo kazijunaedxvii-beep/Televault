@@ -172,7 +172,7 @@ class AudioMetadataReader @Inject constructor(
             val jsonFile = File(metaCacheDir, "$cacheKey.json")
 
             if (!forceVerify && jsonFile.exists() && jsonFile.length() > 0L) {
-                val diskCached = runCatching {
+                val diskCached: Pair<AudioTrackMeta, Boolean>? = runCatching<Pair<AudioTrackMeta, Boolean>?> {
                     val obj = JSONObject(jsonFile.readText())
                     if (obj.optInt("schemaVersion", 0) != META_SCHEMA_VERSION) {
                         return@runCatching null
@@ -483,7 +483,7 @@ class AudioMetadataReader @Inject constructor(
         fallbackDurationMs: Long
     ): AudioTrackMeta? {
         if (!jsonFile.exists() || jsonFile.length() <= 0L) return null
-        return runCatching {
+        return runCatching<AudioTrackMeta?> {
             val obj = JSONObject(jsonFile.readText())
             if (obj.optInt("schemaVersion", 0) != META_SCHEMA_VERSION) return@runCatching null
             if (!obj.optBoolean("artFromOriginal", false)) return@runCatching null
@@ -561,9 +561,9 @@ class AudioMetadataReader @Inject constructor(
         val file = File(artworkPath)
         if (!AudioMetadataNormalizer.isValidImageFile(file)) return@withContext null
         if (file.length() in 1L..maxBytes.toLong()) {
-            return@withContext runCatching { file.readBytes() }.getOrNull()
+            return@withContext runCatching<ByteArray?> { file.readBytes() }.getOrNull()
         }
-        runCatching {
+        runCatching<ByteArray?> {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             var sample = 1
@@ -595,7 +595,7 @@ class AudioMetadataReader @Inject constructor(
         if (artworkPath.isNullOrBlank()) return@withContext null
         val file = File(artworkPath)
         if (!AudioMetadataNormalizer.isValidImageFile(file)) return@withContext null
-        runCatching {
+        runCatching<Pair<Color, Color>?> {
             val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
             val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching null
             try {
@@ -955,7 +955,7 @@ class AudioMetadataReader @Inject constructor(
             return if (writeBytesAtomically(target, rawBytes)) target.absolutePath else null
         }
 
-        return runCatching {
+        return runCatching<String?> {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
             var sample = 1

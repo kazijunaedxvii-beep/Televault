@@ -217,8 +217,8 @@ private fun rememberScopedDeviceTrashRequester(
     }
 
     return remember(context, viewModel) {
-        { uri: Uri, onDeleted: () -> Unit ->
-            if (isBusy) return@remember
+        requester@{ uri: Uri, onDeleted: () -> Unit ->
+            if (isBusy) return@requester
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 PlatformMediaTrashHelper.createTrashIntentSender(context.contentResolver, listOf(uri))
                     .onSuccess { sender ->

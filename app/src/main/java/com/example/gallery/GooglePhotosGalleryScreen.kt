@@ -291,7 +291,7 @@ fun GooglePhotosGalleryScreen(
             save = { ArrayList(it.value) },
             restore = { mutableStateOf(it.toSet()) }
         )
-    ) { mutableStateOf(setOf()) }
+    ) { mutableStateOf<Set<String>>(emptySet()) }
     var selectedKeys by selectedKeysState
     var showLegacyDeleteDialog by remember { mutableStateOf(false) }
     var showBackedUpScopeDialog by remember { mutableStateOf(false) }
@@ -590,7 +590,7 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
-    val activeAlbumItems = remember(resolvedAllItems, selectedBucketFilter) {
+    val activeAlbumItems = remember<List<UnifiedGalleryItem>>(resolvedAllItems, selectedBucketFilter) {
         val bucket = selectedBucketFilter ?: return@remember emptyList()
         resolvedAllItems.filter { PhotoRepository.matchesAlbumBucket(it, bucket) }
     }
@@ -1861,7 +1861,7 @@ private fun UnifiedGalleryTimelineGrid(
     isLoading: Boolean,
     selectedKeysState: State<Set<String>>,
     selectionModeState: State<Boolean>,
-    newItemKeysState: State<Set<String>> = remember { mutableStateOf(emptySet()) },
+    newItemKeysState: State<Set<String>> = remember<State<Set<String>>> { mutableStateOf<Set<String>>(emptySet()) },
     gridScopeKey: String = "default",
     bottomPadding: Dp,
     emptyTitle: String,
@@ -2484,7 +2484,7 @@ private fun UnifiedGallerySquareTile(
     tilePx: Int = 288,
     selectedKeysState: State<Set<String>>,
     selectionModeState: State<Boolean>,
-    newItemKeysState: State<Set<String>> = remember { mutableStateOf(emptySet()) },
+    newItemKeysState: State<Set<String>> = remember<State<Set<String>>> { mutableStateOf<Set<String>>(emptySet()) },
     backupOverlaysState: State<Map<String, GalleryTileBackupOverlay>>,
     uploadProgressSource: GalleryProgressFlowHolder,
     isFastScrollingState: State<Boolean> = remember { mutableStateOf(false) },
@@ -3408,7 +3408,9 @@ private fun GallerySearchContent(
         }
     }
     var asyncLargeMatches by remember {
-        mutableStateOf<Pair<List<UnifiedGalleryItem>, List<CloudFileEntity>>>(emptyList<UnifiedGalleryItem>() to emptyList())
+        mutableStateOf<Pair<List<UnifiedGalleryItem>, List<CloudFileEntity>>>(
+            emptyList<UnifiedGalleryItem>() to emptyList<CloudFileEntity>()
+        )
     }
     LaunchedEffect(unifiedItems, cloudFiles, q, filter) {
         if (unifiedItems.size <= 150 && cloudFiles.size <= 150) return@LaunchedEffect

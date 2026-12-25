@@ -168,7 +168,7 @@ object TeleVaultVideoStreamCache {
             VideoPlaybackBridge.MIN_VIDEO_CACHE_BYTES,
             VideoPlaybackBridge.MAX_VIDEO_CACHE_BYTES
         )
-        return runCatching {
+        return runCatching<SimpleCache?> {
             val dir = File(appCtx.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
             SimpleCache(
                 dir,
@@ -242,7 +242,7 @@ object TeleVaultVideoStreamCache {
     fun sniffLocalOrUriVideoMime(context: Context, uri: Uri?): String? {
         if (uri == null) return null
         if (isCloudStreamUri(uri)) return null
-        return runCatching {
+        return runCatching<String?> {
             val header = ByteArray(64)
             val read = if (uri.scheme == "file") {
                 val f = uri.path?.let(::File) ?: return@runCatching null
