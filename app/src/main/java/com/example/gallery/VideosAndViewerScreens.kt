@@ -1,6 +1,7 @@
 package com.example.gallery
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
@@ -3116,7 +3117,7 @@ fun Media3VideoPlayer(
                 val targetUri = videoFile?.let(Uri::fromFile) ?: streamUri
                 if (targetUri != null && !TeleVaultVideoStreamCache.isCloudStreamUri(targetUri)) {
                     val sniffed: String? = withContext<String?>(Dispatchers.IO) {
-                        TeleVaultVideoStreamCache.sniffLocalOrUriVideoMime(context, targetUri)
+                        sniffLocalOrUriVideoMimeLocal(context, targetUri)
                     }
                     if (!sniffed.isNullOrBlank()) {
                         resolvedMimeType = sniffed
@@ -3408,6 +3409,60 @@ private fun inferVideoMimeFromPathLocal(raw: String?): String? {
         "flv" -> "video/x-flv"
         else -> null
     }
+}
+
+private fun sniffLocalOrUriVideoMimeLocal(context: Context, uri: Uri): String? {
+    val scheme = uri.scheme?.lowercase(Locale.US)
+    if (scheme == "televault-stream" ||
+        (scheme == "televault" && "tdlib".equals(uri.authority, ignoreCase = true))
+    ) {
+        return null
+    }
+    return runCatching<String?> {
+        val header = ByteArray(64)
+        val read = if (uri.scheme == "file") {
+            val f = uri.path?.let(::File) ?: return@runCatching null
+            if (!f.exists() || f.length() <= 0L) return@runCatching null
+            f.inputStream().use { it.read(header) }
+        } else {
+            context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: -1
+        }
+        if (read > 0) sniffVideoMimeFromHeaderLocal(header, read) else null
+    }.getOrNull()
+}
+
+private fun sniffVideoMimeFromHeaderLocal(header: ByteArray, length: Int): String? {
+    val n = minOf(header.size, length)
+    if (n < 4) return null
+    fun u(i: Int): Int = header[i].toInt() and 0xFF
+
+    if (u(0) == 0x1A && u(1) == 0x45 && u(2) == 0xDF && u(3) == 0xA3) {
+        val probeText = String(header, 0, minOf(n, 64), Charsets.ISO_8859_1).lowercase(Locale.US)
+        return if (probeText.contains("webm")) "video/webm" else "video/x-matroska"
+    }
+    if (u(0) == 0x46 && u(1) == 0x4C && u(2) == 0x56) {
+        return "video/x-flv"
+    }
+    if (n >= 12 &&
+        u(4) == 0x66 && u(5) == 0x74 && u(6) == 0x79 && u(7) == 0x70
+    ) {
+        val brand = String(header, 8, 4, Charsets.ISO_8859_1).lowercase(Locale.US)
+        return when {
+            brand.startsWith("qt") -> "video/quicktime"
+            brand.startsWith("3g") -> "video/3gpp"
+            else -> "video/mp4"
+        }
+    }
+    if (n >= 12 &&
+        u(0) == 0x52 && u(1) == 0x49 && u(2) == 0x46 && u(3) == 0x46 &&
+        u(8) == 0x41 && u(9) == 0x56 && u(10) == 0x49 && u(11) == 0x20
+    ) {
+        return "video/x-msvideo"
+    }
+    if (n >= 377 && u(0) == 0x47 && u(188) == 0x47 && u(376) == 0x47) {
+        return "video/mp2t"
+    }
+    return null
 }
 
 @Preview(showBackground = true)

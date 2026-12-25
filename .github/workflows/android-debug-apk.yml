@@ -32,7 +32,7 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build Release APK
-        run: ./gradlew :app:assembleRelease --no-build-cache --no-configuration-cache --stacktrace
+        run: ./gradlew clean :app:assembleRelease --no-build-cache --no-configuration-cache --stacktrace
 
       - name: Build Release AAB
         run: ./gradlew :app:bundleRelease --no-build-cache --no-configuration-cache --stacktrace
