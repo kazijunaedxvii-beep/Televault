@@ -646,15 +646,19 @@ fun GooglePhotosGalleryScreen(
     val mediaTypeChip = if (activeSubTab == GallerySubTab.ALBUMS) lastMediaChip else activeTopChip
     val isMediaTypeFiltered = mediaTypeChip == GalleryTopChip.PHOTOS || mediaTypeChip == GalleryTopChip.VIDEOS
 
-    val asyncMediaTypeTimeline by produceState<FilteredMediaTimeline?>(
-        initialValue = null,
-        key1 = baseTimelineItems,
-        key2 = mediaTypeChip,
-        key3 = baseTimelineVersion
-    ) {
+    val cachedMediaTypeTimelines = remember {
+        mutableMapOf<GalleryTopChip, FilteredMediaTimeline>()
+    }
+    var mediaTypeTimelineState by remember {
+        mutableStateOf<FilteredMediaTimeline?>(null)
+    }
+    LaunchedEffect(baseTimelineItems, mediaTypeChip, baseTimelineVersion, isMediaTypeFiltered) {
         if (!isMediaTypeFiltered) {
-            value = null
-            return@produceState
+            mediaTypeTimelineState = null
+            return@LaunchedEffect
+        }
+        cachedMediaTypeTimelines[mediaTypeChip]?.let { prev ->
+            mediaTypeTimelineState = prev
         }
         val wantVideo = mediaTypeChip == GalleryTopChip.VIDEOS
         val versionToken = (baseTimelineVersion ?: baseTimelineItems.size.toLong()) xor
@@ -676,8 +680,10 @@ fun GooglePhotosGalleryScreen(
                 FilteredMediaTimeline(filtered, entries, index, versionToken)
             }
         }
-        value = computed
+        cachedMediaTypeTimelines[mediaTypeChip] = computed
+        mediaTypeTimelineState = computed
     }
+    val asyncMediaTypeTimeline = mediaTypeTimelineState
 
     val filteredTimelineItems = if (isMediaTypeFiltered) {
         asyncMediaTypeTimeline?.items.orEmpty()
@@ -1160,6 +1166,8 @@ fun GooglePhotosGalleryScreen(
                         GalleryTopChip.NOT_BACKED_UP -> "photos_${GalleryBackupFilter.NOT_BACKED_UP.name}"
                         else -> "photos_${activeBackupFilter.name}"
                     }
+                    val isSyncingCloud = syncState.isSyncing ||
+                        syncState.phase == com.example.sync.GallerySyncPhase.CHECKING
                     UnifiedGalleryTimelineGrid(
                         items = filteredTimelineItems,
                         precomputedEntries = filteredTimelineEntries,
@@ -1168,6 +1176,7 @@ fun GooglePhotosGalleryScreen(
                         backupOverlaysState = backupOverlaysState,
                         uploadProgressSource = uploadProgressSource,
                         isLoading = isLoadingMedia || isMediaTypeComputing,
+                        isSyncingCloud = isSyncingCloud,
                         selectedKeysState = selectedKeysState,
                         selectionModeState = selectionModeState,
                         newItemKeysState = newItemKeysState,
@@ -1955,6 +1964,8 @@ private class GridTransitionController(initialColumns: Int) {
     var activeTransitionJob: Job? = null
     var activeSettleJob: Job? = null
     var lastMeasuredHeaderHeightPx: Float = 0f
+    var isTransitionCommitting: Boolean = false
+    var lastStepTimestampNs: Long = 0L
 }
 
 private data class GridPrefetchSignal(
@@ -1973,6 +1984,7 @@ private fun UnifiedGalleryTimelineGrid(
     backupOverlaysState: State<Map<String, GalleryTileBackupOverlay>>,
     uploadProgressSource: GalleryProgressFlowHolder,
     isLoading: Boolean,
+    isSyncingCloud: Boolean = false,
     selectedKeysState: State<Set<String>>,
     selectionModeState: State<Boolean>,
     newItemKeysState: State<Set<String>> = remember<State<Set<String>>> { mutableStateOf<Set<String>>(emptySet()) },
@@ -2043,7 +2055,7 @@ private fun UnifiedGalleryTimelineGrid(
     val stableLongClick: (UnifiedGalleryItem) -> Unit = remember { { longClickHandler(it) } }
     val stableCloudThumb: (CloudFileEntity) -> Unit = remember { { requestCloudThumbHandler(it) } }
 
-    var asyncFallbackEntries by remember(items, precomputedEntries) {
+    var asyncFallbackEntries by remember(gridScopeKey) {
         mutableStateOf<List<UnifiedGalleryGridEntry>?>(
             precomputedEntries ?: if (items.size <= 80) {
                 UnifiedGalleryMerger.buildFlattenedGridEntries(
@@ -2058,7 +2070,13 @@ private fun UnifiedGalleryTimelineGrid(
     LaunchedEffect(items, precomputedEntries) {
         if (precomputedEntries != null) {
             asyncFallbackEntries = precomputedEntries
-        } else if (items.size > 80) {
+        } else if (items.isEmpty()) {
+            asyncFallbackEntries = emptyList()
+        } else if (items.size <= 80) {
+            asyncFallbackEntries = UnifiedGalleryMerger.buildFlattenedGridEntries(
+                UnifiedGalleryMerger.groupByMonthYear(items)
+            )
+        } else {
             val computed = withContext(Dispatchers.Default) {
                 UnifiedGalleryMerger.buildFlattenedGridEntries(
                     UnifiedGalleryMerger.groupByMonthYear(items)
@@ -2171,6 +2189,7 @@ private fun UnifiedGalleryTimelineGrid(
         val latestContentPaddingTopPx by rememberUpdatedState(contentPaddingTopPx)
         val latestDefaultHeaderHeightPx by rememberUpdatedState(defaultHeaderHeightPx)
         val latestTimelineIndex by rememberUpdatedState(timelineIndex)
+        val latestGridEntries by rememberUpdatedState(gridEntries)
         val latestItemCount by rememberUpdatedState(lazyPagingItems.itemCount)
         val latestPagingItems by rememberUpdatedState(lazyPagingItems)
         // Single fixed thumbnail cache bucket across 2..5 columns so pinching never invalidates
@@ -2256,7 +2275,9 @@ private fun UnifiedGalleryTimelineGrid(
 
                     for (idx in targetIndices) {
                         if (idx !in 0 until totalSize) continue
-                        val tileEntry = lazyPagingItems.peek(idx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
+                        val rawEntry = runCatching { lazyPagingItems.peek(idx) }.getOrNull()
+                            ?: latestGridEntries.getOrNull(idx)
+                        val tileEntry = rawEntry as? UnifiedGalleryGridEntry.MediaTile ?: continue
                         val dev = tileEntry.item.deviceItem
                         if (dev != null) {
                             val cacheKey = DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
@@ -2287,6 +2308,7 @@ private fun UnifiedGalleryTimelineGrid(
                                 .data(data)
                                 .size(tilePx, tilePx)
                                 .precision(Precision.INEXACT)
+                                .allowHardware(false)
                                 .allowRgb565(true)
                                 .memoryCacheKey(cacheKey)
                                 .diskCacheKey(cacheKey)
@@ -2357,7 +2379,7 @@ private fun UnifiedGalleryTimelineGrid(
         }
         val placeholderTileBg = colors.surfaceMuted
 
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(columnCount),
                 state = gridState,
@@ -2367,8 +2389,18 @@ private fun UnifiedGalleryTimelineGrid(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier
                     .fillMaxSize()
+                    .clipToBounds()
+                    .graphicsLayer {
+                        val s = GalleryPinchZoomLogic.clampPreviewScale(pinchPreviewScale.floatValue)
+                        scaleX = s
+                        scaleY = s
+                        transformOrigin = TransformOrigin(
+                            GalleryPinchZoomLogic.sanitizePivot(pinchPivotX.floatValue),
+                            GalleryPinchZoomLogic.sanitizePivot(pinchPivotY.floatValue)
+                        )
+                    }
                     .drawWithContent {
-                        // Read draw-phase tick to capture outgoing frame on demand without recomposition.
+                        // Draw unscaled content inside graphicsLayer so snapshot capture is never double-scaled.
                         snapshotCaptureTick.intValue
                         if (transitionController.pendingSnapshotCapture) {
                             transitionController.pendingSnapshotCapture = false
@@ -2386,15 +2418,6 @@ private fun UnifiedGalleryTimelineGrid(
                             }
                         }
                         drawContent()
-                    }
-                    .graphicsLayer {
-                        val s = pinchPreviewScale.floatValue
-                        scaleX = s
-                        scaleY = s
-                        transformOrigin = TransformOrigin(
-                            pinchPivotX.floatValue,
-                            pinchPivotY.floatValue
-                        )
                     }
                     .pointerInput(gridState) {
                         val localTracker = GalleryPinchZoomLogic.PinchStepTracker(
@@ -2426,193 +2449,220 @@ private fun UnifiedGalleryTimelineGrid(
                                         }
 
                                         if (span != null) {
+                                            val nowNs = System.nanoTime()
+                                            val cooldownElapsed = (nowNs - transitionController.lastStepTimestampNs) >= 150_000_000L
+                                            val canAdvanceStep = !transitionController.isTransitionCommitting && cooldownElapsed
                                             val activeCols = transitionController.pendingLogicalColumns
-                                            val step = localTracker.onTwoFingerSpan(span, activeCols)
 
-                                            if (step.engaged) {
-                                                if (!gesturePinching) {
-                                                    gesturePinching = true
-                                                    isPinchingState.value = true
-                                                    transitionController.activeSettleJob?.cancel()
-                                                    transitionController.activeSettleJob = null
-                                                }
-
-                                                pinchPivotX.floatValue = GalleryPinchZoomLogic.computeSafePivot(
-                                                    lastCentroidX,
-                                                    size.width.toFloat()
-                                                )
-                                                pinchPivotY.floatValue = GalleryPinchZoomLogic.computeSafePivot(
-                                                    lastCentroidY,
-                                                    size.height.toFloat()
-                                                )
-
-                                                // Consume all pointer changes once pinch engages so scroll/tap/long-press stay blocked.
+                                            if (!canAdvanceStep && gesturePinching) {
+                                                // Re-anchor span during commit cooldown so a single rapid pinch steps one column at a time.
+                                                localTracker.onPointersReleasedToSingleOrNone()
                                                 event.changes.forEach { change ->
                                                     if (change.pressed || change.positionChanged()) {
                                                         change.consume()
                                                     }
                                                 }
+                                            } else {
+                                                val step = localTracker.onTwoFingerSpan(span, activeCols)
 
-                                                if (step.stepped) {
-                                                    val newCols = GalleryPinchZoomLogic.clampColumns(step.newColumns)
-                                                    val zoomingOutToMoreCols = newCols > activeCols
-                                                    transitionController.pendingLogicalColumns = newCols
-                                                    pinchPreviewScale.floatValue = 1f
+                                                if (step.engaged) {
+                                                    if (!gesturePinching) {
+                                                        gesturePinching = true
+                                                        isPinchingState.value = true
+                                                        transitionController.activeSettleJob?.cancel()
+                                                        transitionController.activeSettleJob = null
+                                                    }
 
-                                                    val padTop = latestContentPaddingTopPx
-                                                    val visibleInfos = gridState.layoutInfo.visibleItemsInfo
-                                                    val pagingSnapshot = latestPagingItems
-                                                    val candidates = ArrayList<GalleryPinchZoomLogic.AnchorCandidate>(visibleInfos.size)
-                                                    for (info in visibleInfos) {
-                                                        val peeked = if (info.index in 0 until pagingSnapshot.itemCount) {
-                                                            pagingSnapshot.peek(info.index)
-                                                        } else {
-                                                            null
-                                                        }
-                                                        if (peeked != null) {
-                                                            val isHeader = peeked is UnifiedGalleryGridEntry.MonthHeader
-                                                            if (isHeader && info.size.height > 0) {
-                                                                transitionController.lastMeasuredHeaderHeightPx = info.size.height.toFloat()
-                                                            }
-                                                            candidates.add(
-                                                                GalleryPinchZoomLogic.AnchorCandidate(
-                                                                    index = info.index,
-                                                                    key = peeked.gridKey,
-                                                                    isMediaTile = !isHeader,
-                                                                    x = info.offset.x,
-                                                                    y = info.offset.y,
-                                                                    width = info.size.width,
-                                                                    height = info.size.height
-                                                                )
-                                                            )
+                                                    pinchPivotX.floatValue = GalleryPinchZoomLogic.computeSafePivot(
+                                                        lastCentroidX,
+                                                        size.width.toFloat()
+                                                    )
+                                                    pinchPivotY.floatValue = GalleryPinchZoomLogic.computeSafePivot(
+                                                        lastCentroidY,
+                                                        size.height.toFloat()
+                                                    )
+
+                                                    // Consume all pointer changes once pinch engages so scroll/tap/long-press stay blocked.
+                                                    event.changes.forEach { change ->
+                                                        if (change.pressed || change.positionChanged()) {
+                                                            change.consume()
                                                         }
                                                     }
 
-                                                    val anchor = GalleryPinchZoomLogic.selectAnchor(
-                                                        visibleItems = candidates,
-                                                        centroidX = lastCentroidX,
-                                                        contentCentroidY = lastCentroidY - padTop
-                                                    )
-                                                    val capturedPivotX = pinchPivotX.floatValue
-                                                    val capturedPivotY = pinchPivotY.floatValue
-                                                    val widthPx = latestMaxWidthPx
-                                                    val spacingPx = latestGridSpacingPx
-                                                    val headerH = transitionController.lastMeasuredHeaderHeightPx.takeIf { it > 0f }
-                                                        ?: latestDefaultHeaderHeightPx
-                                                    val sections = latestTimelineIndex.monthSections
+                                                    if (step.stepped) {
+                                                        val newCols = GalleryPinchZoomLogic.clampColumns(step.newColumns)
+                                                        val zoomingOutToMoreCols = newCols > activeCols
+                                                        val capturedOutScale = GalleryPinchZoomLogic.clampPreviewScale(pinchPreviewScale.floatValue)
+                                                        transitionController.pendingLogicalColumns = newCols
+                                                        transitionController.isTransitionCommitting = true
+                                                        transitionController.lastStepTimestampNs = nowNs
 
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-
-                                                    // Cancel any previous in-flight transition and ensure its pending column commit isn't lost.
-                                                    transitionController.activeTransitionJob?.cancel()
-                                                    var newJob: Job? = null
-                                                    newJob = pagerScope.launch {
-                                                        var committed = false
-                                                        try {
-                                                            transitionController.pendingSnapshotCapture = true
-                                                            transitionController.didCaptureSnapshot = false
-                                                            snapshotCaptureTick.intValue++
-                                                            withFrameNanos {}
-                                                            // Ensure drawWithContent had a chance to execute if the first callback preceded draw.
-                                                            if (!transitionController.didCaptureSnapshot && transitionController.pendingSnapshotCapture) {
-                                                                withFrameNanos {}
-                                                            }
-
-                                                            if (transitionController.didCaptureSnapshot) {
-                                                                snapshotPivotX.floatValue = capturedPivotX
-                                                                snapshotPivotY.floatValue = capturedPivotY
-                                                                snapshotScale.snapTo(1f)
-                                                                snapshotAlpha.snapTo(1f)
-                                                                snapshotOverlayVisible.value = true
-                                                            }
-
-                                                            val countNow = latestItemCount
-                                                            val pagingNow = latestPagingItems
-                                                            val scrollTarget = if (anchor != null && countNow > 0) {
-                                                                val keyMap = GalleryPinchZoomLogic.buildLoadedKeyIndexMap(
-                                                                    totalCount = countNow,
-                                                                    centerIndex = anchor.fallbackIndex,
-                                                                    windowRadius = 36
-                                                                ) { idx ->
-                                                                    if (idx in 0 until pagingNow.itemCount) {
-                                                                        pagingNow.peek(idx)?.gridKey
-                                                                    } else {
-                                                                        null
-                                                                    }
-                                                                }
-                                                                val resolvedIdx = GalleryPinchZoomLogic.resolveAnchorIndex(
-                                                                    anchor = anchor,
-                                                                    totalCount = countNow,
-                                                                    loadedKeyToIndex = keyMap
-                                                                )
-                                                                resolvedIdx?.let { idx ->
-                                                                    GalleryPinchZoomLogic.computeScrollTarget(
-                                                                        anchorIndex = idx,
-                                                                        desiredTopOffsetY = anchor.topOffsetY,
-                                                                        totalCount = countNow,
-                                                                        newColumns = newCols,
-                                                                        gridWidthPx = widthPx,
-                                                                        horizontalSpacingPx = spacingPx,
-                                                                        verticalSpacingPx = spacingPx,
-                                                                        headerHeightPx = headerH,
-                                                                        monthSections = sections
-                                                                    )
-                                                                }
+                                                        val padTop = latestContentPaddingTopPx
+                                                        val visibleInfos = gridState.layoutInfo.visibleItemsInfo
+                                                        val pagingSnapshot = latestPagingItems
+                                                        val entriesSnapshot = latestGridEntries
+                                                        val candidates = ArrayList<GalleryPinchZoomLogic.AnchorCandidate>(visibleInfos.size)
+                                                        for (info in visibleInfos) {
+                                                            val peeked = (if (info.index in 0 until pagingSnapshot.itemCount) {
+                                                                runCatching { pagingSnapshot.peek(info.index) }.getOrNull()
                                                             } else {
                                                                 null
-                                                            }
-
-                                                            currentColumns = newCols
-                                                            committed = true
-                                                            if (scrollTarget != null && countNow > 0) {
-                                                                gridState.requestScrollToItem(
-                                                                    index = scrollTarget.index.coerceIn(0, countNow - 1),
-                                                                    scrollOffset = scrollTarget.scrollOffset.coerceAtLeast(0)
-                                                                )
-                                                            }
-
-                                                            if (transitionController.didCaptureSnapshot) {
-                                                                val targetOutScale = if (zoomingOutToMoreCols) 0.94f else 1.06f
-                                                                val fadeJob = launch {
-                                                                    snapshotAlpha.animateTo(
-                                                                        targetValue = 0f,
-                                                                        animationSpec = tween(
-                                                                            durationMillis = 180,
-                                                                            easing = FastOutSlowInEasing
-                                                                        )
+                                                            }) ?: entriesSnapshot.getOrNull(info.index)
+                                                            if (peeked != null) {
+                                                                val isHeader = peeked is UnifiedGalleryGridEntry.MonthHeader
+                                                                if (isHeader && info.size.height > 0) {
+                                                                    transitionController.lastMeasuredHeaderHeightPx = info.size.height.toFloat()
+                                                                }
+                                                                candidates.add(
+                                                                    GalleryPinchZoomLogic.AnchorCandidate(
+                                                                        index = info.index,
+                                                                        key = peeked.gridKey,
+                                                                        isMediaTile = !isHeader,
+                                                                        x = info.offset.x,
+                                                                        y = info.offset.y,
+                                                                        width = info.size.width,
+                                                                        height = info.size.height
                                                                     )
-                                                                }
-                                                                val scaleJob = launch {
-                                                                    snapshotScale.animateTo(
-                                                                        targetValue = targetOutScale,
-                                                                        animationSpec = tween(
-                                                                            durationMillis = 180,
-                                                                            easing = FastOutSlowInEasing
-                                                                        )
-                                                                    )
-                                                                }
-                                                                fadeJob.join()
-                                                                scaleJob.join()
-                                                            }
-                                                        } finally {
-                                                            if (!committed) {
-                                                                val latestCols = GalleryPinchZoomLogic.clampColumns(
-                                                                    transitionController.pendingLogicalColumns
                                                                 )
-                                                                if (currentColumns != latestCols) {
-                                                                    currentColumns = latestCols
-                                                                }
-                                                            }
-                                                            if (transitionController.activeTransitionJob === newJob) {
-                                                                snapshotOverlayVisible.value = false
-                                                                transitionController.didCaptureSnapshot = false
-                                                                transitionController.activeTransitionJob = null
                                                             }
                                                         }
+
+                                                        val anchor = GalleryPinchZoomLogic.selectAnchor(
+                                                            visibleItems = candidates,
+                                                            centroidX = lastCentroidX,
+                                                            contentCentroidY = lastCentroidY - padTop
+                                                        )
+                                                        val capturedPivotX = GalleryPinchZoomLogic.sanitizePivot(pinchPivotX.floatValue)
+                                                        val capturedPivotY = GalleryPinchZoomLogic.sanitizePivot(pinchPivotY.floatValue)
+                                                        val widthPx = latestMaxWidthPx
+                                                        val spacingPx = latestGridSpacingPx
+                                                        val headerH = transitionController.lastMeasuredHeaderHeightPx.takeIf { it > 0f }
+                                                            ?: latestDefaultHeaderHeightPx
+                                                        val sections = latestTimelineIndex.monthSections
+
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                                                        transitionController.activeTransitionJob?.cancel()
+                                                        var newJob: Job? = null
+                                                        newJob = pagerScope.launch {
+                                                            var committed = false
+                                                            try {
+                                                                transitionController.pendingSnapshotCapture = true
+                                                                transitionController.didCaptureSnapshot = false
+                                                                snapshotCaptureTick.intValue++
+                                                                withFrameNanos {}
+                                                                if (!transitionController.didCaptureSnapshot && transitionController.pendingSnapshotCapture) {
+                                                                    withFrameNanos {}
+                                                                }
+
+                                                                if (transitionController.didCaptureSnapshot) {
+                                                                    snapshotPivotX.floatValue = capturedPivotX
+                                                                    snapshotPivotY.floatValue = capturedPivotY
+                                                                    snapshotScale.snapTo(capturedOutScale)
+                                                                    snapshotAlpha.snapTo(1f)
+                                                                    snapshotOverlayVisible.value = true
+                                                                }
+
+                                                                val countNow = latestItemCount
+                                                                val pagingNow = latestPagingItems
+                                                                val entriesNow = latestGridEntries
+                                                                val scrollTarget = if (anchor != null && countNow > 0) {
+                                                                    val keyMap = GalleryPinchZoomLogic.buildLoadedKeyIndexMap(
+                                                                        totalCount = countNow,
+                                                                        centerIndex = anchor.fallbackIndex,
+                                                                        windowRadius = 36
+                                                                    ) { idx ->
+                                                                        val entry = (if (idx in 0 until pagingNow.itemCount) {
+                                                                            runCatching { pagingNow.peek(idx) }.getOrNull()
+                                                                        } else {
+                                                                            null
+                                                                        }) ?: entriesNow.getOrNull(idx)
+                                                                        entry?.gridKey
+                                                                    }
+                                                                    val resolvedIdx = GalleryPinchZoomLogic.resolveAnchorIndex(
+                                                                        anchor = anchor,
+                                                                        totalCount = countNow,
+                                                                        loadedKeyToIndex = keyMap
+                                                                    )
+                                                                    resolvedIdx?.let { idx ->
+                                                                        GalleryPinchZoomLogic.computeScrollTarget(
+                                                                            anchorIndex = idx,
+                                                                            desiredTopOffsetY = anchor.topOffsetY,
+                                                                            totalCount = countNow,
+                                                                            newColumns = newCols,
+                                                                            gridWidthPx = widthPx,
+                                                                            horizontalSpacingPx = spacingPx,
+                                                                            verticalSpacingPx = spacingPx,
+                                                                            headerHeightPx = headerH,
+                                                                            monthSections = sections
+                                                                        )
+                                                                    }
+                                                                } else {
+                                                                    null
+                                                                }
+
+                                                                pinchPreviewScale.floatValue = 1f
+                                                                currentColumns = newCols
+                                                                committed = true
+                                                                if (scrollTarget != null && countNow > 0) {
+                                                                    gridState.requestScrollToItem(
+                                                                        index = scrollTarget.index.coerceIn(0, countNow - 1),
+                                                                        scrollOffset = scrollTarget.scrollOffset.coerceAtLeast(0)
+                                                                    )
+                                                                }
+
+                                                                // Unlock stepping as soon as the column count & anchor commit.
+                                                                withFrameNanos {}
+                                                                transitionController.isTransitionCommitting = false
+
+                                                                if (transitionController.didCaptureSnapshot) {
+                                                                    val targetOutScale = GalleryPinchZoomLogic.clampPreviewScale(
+                                                                        if (zoomingOutToMoreCols) 0.94f else 1.06f
+                                                                    )
+                                                                    val fadeJob = launch {
+                                                                        snapshotAlpha.animateTo(
+                                                                            targetValue = 0f,
+                                                                            animationSpec = tween(
+                                                                                durationMillis = 160,
+                                                                                easing = FastOutSlowInEasing
+                                                                            )
+                                                                        )
+                                                                    }
+                                                                    val scaleJob = launch {
+                                                                        snapshotScale.animateTo(
+                                                                            targetValue = targetOutScale,
+                                                                            animationSpec = tween(
+                                                                                durationMillis = 160,
+                                                                                easing = FastOutSlowInEasing
+                                                                            )
+                                                                        )
+                                                                    }
+                                                                    fadeJob.join()
+                                                                    scaleJob.join()
+                                                                }
+                                                            } finally {
+                                                                if (!committed) {
+                                                                    pinchPreviewScale.floatValue = 1f
+                                                                    val latestCols = GalleryPinchZoomLogic.clampColumns(
+                                                                        transitionController.pendingLogicalColumns
+                                                                    )
+                                                                    if (currentColumns != latestCols) {
+                                                                        currentColumns = latestCols
+                                                                    }
+                                                                }
+                                                                if (transitionController.activeTransitionJob === newJob) {
+                                                                    transitionController.isTransitionCommitting = false
+                                                                    transitionController.pendingSnapshotCapture = false
+                                                                    snapshotOverlayVisible.value = false
+                                                                    transitionController.didCaptureSnapshot = false
+                                                                    transitionController.activeTransitionJob = null
+                                                                }
+                                                            }
+                                                        }
+                                                        transitionController.activeTransitionJob = newJob
+                                                    } else {
+                                                        pinchPreviewScale.floatValue = GalleryPinchZoomLogic.clampPreviewScale(step.previewScale)
                                                     }
-                                                    transitionController.activeTransitionJob = newJob
-                                                } else {
-                                                    pinchPreviewScale.floatValue = step.previewScale
                                                 }
                                             }
                                         }
@@ -2626,34 +2676,40 @@ private fun UnifiedGalleryTimelineGrid(
                                 } while (event.changes.any { it.pressed })
                             } finally {
                                 localTracker.reset()
+                                transitionController.isTransitionCommitting = false
                                 if (gesturePinching) {
                                     val finalCols = GalleryPinchZoomLogic.clampColumns(
                                         transitionController.pendingLogicalColumns
                                     )
                                     isPinchingState.value = false
-                                    // Persist chosen column count once after the gesture finishes.
                                     if (finalCols != gestureStartCols) {
                                         latestOnGridColumnsChanged(finalCols)
                                     }
-                                    val startScale = pinchPreviewScale.floatValue
+                                    val startScale = GalleryPinchZoomLogic.clampPreviewScale(pinchPreviewScale.floatValue)
                                     if (abs(startScale - 1f) > 0.002f) {
                                         transitionController.activeSettleJob?.cancel()
                                         transitionController.activeSettleJob = pagerScope.launch {
-                                            val settleAnim = Animatable(startScale)
-                                            settleAnim.animateTo(
-                                                targetValue = 1f,
-                                                animationSpec = spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMedium
-                                                )
-                                            ) {
-                                                pinchPreviewScale.floatValue = value
+                                            try {
+                                                val settleAnim = Animatable(startScale)
+                                                settleAnim.animateTo(
+                                                    targetValue = 1f,
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                                        stiffness = Spring.StiffnessMedium
+                                                    )
+                                                ) {
+                                                    pinchPreviewScale.floatValue = GalleryPinchZoomLogic.clampPreviewScale(value)
+                                                }
+                                            } finally {
+                                                pinchPreviewScale.floatValue = 1f
                                             }
-                                            pinchPreviewScale.floatValue = 1f
                                         }
                                     } else {
                                         pinchPreviewScale.floatValue = 1f
                                     }
+                                } else {
+                                    isPinchingState.value = false
+                                    pinchPreviewScale.floatValue = 1f
                                 }
                             }
                         }
@@ -2664,9 +2720,15 @@ private fun UnifiedGalleryTimelineGrid(
                     count = lazyPagingItems.itemCount,
                     key = lazyPagingItems.itemKey { entry -> entry.gridKey },
                     span = { idx ->
-                        when (lazyPagingItems.peek(idx)) {
-                            is UnifiedGalleryGridEntry.MonthHeader -> GridItemSpan(columnCount)
-                            else -> GridItemSpan(1)
+                        val peeked = (if (idx in 0 until lazyPagingItems.itemCount) {
+                            runCatching { lazyPagingItems.peek(idx) }.getOrNull()
+                        } else {
+                            null
+                        }) ?: latestGridEntries.getOrNull(idx)
+                        if (peeked is UnifiedGalleryGridEntry.MonthHeader) {
+                            GridItemSpan(maxLineSpan)
+                        } else {
+                            GridItemSpan(1)
                         }
                     },
                     contentType = lazyPagingItems.itemContentType { entry ->
@@ -2676,7 +2738,13 @@ private fun UnifiedGalleryTimelineGrid(
                         }
                     }
                 ) { idx ->
-                    when (val entry = lazyPagingItems[idx]) {
+                    val pagedEntry = if (idx in 0 until lazyPagingItems.itemCount) {
+                        runCatching { lazyPagingItems[idx] }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val entry = pagedEntry ?: latestGridEntries.getOrNull(idx)
+                    when (entry) {
                         null -> {
                             Box(
                                 modifier = Modifier
@@ -2702,6 +2770,7 @@ private fun UnifiedGalleryTimelineGrid(
                             GalleryMonthDividerRow(
                                 label = entry.label,
                                 itemCount = entry.itemCount,
+                                isSyncing = isSyncingCloud,
                                 selectionMode = inSelectionMode,
                                 allSelected = allSectionSelected,
                                 onToggleSection = {
@@ -2761,14 +2830,15 @@ private fun UnifiedGalleryTimelineGrid(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .clipToBounds()
                         .graphicsLayer {
-                            alpha = snapshotAlpha.value.coerceIn(0f, 1f)
-                            val s = snapshotScale.value
+                            alpha = snapshotAlpha.value.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+                            val s = GalleryPinchZoomLogic.clampPreviewScale(snapshotScale.value)
                             scaleX = s
                             scaleY = s
                             transformOrigin = TransformOrigin(
-                                snapshotPivotX.floatValue,
-                                snapshotPivotY.floatValue
+                                GalleryPinchZoomLogic.sanitizePivot(snapshotPivotX.floatValue),
+                                GalleryPinchZoomLogic.sanitizePivot(snapshotPivotY.floatValue)
                             )
                         }
                         .drawBehind {
@@ -2841,6 +2911,7 @@ private fun StickyMonthPillOverlay(
 private fun GalleryMonthDividerRow(
     label: String,
     itemCount: Int,
+    isSyncing: Boolean = false,
     selectionMode: Boolean,
     allSelected: Boolean,
     onToggleSection: () -> Unit
@@ -2884,7 +2955,11 @@ private fun GalleryMonthDividerRow(
             }
         } else {
             Text(
-                text = if (itemCount == 1) "1 item" else "$itemCount items",
+                text = when {
+                    isSyncing && itemCount > 0 -> "$itemCount+ items \u2022 Syncing"
+                    itemCount == 1 -> "1 item"
+                    else -> "$itemCount items"
+                },
                 fontFamily = RobotoBoldFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp,
@@ -3045,6 +3120,7 @@ private fun UnifiedGallerySquareTileContent(
     val cloud = item.cloudFile
 
     val localCacheKey = remember(
+        item.stableKey,
         dev?.uniqueKey,
         dev?.contentUriString,
         dev?.dateModifiedSec,
@@ -3066,6 +3142,7 @@ private fun UnifiedGallerySquareTileContent(
     }
 
     val localThumbRequest = remember(
+        item.stableKey,
         localCacheKey,
         dev?.uniqueKey,
         dev?.volumeName,
@@ -3091,9 +3168,11 @@ private fun UnifiedGallerySquareTileContent(
                 .data(data)
                 .size(tilePx, tilePx)
                 .precision(Precision.INEXACT)
+                .allowHardware(false)
                 .allowRgb565(true)
                 .memoryCacheKey(localCacheKey)
                 .diskCacheKey(localCacheKey)
+                .placeholderMemoryCacheKey(localCacheKey)
                 .scale(Scale.FILL)
                 .crossfade(false)
                 .placeholder(null)
@@ -3120,7 +3199,7 @@ private fun UnifiedGallerySquareTileContent(
                 if (isFastScrollingState.value) {
                     snapshotFlow { isFastScrollingState.value }.first { !it }
                 }
-                delay(75L)
+                delay(16L)
                 onRequestCloudThumb(cloud)
             }
         }
@@ -3128,6 +3207,7 @@ private fun UnifiedGallerySquareTileContent(
 
     val cloudCacheKey = if (dev == null && cloud != null && cloudThumbFile != null) {
         remember(
+            item.stableKey,
             cloud.internalId,
             cloud.versionNumber,
             cloud.fileSize,
@@ -3141,14 +3221,16 @@ private fun UnifiedGallerySquareTileContent(
         null
     }
 
-    val cloudThumbRequest = remember(cloudCacheKey, cloudThumbFile, tilePx, context) {
+    val cloudThumbRequest = remember(item.stableKey, cloudCacheKey, cloudThumbFile, tilePx, context) {
         if (dev == null && cloudThumbFile != null && cloudCacheKey != null) {
             ImageRequest.Builder(context)
                 .data(cloudThumbFile)
                 .memoryCacheKey(cloudCacheKey)
                 .diskCacheKey(cloudCacheKey)
+                .placeholderMemoryCacheKey(cloudCacheKey)
                 .size(tilePx, tilePx)
                 .precision(Precision.INEXACT)
+                .allowHardware(false)
                 .allowRgb565(true)
                 .scale(Scale.FILL)
                 .crossfade(false)
@@ -3485,8 +3567,10 @@ private object CachedShadowedBadgeBitmaps {
         fgBitmap.recycle()
 
         val result = finalBitmap.asImageBitmap() to padPx
-        if (cache.size > 16) cache.clear()
-        cache.putIfAbsent(key, result) ?: result
+        if (cache.size < 64) {
+            cache.putIfAbsent(key, result)
+        }
+        result
     }.getOrNull()
 }
 
@@ -4025,9 +4109,9 @@ private fun GallerySearchContent(
             ) {
                 val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
                 val density = LocalDensity.current
-                val tilePx = remember(maxWidth, columnCount, density) {
-                    val colWidthPx = with(density) { (maxWidth / columnCount).toPx() }
-                    (((colWidthPx.roundToInt() / 32) * 32).coerceIn(192, 352))
+                val maxWidthPx = with(density) { maxWidth.toPx() }
+                val tilePx = remember(maxWidthPx) {
+                    GalleryPinchZoomLogic.computeSharedThumbnailBucketPx(maxWidthPx)
                 }
                 val searchClickHandler by rememberUpdatedState(onOpenUnifiedItem)
                 LazyVerticalGrid(

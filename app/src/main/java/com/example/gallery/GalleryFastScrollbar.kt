@@ -9,11 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,7 +26,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,7 +42,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.RobotoBoldFontFamily
@@ -74,9 +69,11 @@ object GalleryFastScrollMath {
         if (totalEntries <= 1) return 0f
         if (!canScrollBackward) return 0f
         if (!canScrollForward) return 1f
+        val safeFirst = firstVisibleIndex.coerceIn(0, totalEntries - 1)
         val effectiveVisible = visibleCount.coerceAtLeast(1)
         val scrollableSpan = (totalEntries - effectiveVisible).coerceAtLeast(1)
-        return (firstVisibleIndex.toFloat() / scrollableSpan.toFloat()).coerceIn(0f, 1f)
+        val raw = safeFirst.toFloat() / scrollableSpan.toFloat()
+        return if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
     }
 
     fun computeTargetEntryIndex(
@@ -85,10 +82,10 @@ object GalleryFastScrollMath {
         visibleCount: Int
     ): Int {
         if (totalEntries <= 1) return 0
-        val clamped = fraction.coerceIn(0f, 1f)
+        val clamped = if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f
         if (clamped <= 0.002f) return 0
         val effectiveVisible = visibleCount.coerceAtLeast(1)
-        val maxStartIndex = (totalEntries - effectiveVisible).coerceAtLeast(0)
+        val maxStartIndex = (totalEntries - effectiveVisible).coerceAtLeast(0).coerceAtMost(totalEntries - 1)
         if (clamped >= 0.995f) return maxStartIndex
         return (clamped * maxStartIndex.toFloat()).roundToInt().coerceIn(0, totalEntries - 1)
     }
@@ -96,14 +93,17 @@ object GalleryFastScrollMath {
     fun resolveDateLabel(
         entries: List<UnifiedGalleryGridEntry>,
         entryIndex: Int
-    ): String? = UnifiedGalleryMerger.resolveStickyHeaderLabel(entries, entryIndex)
+    ): String? {
+        if (entries.isEmpty()) return null
+        return UnifiedGalleryMerger.resolveStickyHeaderLabel(entries, entryIndex)
+    }
 }
 
 /**
- * Google Photos-style protruding right-edge fast-scroll thumb + live date/month bubble.
+ * Google Photos-style protruding right-edge fast-scroll thumb + floating top-center date pill.
  *
- * Designed specifically not to block normal tile taps or vertical grid scrolling:
- * only a compact 48dp strip along the extreme right edge intercepts vertical fast-scroll drags.
+ * Designed specifically not to block normal tile taps or vertical grid scrolling, and keeps the
+ * floating month pill centered at the top edge so it never overlaps right-column video badges.
  */
 @Composable
 fun GalleryVerticalFastScrollbar(
@@ -136,6 +136,7 @@ fun GalleryVerticalFastScrollbar(
 
     val colors = TeleVaultTheme.colors
     val density = LocalDensity.current
+    val latestResolveDateLabel by androidx.compose.runtime.rememberUpdatedState(resolveDateLabel)
 
     val canScrollVertically by remember(gridState) {
         derivedStateOf { gridState.canScrollBackward || gridState.canScrollForward }
@@ -145,20 +146,24 @@ fun GalleryVerticalFastScrollbar(
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var isRecentlyActive by remember { mutableStateOf(false) }
+    var showDatePillRecently by remember { mutableStateOf(false) }
 
     LaunchedEffect(isDragging) {
         onDraggingChanged(isDragging)
     }
 
-    // Auto-appear on scroll or drag and smoothly fade out after 1.2s of inactivity.
+    // Thumb stays visible briefly; floating month pill fades promptly once scroll stops.
     LaunchedEffect(gridState, isDragging) {
         snapshotFlow { gridState.isScrollInProgress || isDragging }
             .distinctUntilChanged()
             .collectLatest { active ->
                 if (active) {
                     isRecentlyActive = true
+                    showDatePillRecently = true
                 } else {
-                    delay(1_200L)
+                    delay(550L)
+                    showDatePillRecently = false
+                    delay(450L)
                     isRecentlyActive = false
                 }
             }
@@ -176,49 +181,68 @@ fun GalleryVerticalFastScrollbar(
         }
     }
 
-    val activeFraction = if (isDragging) dragFraction else scrollFraction
+    val activeFraction = (if (isDragging) dragFraction else scrollFraction).let {
+        if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
+    }
     val dragTargetFlow = remember { MutableStateFlow<Int?>(null) }
 
     // Conflated seeker prevents coroutine pileup when dragging quickly at 120Hz.
     LaunchedEffect(gridState, totalEntries) {
         dragTargetFlow.collectLatest { targetIdx ->
             if (targetIdx != null && isDragging && totalEntries > 0) {
-                gridState.scrollToItem(targetIdx.coerceIn(0, totalEntries - 1))
+                val layoutTotal = gridState.layoutInfo.totalItemsCount
+                val upperBound = if (layoutTotal > 0) minOf(totalEntries, layoutTotal) - 1 else totalEntries - 1
+                if (upperBound >= 0) {
+                    runCatching {
+                        gridState.scrollToItem(targetIdx.coerceIn(0, upperBound))
+                    }
+                }
             }
         }
     }
 
-    val activeEntryIndex by remember(totalEntries, isDragging, activeFraction, gridState) {
+    val activeEntryIndex by remember(totalEntries, isDragging, gridState) {
         derivedStateOf {
-            if (isDragging) {
+            if (totalEntries <= 0) {
+                0
+            } else if (isDragging) {
+                val frac = if (dragFraction.isFinite()) dragFraction.coerceIn(0f, 1f) else 0f
                 GalleryFastScrollMath.computeTargetEntryIndex(
-                    fraction = activeFraction,
+                    fraction = frac,
                     totalEntries = totalEntries,
                     visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(6)
                 )
             } else {
-                gridState.firstVisibleItemIndex.coerceIn(0, (totalEntries - 1).coerceAtLeast(0))
+                gridState.firstVisibleItemIndex.coerceIn(0, totalEntries - 1)
             }
         }
     }
 
-    val dateLabel by remember(totalEntries, activeEntryIndex, resolveDateLabel) {
+    val dateLabel by remember(totalEntries, gridState) {
         derivedStateOf {
-            resolveDateLabel(activeEntryIndex)
+            if (totalEntries <= 0) null
+            else runCatching {
+                latestResolveDateLabel(activeEntryIndex.coerceIn(0, totalEntries - 1))
+            }.getOrNull()
         }
     }
 
     val thumbHeightDp = 44.dp
     val thumbWidthDp = 36.dp
-    val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+    val thumbHeightPx = with(density) { thumbHeightDp.toPx() }.let {
+        if (it.isFinite() && it > 0f) it else 1f
+    }
     val showHandle = isRecentlyActive || isDragging || gridState.isScrollInProgress
+    val showDatePill = (isDragging || (gridState.isScrollInProgress && gridState.canScrollBackward) || (showDatePillRecently && gridState.canScrollBackward)) &&
+        !dateLabel.isNullOrBlank()
 
     BoxWithConstraints(
         modifier = modifier
             .padding(top = 12.dp, bottom = bottomPadding + 16.dp)
             .testTag("gallery_fast_scrollbar")
     ) {
-        val trackHeightPx = with(density) { maxHeight.toPx() }
+        val rawTrackHeightPx = with(density) { maxHeight.toPx() }
+        val trackHeightPx = if (rawTrackHeightPx.isFinite() && rawTrackHeightPx > 0f) rawTrackHeightPx else 1f
         val usableTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
 
         // Right-edge 48dp gesture strip aligned at End so normal grid tiles remain 100% unobstructed.
@@ -230,9 +254,12 @@ fun GalleryVerticalFastScrollbar(
                 .pointerInput(totalEntries, usableTravelPx, thumbHeightPx) {
                     detectVerticalDragGestures(
                         onDragStart = { offset ->
+                            if (totalEntries <= 0) return@detectVerticalDragGestures
                             isDragging = true
                             isRecentlyActive = true
-                            val fraction = ((offset.y - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+                            showDatePillRecently = true
+                            val rawFraction = (offset.y - thumbHeightPx / 2f) / usableTravelPx
+                            val fraction = if (rawFraction.isFinite()) rawFraction.coerceIn(0f, 1f) else 0f
                             dragFraction = fraction
                             val visible = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(6)
                             dragTargetFlow.value = GalleryFastScrollMath.computeTargetEntryIndex(
@@ -242,8 +269,10 @@ fun GalleryVerticalFastScrollbar(
                             )
                         },
                         onVerticalDrag = { change, _ ->
+                            if (totalEntries <= 0) return@detectVerticalDragGestures
                             change.consume()
-                            val fraction = ((change.position.y - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+                            val rawFraction = (change.position.y - thumbHeightPx / 2f) / usableTravelPx
+                            val fraction = if (rawFraction.isFinite()) rawFraction.coerceIn(0f, 1f) else 0f
                             dragFraction = fraction
                             val visible = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(6)
                             dragTargetFlow.value = GalleryFastScrollMath.computeTargetEntryIndex(
@@ -264,69 +293,66 @@ fun GalleryVerticalFastScrollbar(
                 }
         )
 
+        // Floating month pill centered horizontally at top so it never overlaps right-column video duration badges.
+        AnimatedVisibility(
+            visible = showDatePill,
+            enter = fadeIn(tween(110, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(180, easing = FastOutSlowInEasing)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 4.dp, start = 48.dp, end = 64.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .shadow(elevation = 6.dp, shape = RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .padding(horizontal = 16.dp, vertical = 7.dp)
+                    .testTag("gallery_fast_scroll_date_pill")
+            ) {
+                Text(
+                    text = dateLabel.orEmpty(),
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = colors.text,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Protruding circular/pill handle matching Google Photos right-edge thumb (no nested AnimatedVisibility).
         AnimatedVisibility(
             visible = showHandle,
             enter = fadeIn(tween(150, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(320, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(280, easing = FastOutSlowInEasing)),
             modifier = Modifier.align(Alignment.TopEnd)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.graphicsLayer {
-                    translationY = ((if (isDragging) dragFraction else scrollFraction) * usableTravelPx)
-                        .coerceIn(0f, usableTravelPx)
-                }
-            ) {
-                AnimatedVisibility(
-                    visible = (isDragging || gridState.isScrollInProgress) && !dateLabel.isNullOrBlank(),
-                    enter = fadeIn(tween(110, easing = FastOutSlowInEasing)),
-                    exit = fadeOut(tween(180, easing = FastOutSlowInEasing))
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .shadow(elevation = 6.dp, shape = RoundedCornerShape(999.dp))
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.surface)
-                                .padding(horizontal = 14.dp, vertical = 7.dp)
-                                .testTag("gallery_fast_scroll_date_pill")
-                        ) {
-                            Text(
-                                text = dateLabel.orEmpty(),
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                color = colors.text,
-                                maxLines = 1
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .graphicsLayer {
+                        val rawY = activeFraction * usableTravelPx
+                        translationY = if (rawY.isFinite()) rawY.coerceIn(0f, usableTravelPx) else 0f
                     }
-                }
-
-                // Protruding circular/pill handle matching Google Photos right-edge thumb
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .width(thumbWidthDp)
-                        .height(thumbHeightDp)
-                        .shadow(
-                            elevation = if (isDragging) 8.dp else 5.dp,
-                            shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
-                        )
-                        .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
-                        .background(if (isDragging) colors.accent else colors.surface)
-                        .semantics { contentDescription = "Fast scroll timeline" }
-                        .testTag("gallery_fast_scroll_thumb")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.UnfoldMore,
-                        contentDescription = "Drag to fast scroll",
-                        tint = if (isDragging) colors.onAccent else colors.text,
-                        modifier = Modifier.size(20.dp)
+                    .minimumInteractiveComponentSize()
+                    .width(thumbWidthDp)
+                    .height(thumbHeightDp)
+                    .shadow(
+                        elevation = if (isDragging) 8.dp else 5.dp,
+                        shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
                     )
-                }
+                    .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
+                    .background(if (isDragging) colors.accent else colors.surface)
+                    .semantics { contentDescription = "Fast scroll timeline" }
+                    .testTag("gallery_fast_scroll_thumb")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UnfoldMore,
+                    contentDescription = "Drag to fast scroll",
+                    tint = if (isDragging) colors.onAccent else colors.text,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

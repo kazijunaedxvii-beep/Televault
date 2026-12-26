@@ -79,12 +79,27 @@ object GalleryPinchZoomLogic {
         return cx to cy
     }
 
+    const val MIN_PREVIEW_SCALE: Float = 0.88f
+    const val MAX_PREVIEW_SCALE: Float = 1.12f
+
+    /** Clamps any preview or transition scale strictly finite and positive so layers can never flip or collapse. */
+    fun clampPreviewScale(scale: Float): Float {
+        if (!scale.isFinite() || scale <= 0f) return 1f
+        return scale.coerceIn(MIN_PREVIEW_SCALE, MAX_PREVIEW_SCALE)
+    }
+
     /** Normalizes a Y coordinate to a safe transform-origin pivot inside `[0.12f, 0.88f]`. */
     fun computeSafePivot(position: Float, containerSize: Float): Float {
         if (!position.isFinite() || !containerSize.isFinite() || containerSize <= 0f) return 0.5f
         val raw = position / containerSize
         if (!raw.isFinite()) return 0.5f
         return raw.coerceIn(0.12f, 0.88f)
+    }
+
+    /** Sanitizes an existing normalized pivot fraction so TransformOrigin never receives NaN or Infinity. */
+    fun sanitizePivot(pivot: Float): Float {
+        if (!pivot.isFinite()) return 0.5f
+        return pivot.coerceIn(0.12f, 0.88f)
     }
 
     /**
@@ -140,10 +155,10 @@ object GalleryPinchZoomLogic {
                 initialSpanPx = spanPx
                 previousSpanPx = spanPx
                 return StepResult(
-                    engaged = false,
+                    engaged = isEngaged,
                     newColumns = safeCols,
                     stepped = false,
-                    previewScale = 1f
+                    previewScale = computePreviewScale(safeCols, logScale)
                 )
             }
 

@@ -53,7 +53,6 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Lock-free, thread-safe java.time formatters replacing per-row Calendar & SimpleDateFormat allocations.
@@ -165,7 +164,7 @@ object FastDateFormatter {
  * items never execute synchronous File.exists()/length() syscalls on the UI thread during scrolling.
  */
 object VerifiedMediaPathCache {
-    private val verifiedCache = ConcurrentHashMap<String, Boolean>(512)
+    private val verifiedCache = com.example.gallery.BoundedLruCache<String, Boolean>(8192)
 
     fun peekIfKnownValid(path: String?): Boolean? {
         if (path.isNullOrBlank()) return false
@@ -173,10 +172,8 @@ object VerifiedMediaPathCache {
     }
 
     fun markValidity(path: String, isValid: Boolean) {
-        if (verifiedCache.size > 2048) {
-            verifiedCache.clear()
-        }
-        verifiedCache[path] = isValid
+        if (path.isBlank()) return
+        verifiedCache.put(path, isValid)
     }
 
     fun invalidate(path: String?) {

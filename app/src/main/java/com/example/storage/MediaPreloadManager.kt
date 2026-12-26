@@ -228,7 +228,7 @@ class MediaPreloadManager @Inject constructor(
             for (entry in queuedThumbnailKeys.values) {
                 if (best == null ||
                     entry.priority > best.priority ||
-                    (entry.priority == best.priority && entry.sequence > best.sequence)
+                    (entry.priority == best.priority && entry.sequence < best.sequence)
                 ) {
                     best = entry
                 }
@@ -438,7 +438,7 @@ class MediaPreloadManager @Inject constructor(
 
     companion object {
         const val THUMB_WORKER_COUNT = 3
-        const val MAX_PENDING_THUMBS = 24
+        const val MAX_PENDING_THUMBS = 128
         const val PRIORITY_VISIBLE_THUMB = 10
         const val PRIORITY_LOOKAHEAD_THUMB = 7
         const val PRIORITY_TRAILING_THUMB = 4

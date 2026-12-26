@@ -85,6 +85,7 @@ fun CoverThumb(
         label = "thumb_reveal_alpha"
     )
 
+    val keepOpaqueBackdrop = resolvedPlaceholderBg != Color.Transparent
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -110,7 +111,7 @@ fun CoverThumb(
                 .fillMaxSize()
                 .clip(innerShape)
                 .background(
-                    if (model != null && !loadFailed && imageLoaded) {
+                    if (model != null && !loadFailed && imageLoaded && (!smoothReveal || revealAlpha >= 0.999f) && !keepOpaqueBackdrop) {
                         Color.Transparent
                     } else {
                         resolvedPlaceholderBg
@@ -144,10 +145,7 @@ fun CoverThumb(
                             .then(
                                 if (smoothReveal && revealAlpha < 0.999f) {
                                     Modifier.graphicsLayer {
-                                        alpha = revealAlpha
-                                        val settleScale = 1.035f - (0.035f * revealAlpha)
-                                        scaleX = settleScale
-                                        scaleY = settleScale
+                                        alpha = revealAlpha.coerceIn(0f, 1f)
                                     }
                                 } else {
                                     Modifier

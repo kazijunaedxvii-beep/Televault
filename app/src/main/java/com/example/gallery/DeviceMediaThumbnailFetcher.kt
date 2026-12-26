@@ -159,13 +159,14 @@ class DeviceMediaThumbnailFetcher(
         }
         try {
             val rawBitmap = loadThumbnailBitmap(uri, cancellationSignal) ?: return@withContext null
-            if (cancellationSignal.isCanceled || isDeviceKeyDeletedGuard?.invoke(data.uniqueKey) == true) {
+            if (rawBitmap.isRecycled || cancellationSignal.isCanceled || isDeviceKeyDeletedGuard?.invoke(data.uniqueKey) == true) {
                 if (!rawBitmap.isRecycled) rawBitmap.recycle()
                 return@withContext null
             }
 
             val targetMaxPx = max(data.widthPx, data.heightPx).coerceIn(160, 420)
             val sizedBitmap = downscaleIfOversized(rawBitmap, targetMaxPx)
+            if (sizedBitmap.isRecycled) return@withContext null
 
             // 2. Persist compact thumbnail in Coil's bounded disk cache asynchronously
             // so the visible tile renders immediately without waiting for JPEG compression + commit.
@@ -436,6 +437,7 @@ class DeviceMediaThumbnailFetcher(
         }
 
         internal fun downscaleIfOversized(raw: Bitmap, targetMaxPx: Int): Bitmap {
+            if (raw.isRecycled) return raw
             val maxDim = max(raw.width, raw.height)
             if (maxDim <= (targetMaxPx * 1.35f).toInt() || raw.width <= 0 || raw.height <= 0) {
                 return raw
@@ -451,7 +453,7 @@ class DeviceMediaThumbnailFetcher(
                 val dstRect = android.graphics.Rect(0, 0, dstW, dstH)
                 val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                 canvas.drawBitmap(raw, srcRect, dstRect, paint)
-                if (!raw.isRecycled) {
+                if (scaled !== raw && !raw.isRecycled) {
                     raw.recycle()
                 }
                 scaled
@@ -565,10 +567,10 @@ class DeviceMediaThumbnailFetcher(
     }
 
     private fun rotateBitmap(bmp: Bitmap, degrees: Float): Bitmap {
-        if (degrees % 360f == 0f) return bmp
+        if (bmp.isRecycled || degrees % 360f == 0f) return bmp
         val matrix = Matrix().apply { postRotate(degrees) }
         val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-        if (rotated !== bmp) bmp.recycle()
+        if (rotated !== bmp && !bmp.isRecycled) bmp.recycle()
         return rotated
     }
 
