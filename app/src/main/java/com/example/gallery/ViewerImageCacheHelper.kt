@@ -1,5 +1,6 @@
 package com.example.gallery
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import coil.annotation.ExperimentalCoilApi
@@ -411,12 +412,26 @@ object ViewerPaginationHelper {
         context: Context? = null,
         targetPx: Int = 1440
     ): Int {
+        if (targetPx >= 2048) return 1
+        if (context == null) return 2
+        val am = runCatching {
+            context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        }.getOrNull()
+        if (am?.isLowRamDevice == true) return 1
+        val memInfo = ActivityManager.MemoryInfo()
+        val hasSysMemInfo = runCatching {
+            am?.getMemoryInfo(memInfo)
+            memInfo.totalMem > 0L
+        }.getOrDefault(false)
+        if (hasSysMemInfo && (memInfo.lowMemory || memInfo.availMem < 128L * 1024L * 1024L)) {
+            return 1
+        }
         val runtime = Runtime.getRuntime()
         val maxMem = runtime.maxMemory()
         val totalMem = runtime.totalMemory()
         val freeMem = runtime.freeMemory()
         val availableMemBytes = maxMem - (totalMem - freeMem)
-        return if (availableMemBytes < 64L * 1024L * 1024L || targetPx >= 2048) {
+        return if (availableMemBytes < 64L * 1024L * 1024L) {
             1
         } else {
             2
