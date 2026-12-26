@@ -215,6 +215,12 @@ fun DeviceMediaViewerScreen(
         isActiveZoomed = false
     }
 
+    var hasSeenScroll by remember { mutableStateOf(false) }
+    var thumbPreloadTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(pagerState.isScrollInProgress) {
+        if (pagerState.isScrollInProgress) hasSeenScroll = true
+    }
+
     val uriStatesByKey = remember { mutableStateMapOf<String, DeviceViewerUriState>() }
     val retryNonceByKey = remember { mutableStateMapOf<String, Int>() }
     val autoRecoverAttemptedUriByKey = remember { mutableStateMapOf<String, String>() }
@@ -270,18 +276,80 @@ fun DeviceMediaViewerScreen(
         }
     }
 
-    // Keep adjacent preload requests alive until the page moves out of the [current-1, current+1] window
-    // or the viewer leaves composition (previously finally cancelled them synchronously right after enqueue).
+    // Keep adjacent preload requests alive until pages leave the preload window:
+    // - Lightweight 384px thumbnails preload at radius 3 on currentPage so fast flings never flash black.
+    // - Full-resolution device photo preloads wait for settledPage (+120ms debounce) so flings don't waste I/O.
     val activePreloadHandles = remember { mutableMapOf<String, Disposable>() }
+    val activeThumbPreloadHandles = remember { mutableMapOf<String, Disposable>() }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
             activePreloadHandles.values.forEach { it.dispose() }
             activePreloadHandles.clear()
+            activeThumbPreloadHandles.values.forEach { it.dispose() }
+            activeThumbPreloadHandles.clear()
         }
     }
-    LaunchedEffect(pagerState.currentPage, pagerItems, viewerTargetPx, lastHandledExternalKey) {
+    LaunchedEffect(pagerState.currentPage, pagerItems.size, lastHandledExternalKey) {
         if (lastHandledExternalKey == null || pagerItems.isEmpty()) return@LaunchedEffect
-        val current = pagerState.currentPage
+        val thumbIndices = ViewerPaginationHelper.computeThumbPreloadIndices(
+            currentPage = pagerState.currentPage,
+            totalCount = pagerItems.size,
+            radius = 3
+        )
+        val thumbDesiredKeys = HashSet<String>(thumbIndices.size)
+        for (i in thumbIndices) thumbDesiredKeys.add(pagerItems[i].uniqueKey)
+
+        val thumbIter = activeThumbPreloadHandles.entries.iterator()
+        while (thumbIter.hasNext()) {
+            val entry = thumbIter.next()
+            if (entry.key !in thumbDesiredKeys) {
+                entry.value.dispose()
+                thumbIter.remove()
+            }
+        }
+
+        for (adjIdx in thumbIndices) {
+            currentCoroutineContext().ensureActive()
+            val adjItem = pagerItems.getOrNull(adjIdx) ?: continue
+            if (adjItem.isVideo || activeThumbPreloadHandles.containsKey(adjItem.uniqueKey)) continue
+            val stableThumbKey = "dev_thumb_${adjItem.uniqueKey}"
+            if (ViewerImageCacheHelper.getCachedBitmapInMemory(context, stableThumbKey) != null) continue
+            val thumbFile = withContext(Dispatchers.IO) {
+                ViewerImageCacheHelper.resolveCachedThumbnailFileForItem(
+                    context = context,
+                    deviceUniqueKey = adjItem.uniqueKey,
+                    sizeBytes = adjItem.sizeBytes,
+                    dateTakenMs = adjItem.sortTimestampMs,
+                    cloudThumbFile = null,
+                    dateModifiedSec = adjItem.dateModifiedSec,
+                    volumeName = adjItem.volumeName
+                )
+            }
+            if (thumbFile != null) {
+                ViewerImageCacheHelper.preloadThumbForViewerWithKey(
+                    context = context,
+                    thumbFile = thumbFile,
+                    thumbCacheKey = stableThumbKey,
+                    onComplete = { thumbPreloadTick++ }
+                )?.let { activeThumbPreloadHandles[adjItem.uniqueKey] = it }
+            }
+        }
+    }
+    LaunchedEffect(
+        pagerState.settledPage,
+        pagerState.isScrollInProgress,
+        pagerItems,
+        viewerTargetPx,
+        lastHandledExternalKey
+    ) {
+        if (lastHandledExternalKey == null || pagerItems.isEmpty() || pagerState.isScrollInProgress) {
+            return@LaunchedEffect
+        }
+        if (hasSeenScroll) {
+            delay(120L)
+            if (pagerState.isScrollInProgress) return@LaunchedEffect
+        }
+        val current = pagerState.settledPage
         val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, viewerTargetPx)
         val desiredIndices = ViewerPaginationHelper.computePreloadIndices(
             currentPage = current,
@@ -547,13 +615,23 @@ fun DeviceMediaViewerScreen(
                         val retryNonce = retryNonceByKey[pageItem.uniqueKey] ?: 0
                         val uriState = uriStatesByKey[pageItem.uniqueKey]
 
-                        LaunchedEffect(pageItem.uniqueKey, pageItem.contentUriString, retryNonce) {
+                        val isSettledPage = (pageIndex == pagerState.settledPage && !pagerState.isScrollInProgress)
+                        LaunchedEffect(pageItem.uniqueKey, pageItem.contentUriString, retryNonce, isSettledPage) {
                             val forceRetry = retryNonce > 0
+                            if (!isSettledPage && !forceRetry) {
+                                return@LaunchedEffect
+                            }
                             val existing = uriStatesByKey[pageItem.uniqueKey]
                             if (!forceRetry && existing is DeviceViewerUriState.Ready &&
                                 existing.uri.toString() == pageItem.contentUriString
                             ) {
                                 return@LaunchedEffect
+                            }
+                            if (!forceRetry && hasSeenScroll) {
+                                delay(120L)
+                                if (pagerState.isScrollInProgress || pagerState.settledPage != pageIndex) {
+                                    return@LaunchedEffect
+                                }
                             }
                             uriStatesByKey[pageItem.uniqueKey] = DeviceViewerUriState.Checking
                             val nextState: DeviceViewerUriState = try {
@@ -583,30 +661,32 @@ fun DeviceMediaViewerScreen(
                             uriStatesByKey[pageItem.uniqueKey] = nextState
                         }
 
+                        val stableThumbCacheKey = "dev_thumb_${pageItem.uniqueKey}"
                         val memThumbMemoryKey = remember(
                             pageItem.uniqueKey,
                             pageItem.dateModifiedSec,
                             pageItem.sizeBytes,
-                            pageItem.volumeName
+                            pageItem.volumeName,
+                            pageItem.contentUriString,
+                            thumbPreloadTick
                         ) {
                             ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                                 context = context,
                                 deviceUniqueKey = pageItem.uniqueKey,
                                 sizeBytes = pageItem.sizeBytes,
                                 dateModifiedSec = pageItem.dateModifiedSec,
-                                volumeName = pageItem.volumeName
+                                volumeName = pageItem.volumeName,
+                                additionalKeyCandidates = listOf(stableThumbCacheKey),
+                                contentUriString = pageItem.contentUriString
                             )
                         }
                         val memThumbBitmap: android.graphics.Bitmap? = remember(
                             pageItem.uniqueKey,
-                            memThumbMemoryKey
+                            memThumbMemoryKey,
+                            thumbPreloadTick
                         ) {
-                            memThumbMemoryKey?.let { key ->
-                                coil.Coil.imageLoader(context).memoryCache
-                                    ?.get(coil.memory.MemoryCache.Key(key))
-                                    ?.bitmap
-                                    ?.takeIf { !it.isRecycled }
-                            }
+                            ViewerImageCacheHelper.getCachedBitmapInMemory(context, memThumbMemoryKey)
+                                ?: ViewerImageCacheHelper.getCachedBitmapInMemory(context, stableThumbCacheKey)
                         }
                         val diskThumbFile by produceState<File?>(
                             initialValue = null,
@@ -650,12 +730,14 @@ fun DeviceMediaViewerScreen(
                                 localUriForRegion = resolvedUri?.toString(),
                                 thumbnailPreviewData = thumbPreviewData,
                                 placeholderMemoryCacheKey = memThumbMemoryKey,
+                                thumbCacheKey = stableThumbCacheKey,
                                 cacheKey = viewerKey,
                                 contentDescription = pageItem.displayName,
                                 resetKey = viewerKey,
                                 isExternalLoading = isCheckingUri,
                                 externalErrorMessage = unavailableReason,
                                 isCurrentPage = isCurrentPage,
+                                isScrollInProgress = pagerState.isScrollInProgress,
                                 onAutoRecover = {
                                     val currentUriKey = effectiveUriString
                                     if (autoRecoverAttemptedUriByKey[pageItem.uniqueKey] != currentUriKey) {

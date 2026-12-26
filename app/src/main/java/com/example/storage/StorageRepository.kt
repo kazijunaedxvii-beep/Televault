@@ -2158,6 +2158,21 @@ class StorageRepository @Inject constructor(
         )
     }
 
+    private fun cancelViewerOnlyDownload(internalId: String, cause: CancellationException) {
+        if (trackedDownloadIds.contains(internalId)) return
+        val fileId = activeDownloadFileIds.remove(internalId)
+        if (fileId != null) {
+            downloadFileIdToInternalId.remove(fileId)
+            runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+            val current = _activeDownloadProgress.value.toMutableMap()
+            if (current.remove(fileId) != null) {
+                _activeDownloadProgress.value = current
+            }
+        }
+        activeDownloadJobs.remove(internalId)?.cancel(cause)
+        inFlightDownloads.remove(internalId)?.cancel(cause)
+    }
+
     private fun saveDownloadIntent(internalId: String, mode: String) {
         galleryExportPrefs.edit().putString("mode_$internalId", mode).apply()
     }
@@ -3486,7 +3501,12 @@ class StorageRepository @Inject constructor(
                     "TV_VIEWER_PERF",
                     "repoOpenDone cloudKey=$cloudKey outcome=OWNER_CANCEL ms=${SystemClock.elapsedRealtime() - t0}"
                 )
-                // Cancel waiters rather than failing them with a terminal error so they can cleanly retry.
+                // Cancel viewer-only (untracked, non-pinned) TDLib downloads immediately so fast
+                // pager flings don't keep downloading intermediate high-res images and starve the
+                // settled page. Waiters are cancelled rather than failed so retries stay clean.
+                if (!entity.isOfflinePinned && !trackedDownloadIds.contains(internalId)) {
+                    cancelViewerOnlyDownload(internalId, ce)
+                }
                 newDeferred.cancel(ce)
                 throw ce
             } catch (t: Throwable) {

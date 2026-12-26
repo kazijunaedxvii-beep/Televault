@@ -11,8 +11,12 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -38,6 +42,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BrokenImage
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -84,6 +89,7 @@ import com.example.ui.theme.NeuCard
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.TeleVaultTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -131,6 +137,7 @@ fun SubsampledPhotoCanvas(
     onZoomChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     isCurrentPage: Boolean = true,
+    isScrollInProgress: Boolean = false,
     networkTier: NetworkQualityTier = NetworkQualityTier.FAST
 ) {
     val palette = TeleVaultTheme.colors
@@ -336,6 +343,7 @@ fun SubsampledPhotoCanvas(
         // Waits until active gesture ends so dragging stays locked to 60–120 FPS with zero frame drops.
         LaunchedEffect(
             isCurrentPage,
+            isScrollInProgress,
             isGestureActive,
             scale,
             offsetX,
@@ -350,8 +358,8 @@ fun SubsampledPhotoCanvas(
                 regionTile = null
                 return@LaunchedEffect
             }
-            if (isGestureActive) {
-                // Keep previous sharp tile visible while finger moves; decode refreshed region on settle.
+            if (isScrollInProgress || isGestureActive) {
+                // Keep previous sharp tile visible while finger/pager moves; decode refreshed region on settle.
                 return@LaunchedEffect
             }
             val targetUri = effectiveRegionUri
@@ -380,6 +388,10 @@ fun SubsampledPhotoCanvas(
         DisposableEffect(resetKey, fullCacheKey, effectiveRegionUri) {
             onDispose {
                 regionTile = null
+            }
+        }
+        DisposableEffect(resetKey, fullCacheKey) {
+            onDispose {
                 fallbackBitmap = null
             }
         }
@@ -571,8 +583,44 @@ fun SubsampledPhotoCanvas(
                     rotationZ = inlinePreviewRotationDeg
                 }
 
-            // 1. Cached thumbnail visible immediately with subtle blur while full image decodes asynchronously.
-            // Smoothly unblurs and stays underneath until the full image crossfade completes (no blank flash).
+            // 0. Subtle non-blank fallback placeholder whenever neither a RAM thumbnail nor the full image
+            // is ready to draw yet — prevents solid #000000 flashes during fast flings or State.Empty gaps.
+            if (!fullLoaded && !hasError && lowResBitmap == null) {
+                val placeholderAlpha = if (isCurrentPage && animationsEnabled) {
+                    val pulse = rememberInfiniteTransition(label = "viewerPlaceholderPulse")
+                    val animatedAlpha by pulse.animateFloat(
+                        initialValue = 0.14f,
+                        targetValue = 0.28f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "viewerPlaceholderAlpha"
+                    )
+                    animatedAlpha
+                } else {
+                    0.18f
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(96.dp)
+                        .background(
+                            color = palette.surfaceMuted.copy(alpha = placeholderAlpha),
+                            shape = RoundedCornerShape(18.dp)
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Image,
+                        contentDescription = null,
+                        tint = palette.mutedText.copy(alpha = (placeholderAlpha * 2.2f).coerceAtMost(0.65f)),
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+            }
+
+            // 1. Cached thumbnail visible immediately while full image decodes asynchronously.
+            // Stays underneath until the full image crossfade completes (no blank flash).
             if (hasThumbnailPreview && (fullRevealAlpha < 0.99f || hasError)) {
                 val basePreviewMod = if (hasError) {
                     // Never allow zooming into a tiny thumbnail preview when original is unavailable
@@ -604,6 +652,7 @@ fun SubsampledPhotoCanvas(
             val fullImageTransformModifier = transformModifier.graphicsLayer {
                 alpha = when {
                     resolvedInstantly -> if (fullLoaded) 1f else 0f
+                    lowResBitmap == null && !placeholderMemoryCacheKey.isNullOrBlank() -> 1f
                     !hasThumbnailPreview -> 1f
                     else -> fullRevealAlpha
                 }
@@ -685,13 +734,18 @@ fun SubsampledPhotoCanvas(
                                 isCoilLoading = true
                                 coilErrorDetail = null
                                 scope.launch {
-                                    val rescued = runCatching {
+                                    val rescued = try {
                                         ResilientImageDecoder.decodePayloadSafely(
                                             context = context,
                                             payload = imageData,
                                             targetMaxPx = viewerTargetPx
                                         )
-                                    }.getOrNull()
+                                    } catch (ce: CancellationException) {
+                                        isCoilLoading = false
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
                                     if (rescued != null && !rescued.isRecycled) {
                                         fallbackBitmap = rescued
                                         fullLoaded = true

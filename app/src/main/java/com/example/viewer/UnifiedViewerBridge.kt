@@ -370,11 +370,20 @@ fun TeleVaultPhotoViewerRouteHost(
             val cloudId = item.cloudInternalId
             val cloud = if (cloudId != null) latestCloudFilesById[cloudId] else null
             val thumbPath = cloud?.thumbnailLocalPath?.takeIf { it.isNotBlank() }
-            if (cloud == null || thumbPath == null) {
+            val cachedPath = cloud?.localCachedPath?.takeIf { it.isNotBlank() && it != thumbPath }
+            if (cloud == null || (thumbPath == null && cachedPath == null)) {
                 emptyList()
             } else {
-                val prefix = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, thumbPath)
-                gridBuckets.map { px -> "${prefix}_$px" }
+                buildList {
+                    if (thumbPath != null) {
+                        val prefix = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, thumbPath)
+                        for (px in gridBuckets) add("${prefix}_$px")
+                    }
+                    if (cachedPath != null) {
+                        val prefix = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, cachedPath)
+                        for (px in gridBuckets) add("${prefix}_$px")
+                    }
+                }
             }
         }
         resolver

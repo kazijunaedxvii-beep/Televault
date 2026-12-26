@@ -266,7 +266,8 @@ object ViewerImageCacheHelper {
         sizeBytes: Long,
         dateModifiedSec: Long = -1L,
         volumeName: String? = null,
-        additionalKeyCandidates: List<String> = emptyList()
+        additionalKeyCandidates: List<String> = emptyList(),
+        contentUriString: String? = null
     ): String? {
         val memCache = context.imageLoader.memoryCache ?: return null
         if (!deviceUniqueKey.isNullOrBlank()) {
@@ -282,6 +283,20 @@ object ViewerImageCacheHelper {
             }
             val normalizedVol = DeviceMediaThumbnailFetcher.normalizeVolume(volumeName)
             for (px in THUMB_LOOKUP_BUCKETS) {
+                if (!contentUriString.isNullOrBlank()) {
+                    val exactGridKey = DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
+                        uniqueKey = deviceUniqueKey,
+                        contentUriString = contentUriString,
+                        dateModifiedSec = dateModifiedSec,
+                        sizeBytes = sizeBytes,
+                        volumeName = volumeName,
+                        widthPx = px,
+                        heightPx = px
+                    )
+                    if (memCache[MemoryCache.Key(exactGridKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
+                        return exactGridKey
+                    }
+                }
                 val galleryKey = "device_gallery_${deviceUniqueKey}_${normalizedVol}_${dateModifiedSec}_${sizeBytes}_$px"
                 if (memCache[MemoryCache.Key(galleryKey)]?.bitmap?.takeIf { !it.isRecycled } != null) {
                     return galleryKey
@@ -351,7 +366,8 @@ object ViewerImageCacheHelper {
     fun preloadThumbForViewerWithKey(
         context: Context,
         thumbFile: File?,
-        thumbCacheKey: String
+        thumbCacheKey: String,
+        onComplete: (() -> Unit)? = null
     ): Disposable? {
         if (thumbFile == null || thumbCacheKey.isBlank()) return null
         if (hasViewerBitmapInMemory(context, thumbCacheKey)) return null
@@ -367,7 +383,10 @@ object ViewerImageCacheHelper {
             .diskCachePolicy(CachePolicy.DISABLED)
             .crossfade(false)
             .listener(
-                onSuccess = { _, _ -> inFlightPreloadKeys.remove(thumbCacheKey) },
+                onSuccess = { _, _ ->
+                    inFlightPreloadKeys.remove(thumbCacheKey)
+                    onComplete?.invoke()
+                },
                 onError = { _, _ -> inFlightPreloadKeys.remove(thumbCacheKey) },
                 onCancel = { inFlightPreloadKeys.remove(thumbCacheKey) }
             )
