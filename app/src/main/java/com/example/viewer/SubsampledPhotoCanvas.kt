@@ -8,6 +8,7 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
@@ -283,6 +284,31 @@ fun SubsampledPhotoCanvas(
         val effectiveError = externalErrorMessage ?: coilErrorDetail
         val activeFallbackBitmap = fallbackBitmap?.takeIf { !it.isRecycled }
         val hasError = effectiveError != null || (!combinedLoading && fullRequest == null && activeFallbackBitmap == null)
+
+        val logCanvasKey = fullCacheKey.hashCode().toUInt().toString(16)
+        LaunchedEffect(
+            logCanvasKey,
+            payloadIdentity,
+            isCurrentPage,
+            isExternalLoading,
+            externalErrorMessage != null,
+            hasThumbnailPreview,
+            fullRequest != null,
+            fullLoaded
+        ) {
+            val dataType = when (imageData) {
+                null -> "null"
+                is File -> "File"
+                is ByteArray -> "Bytes"
+                is Uri -> "Uri"
+                is String -> "Str"
+                else -> imageData.javaClass.simpleName
+            }
+            Log.i(
+                "TV_VIEWER_PERF",
+                "canvasState key=$logCanvasKey cur=$isCurrentPage dataType=$dataType extLoad=$isExternalLoading extErr=${externalErrorMessage != null} hasThumb=$hasThumbnailPreview hasReq=${fullRequest != null} memCached=$initiallyMemoryCached fullLoaded=$fullLoaded errHiddenByThumb=${hasError && !combinedLoading && hasThumbnailPreview}"
+            )
+        }
 
         // Smooth 150ms fade reveal over an already-visible thumbnail without blur pop or blank flash;
         // memory-cached frames and thumbnail-less loads remain instant (0ms).
@@ -582,6 +608,9 @@ fun SubsampledPhotoCanvas(
                 )
             } else if (fullRequest != null && externalErrorMessage == null) {
                 key(fullCacheKey, payloadIdentity) {
+                    val coilStartMs = remember(fullCacheKey, payloadIdentity, allowHardwareDecode) {
+                        SystemClock.elapsedRealtime()
+                    }
                     AsyncImage(
                         model = fullRequest,
                         contentDescription = contentDescription,
@@ -591,6 +620,10 @@ fun SubsampledPhotoCanvas(
                                 isCoilLoading = true
                                 coilErrorDetail = null
                             }
+                            Log.i(
+                                "TV_VIEWER_PERF",
+                                "coilFullLoad=START key=$logCanvasKey cur=$isCurrentPage hw=$allowHardwareDecode hasThumb=$hasThumbnailPreview fullLoaded=$fullLoaded"
+                            )
                         },
                         onSuccess = { successState ->
                             val dr = successState.result.drawable
@@ -604,9 +637,17 @@ fun SubsampledPhotoCanvas(
                             isCoilLoading = false
                             fullLoaded = true
                             coilErrorDetail = null
+                            Log.i(
+                                "TV_VIEWER_PERF",
+                                "coilFullLoad=OK key=$logCanvasKey cur=$isCurrentPage src=${successState.result.dataSource} size=${dr.intrinsicWidth}x${dr.intrinsicHeight} hw=$allowHardwareDecode hasThumb=$hasThumbnailPreview ms=${SystemClock.elapsedRealtime() - coilStartMs}"
+                            )
                         },
                         onError = { errorResult ->
                             val throwable = errorResult.result.throwable
+                            Log.e(
+                                "TV_VIEWER_PERF",
+                                "coilFullLoad=FAIL key=$logCanvasKey cur=$isCurrentPage err=${throwable.javaClass.simpleName} cause=${throwable.cause?.javaClass?.simpleName} hw=$allowHardwareDecode hasThumb=$hasThumbnailPreview ms=${SystemClock.elapsedRealtime() - coilStartMs}"
+                            )
                             Log.e(
                                 "SubsampledPhotoCanvas",
                                 "Image load failed for '$contentDescription' (key=$fullCacheKey, hw=$allowHardwareDecode): ${throwable.message}",
@@ -640,8 +681,10 @@ fun SubsampledPhotoCanvas(
                                         fallbackBitmap = rescued
                                         fullLoaded = true
                                         coilErrorDetail = null
+                                        Log.i("TV_VIEWER_PERF", "coilFallback=OK key=$logCanvasKey size=${rescued.width}x${rescued.height}")
                                     } else {
                                         coilErrorDetail = "Unable to display original image"
+                                        Log.e("TV_VIEWER_PERF", "coilFallback=FAIL key=$logCanvasKey errSuppressedByThumb=$hasThumbnailPreview")
                                     }
                                     isCoilLoading = false
                                 }
@@ -652,6 +695,7 @@ fun SubsampledPhotoCanvas(
                                 } else {
                                     "Unable to display original image"
                                 }
+                                Log.e("TV_VIEWER_PERF", "coilFullLoad=TERMINAL_ERR key=$logCanvasKey missingOrUri=$isMissingOrUriError errSuppressedByThumb=$hasThumbnailPreview")
                             }
                         },
                         modifier = fullImageTransformModifier

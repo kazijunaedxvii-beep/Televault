@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -179,7 +180,13 @@ fun TeleVaultPhotoViewer(
     var viewerContainerH by remember { mutableIntStateOf(initialDisplayMetrics.heightPixels) }
 
     val pagerPhotos = remember(photos) {
-        ViewerPaginationHelper.deduplicateById(photos.filter { !it.isVideo }) { it.id }
+        val t0 = SystemClock.elapsedRealtime()
+        val res = ViewerPaginationHelper.deduplicateById(photos.filter { !it.isVideo }) { it.id }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "viewerDedup in=${photos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}"
+        )
+        res
     }
     val initialIndex = remember(initialMediaId, pagerPhotos.size) {
         pagerPhotos.indexOfFirst { it.id == initialMediaId }.coerceAtLeast(0)
@@ -197,7 +204,12 @@ fun TeleVaultPhotoViewer(
     // 1. Explicit external jump / initial media alignment
     LaunchedEffect(initialMediaId, pagerPhotos.size) {
         if (pagerPhotos.isEmpty() || initialMediaId.isBlank() || initialMediaId == lastHandledExternalId) return@LaunchedEffect
+        val t0 = SystemClock.elapsedRealtime()
         val targetIdx = pagerPhotos.indexOfFirst { it.id == initialMediaId }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "viewerInitAlign key=${initialMediaId.hashCode().toUInt().toString(16)} targetIdx=$targetIdx size=${pagerPhotos.size} cur=${pagerState.currentPage} isScroll=${pagerState.isScrollInProgress} ms=${SystemClock.elapsedRealtime() - t0}"
+        )
         if (targetIdx >= 0) {
             lastHandledExternalId = initialMediaId
             trackedMediaId = initialMediaId
@@ -218,13 +230,22 @@ fun TeleVaultPhotoViewer(
         val current = pagerPhotos.getOrNull(pagerState.currentPage)
         if (current != null) {
             trackedMediaId = current.id
+            Log.i(
+                "TV_VIEWER_PERF",
+                "viewerPage page=${pagerState.currentPage} settled=${pagerState.settledPage} size=${pagerPhotos.size} key=${current.id.hashCode().toUInt().toString(16)} hasLocal=${!current.localUri.isNullOrBlank()} hasCloud=${!current.cloudInternalId.isNullOrBlank()}"
+            )
         }
     }
 
     // 3. React to dataset changes (deletion fallback or list shift)
     LaunchedEffect(pagerPhotos) {
         if (pagerPhotos.isEmpty() || lastHandledExternalId == null) return@LaunchedEffect
+        val t0 = SystemClock.elapsedRealtime()
         val targetIdx = pagerPhotos.indexOfFirst { it.id == trackedMediaId }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "viewerDatasetSync size=${pagerPhotos.size} targetIdx=$targetIdx cur=${pagerState.currentPage} settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}"
+        )
         if (targetIdx >= 0) {
             if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                 isProgrammaticScroll = true
@@ -345,7 +366,10 @@ fun TeleVaultPhotoViewer(
     }
 
     val networkTier = remember(pagerState.settledPage, context) {
-        NetworkAdaptiveImagePolicy.detectNetworkTier(context)
+        val t0 = SystemClock.elapsedRealtime()
+        val tier = NetworkAdaptiveImagePolicy.detectNetworkTier(context)
+        Log.i("TV_VIEWER_PERF", "networkTier=$tier settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}")
+        tier
     }
 
     // Keep adjacent preload requests alive until pages leave the [current-2, current+2] window
@@ -366,6 +390,9 @@ fun TeleVaultPhotoViewer(
         viewerContainerH
     ) {
         if (lastHandledExternalId == null || pagerPhotos.isEmpty()) return@LaunchedEffect
+        val preloadStartMs = SystemClock.elapsedRealtime()
+        var preloadFullStarted = 0
+        var preloadSkippedNull = 0
         val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(viewerContainerW, viewerContainerH)
         val currentIdx = pagerState.currentPage
         val preloadRadius = ViewerPaginationHelper.computeAdaptivePreloadRadius(context, baseTargetPx)
@@ -458,8 +485,15 @@ fun TeleVaultPhotoViewer(
             }
             if (handle != null) {
                 activePreloadHandles[adj.id] = handle
+                preloadFullStarted++
+            } else {
+                preloadSkippedNull++
             }
         }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "preload cur=$currentIdx radius=$preloadRadius indices=$desiredIndices started=$preloadFullStarted skippedNull=$preloadSkippedNull ms=${SystemClock.elapsedRealtime() - preloadStartMs}"
+        )
     }
 
     // Chrome auto-hide after 3s of inactivity
@@ -702,16 +736,25 @@ fun TeleVaultPhotoViewer(
                 val cloudState = cloudResolveStates[pageItem.id]
 
                 LaunchedEffect(pageItem.id, pageItem.localUri, retryNonce) {
+                    val key = pageItem.id.hashCode().toUInt().toString(16)
+                    val effectStartMs = SystemClock.elapsedRealtime()
                     val forceRetry = retryNonce > 0
                     val hasLocalCandidate = !pageItem.localUri.isNullOrBlank()
+                    val hasCloudId = !pageItem.cloudInternalId.isNullOrBlank()
+                    Log.i(
+                        "TV_VIEWER_PERF",
+                        "pageEffectStart page=$pageIndex key=$key hasLocal=$hasLocalCandidate hasCloud=$hasCloudId retry=$retryNonce prevLocal=${localResolveStates[pageItem.id]?.javaClass?.simpleName} prevCloud=${cloudResolveStates[pageItem.id]?.javaClass?.simpleName}"
+                    )
                     val resolvedLocalUri: String? = if (hasLocalCandidate) {
                         val cachedLocal = localResolveStates[pageItem.id]
                         if (!forceRetry && cachedLocal is LocalUriResolveState.Ready &&
                             cachedLocal.uriString == pageItem.localUri
                         ) {
+                            Log.i("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=CACHED_READY ms=${SystemClock.elapsedRealtime() - effectStartMs}")
                             cachedLocal.uriString
                         } else {
                             localResolveStates[pageItem.id] = LocalUriResolveState.Checking
+                            val localT0 = SystemClock.elapsedRealtime()
                             try {
                                 val recovery = if (onVerifyOrRecoverLocalUri != null) {
                                     onVerifyOrRecoverLocalUri(pageItem, forceRetry)
@@ -728,21 +771,26 @@ fun TeleVaultPhotoViewer(
                                 when (recovery) {
                                     is UriRecoveryResult.Valid -> {
                                         localResolveStates[pageItem.id] = LocalUriResolveState.Ready(recovery.uriString)
+                                        Log.i("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=VALID ms=${SystemClock.elapsedRealtime() - localT0}")
                                         recovery.uriString
                                     }
                                     is UriRecoveryResult.Recovered -> {
                                         localResolveStates[pageItem.id] = LocalUriResolveState.Ready(recovery.uriString)
+                                        Log.i("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=RECOVERED ms=${SystemClock.elapsedRealtime() - localT0}")
                                         recovery.uriString
                                     }
                                     is UriRecoveryResult.Unavailable -> {
                                         localResolveStates[pageItem.id] = LocalUriResolveState.Unavailable(recovery.reason)
+                                        Log.i("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=UNAVAILABLE ms=${SystemClock.elapsedRealtime() - localT0}")
                                         null
                                     }
                                 }
                             } catch (ce: CancellationException) {
+                                Log.w("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=CANCEL ms=${SystemClock.elapsedRealtime() - localT0}")
                                 localResolveStates.remove(pageItem.id)
                                 throw ce
                             } catch (t: Throwable) {
+                                Log.w("TV_VIEWER_PERF", "localVerify page=$pageIndex key=$key outcome=ERROR err=${t.javaClass.simpleName} ms=${SystemClock.elapsedRealtime() - localT0}")
                                 Log.w("TeleVaultPhotoViewer", "Local URI verification failed for ${pageItem.id}: ${t.message}")
                                 localResolveStates[pageItem.id] = LocalUriResolveState.Unavailable("Original image unavailable")
                                 null
@@ -753,14 +801,23 @@ fun TeleVaultPhotoViewer(
                         null
                     }
 
-                    if (resolvedLocalUri != null) return@LaunchedEffect
-                    if (pageItem.cloudInternalId.isNullOrBlank()) return@LaunchedEffect
+                    if (resolvedLocalUri != null) {
+                        Log.i("TV_VIEWER_PERF", "pageEffectExit page=$pageIndex key=$key reason=HAS_LOCAL")
+                        return@LaunchedEffect
+                    }
+                    if (pageItem.cloudInternalId.isNullOrBlank()) {
+                        Log.i("TV_VIEWER_PERF", "pageEffectExit page=$pageIndex key=$key reason=NO_CLOUD_ID")
+                        return@LaunchedEffect
+                    }
 
                     val existingCloud = cloudResolveStates[pageItem.id]
                     if (!forceRetry && (existingCloud is CloudImageResolveState.Ready || existingCloud is CloudImageResolveState.Loading)) {
+                        Log.i("TV_VIEWER_PERF", "pageEffectExit page=$pageIndex key=$key reason=ALREADY_${existingCloud.javaClass.simpleName}")
                         return@LaunchedEffect
                     }
                     cloudResolveStates[pageItem.id] = CloudImageResolveState.Loading
+                    val cloudT0 = SystemClock.elapsedRealtime()
+                    Log.i("TV_VIEWER_PERF", "cloudReqStart page=$pageIndex key=$key retry=$retryNonce hasThumb=${pageItem.cloudInternalId?.let { thumbnailFilesById.containsKey(it) } == true}")
                     val resolveResult: Result<Any> = try {
                         if (onResolveCloudImageSourceResult != null) {
                             onResolveCloudImageSourceResult(pageItem)
@@ -770,6 +827,7 @@ fun TeleVaultPhotoViewer(
                             else Result.failure(IllegalStateException("Original image unavailable"))
                         }
                     } catch (ce: CancellationException) {
+                        Log.w("TV_VIEWER_PERF", "cloudReqDone page=$pageIndex key=$key outcome=CANCEL ms=${SystemClock.elapsedRealtime() - cloudT0}")
                         cloudResolveStates.remove(pageItem.id)
                         throw ce
                     } catch (t: Throwable) {
@@ -778,9 +836,20 @@ fun TeleVaultPhotoViewer(
 
                     resolveResult.fold(
                         onSuccess = { fetched ->
+                            val type = when (fetched) {
+                                is File -> "File"
+                                is ByteArray -> "Bytes"
+                                is Uri -> "Uri"
+                                else -> fetched.javaClass.simpleName
+                            }
+                            Log.i("TV_VIEWER_PERF", "cloudReqDone page=$pageIndex key=$key outcome=OK type=$type ms=${SystemClock.elapsedRealtime() - cloudT0}")
                             cloudResolveStates[pageItem.id] = CloudImageResolveState.Ready(fetched)
                         },
                         onFailure = { err ->
+                            Log.e(
+                                "TV_VIEWER_PERF",
+                                "cloudReqDone page=$pageIndex key=$key outcome=FAIL err=${err.javaClass.simpleName} cause=${err.cause?.javaClass?.simpleName} ms=${SystemClock.elapsedRealtime() - cloudT0}"
+                            )
                             Log.e(
                                 "TeleVaultPhotoViewer",
                                 "Failed resolving cloud photo ${pageItem.id} (${pageItem.displayName}): ${err.message}",

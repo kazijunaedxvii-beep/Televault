@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -924,6 +926,12 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 }
                             ) { entry ->
                                 val route = entry.toRoute<MediaViewerRoute>()
+                                LaunchedEffect(route.internalId, route.scope) {
+                                    Log.i(
+                                        "TV_VIEWER_PERF",
+                                        "routeEnter=CLOUD_ROUTE scope=${route.scope} key=${route.internalId.hashCode().toUInt().toString(16)}"
+                                    )
+                                }
                                 var activeViewerId by remember(route.internalId) { mutableStateOf(route.internalId) }
                                 val file by viewModel.observeFile(activeViewerId)
                                     .collectAsStateWithLifecycle(initialValue = null)
@@ -976,17 +984,23 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     com.example.audio.AudioPlaybackState()
                                 }
 
-                                val targetCloudFile = file ?: scopedFiles.find { it.internalId == route.internalId }
+                                val targetCloudFile = remember(file, scopedFiles, route.internalId) {
+                                    file ?: scopedFiles.find { it.internalId == route.internalId }
+                                }
                                 if (targetCloudFile != null && (targetCloudFile.isImage || targetCloudFile.isVideo)) {
                                     val roomMediaItems by viewModel.mediaItems.collectAsStateWithLifecycle()
-                                    val roomById = remember(roomMediaItems) { roomMediaItems.associateBy { it.id } }
-                                    val roomByCloudId = remember(roomMediaItems) {
-                                        roomMediaItems.mapNotNull { m -> m.cloudInternalId?.let { it to m } }.toMap()
+                                    val roomById = remember(roomMediaItems) {
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val map = roomMediaItems.associateBy { it.id }
+                                        Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE roomById size=${roomMediaItems.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                        map
                                     }
-                                    val mappedCloudMedia = remember(scopedFiles, roomById, roomByCloudId) {
-                                        UnifiedMediaEntityMapper.fromCloudFiles(scopedFiles, roomById, roomByCloudId)
+                                    val cloudMap = remember(scopedFiles) {
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val map = scopedFiles.associateBy { it.internalId }
+                                        Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE cloudMap size=${map.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                        map
                                     }
-                                    val cloudMap = remember(scopedFiles) { scopedFiles.associateBy { it.internalId } }
                                     if (targetCloudFile.isVideo) {
                                         LaunchedEffect(targetCloudFile.internalId) {
                                             PlayerActivity.launchCloudVideo(
@@ -999,41 +1013,81 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         }
                                     } else {
                                         val allUnifiedPhotos by viewModel.allPhotos.collectAsStateWithLifecycle()
-                                        val unifiedPhotoEntities = remember(allUnifiedPhotos, roomById) {
-                                            UnifiedMediaEntityMapper.fromUnifiedGalleryItems(allUnifiedPhotos, roomById)
-                                        }
-                                        val photoMediaItems = remember(scopeEnum, unifiedPhotoEntities, mappedCloudMedia) {
-                                            if (scopeEnum == ViewerScope.PHOTOS && unifiedPhotoEntities.isNotEmpty()) {
-                                                unifiedPhotoEntities
+                                        val useUnifiedPhotos = scopeEnum == ViewerScope.PHOTOS && allUnifiedPhotos.isNotEmpty()
+                                        val unifiedPhotoEntities = remember(useUnifiedPhotos, allUnifiedPhotos, roomById) {
+                                            if (!useUnifiedPhotos) {
+                                                emptyList()
                                             } else {
-                                                mappedCloudMedia.filter { !it.isVideo }
+                                                val t0 = SystemClock.elapsedRealtime()
+                                                val res = UnifiedMediaEntityMapper.fromUnifiedGalleryItems(allUnifiedPhotos, roomById)
+                                                Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE unifiedPhotoEntities in=${allUnifiedPhotos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                                res
                                             }
                                         }
-                                        val mergedCloudMap = remember(scopeEnum, allUnifiedPhotos, cloudMap) {
-                                            if (scopeEnum == ViewerScope.PHOTOS && allUnifiedPhotos.isNotEmpty()) {
-                                                val map = LinkedHashMap<String, CloudFileEntity>(cloudMap.size + allUnifiedPhotos.size)
-                                                map.putAll(cloudMap)
-                                                for (u in allUnifiedPhotos) {
-                                                    u.cloudFile?.let { map[it.internalId] = it }
-                                                }
+                                        val roomByCloudId = remember(useUnifiedPhotos, roomMediaItems) {
+                                            if (useUnifiedPhotos) {
+                                                emptyMap()
+                                            } else {
+                                                val t0 = SystemClock.elapsedRealtime()
+                                                val map = roomMediaItems.mapNotNull { m -> m.cloudInternalId?.let { it to m } }.toMap()
+                                                Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE roomByCloudId size=${map.size} ms=${SystemClock.elapsedRealtime() - t0}")
                                                 map
+                                            }
+                                        }
+                                        val mappedCloudMedia = remember(useUnifiedPhotos, scopedFiles, roomById, roomByCloudId) {
+                                            if (useUnifiedPhotos) {
+                                                emptyList()
+                                            } else {
+                                                val t0 = SystemClock.elapsedRealtime()
+                                                val res = UnifiedMediaEntityMapper.fromCloudFiles(scopedFiles, roomById, roomByCloudId)
+                                                Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE mappedCloudMedia in=${scopedFiles.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                                res
+                                            }
+                                        }
+                                        val photoMediaItems = remember(useUnifiedPhotos, unifiedPhotoEntities, mappedCloudMedia) {
+                                            val res = if (useUnifiedPhotos) unifiedPhotoEntities else mappedCloudMedia.filter { !it.isVideo }
+                                            Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE photoMediaItems usedUnified=$useUnifiedPhotos size=${res.size}")
+                                            res
+                                        }
+                                        val mergedCloudMap = remember(useUnifiedPhotos, allUnifiedPhotos, cloudMap) {
+                                            val t0 = SystemClock.elapsedRealtime()
+                                            val map = if (useUnifiedPhotos) {
+                                                val m = LinkedHashMap<String, CloudFileEntity>(cloudMap.size + allUnifiedPhotos.size)
+                                                m.putAll(cloudMap)
+                                                for (u in allUnifiedPhotos) {
+                                                    u.cloudFile?.let { m[it.internalId] = it }
+                                                }
+                                                m
                                             } else {
                                                 cloudMap
                                             }
+                                            Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE mergedCloudMap size=${map.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                            map
                                         }
-                                        val photoDeviceMap = remember(scopeEnum, allUnifiedPhotos) {
-                                            if (scopeEnum == ViewerScope.PHOTOS) {
+                                        val photoDeviceMap = remember(useUnifiedPhotos, allUnifiedPhotos) {
+                                            val t0 = SystemClock.elapsedRealtime()
+                                            val map = if (useUnifiedPhotos) {
                                                 allUnifiedPhotos.mapNotNull { u ->
                                                     u.deviceItem?.let { it.uniqueKey to it }
                                                 }.toMap()
                                             } else {
                                                 emptyMap()
                                             }
+                                            Log.i("TV_VIEWER_PERF", "CLOUD_ROUTE photoDeviceMap size=${map.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                            map
                                         }
-                                        val targetPhoto = photoMediaItems.find {
-                                            it.cloudInternalId == route.internalId ||
-                                                it.id == "cloud_${route.internalId}" ||
-                                                it.id == route.internalId
+                                        val targetPhoto = remember(photoMediaItems, route.internalId) {
+                                            val tFind0 = SystemClock.elapsedRealtime()
+                                            val found = photoMediaItems.find {
+                                                it.cloudInternalId == route.internalId ||
+                                                    it.id == "cloud_${route.internalId}" ||
+                                                    it.id == route.internalId
+                                            }
+                                            Log.i(
+                                                "TV_VIEWER_PERF",
+                                                "CLOUD_ROUTE targetFind found=${found != null} listSize=${photoMediaItems.size} ms=${SystemClock.elapsedRealtime() - tFind0}"
+                                            )
+                                            found
                                         }
                                         if (targetPhoto != null) {
                                             TeleVaultPhotoViewerRouteHost(
@@ -1180,6 +1234,12 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 }
                             ) { entry ->
                                 val route = entry.toRoute<DeviceMediaViewerRoute>()
+                                LaunchedEffect(route.uniqueKey, route.bucketName) {
+                                    Log.i(
+                                        "TV_VIEWER_PERF",
+                                        "routeEnter=DEVICE_ROUTE hasBucket=${!route.bucketName.isNullOrBlank()} key=${route.uniqueKey.hashCode().toUInt().toString(16)}"
+                                    )
+                                }
                                 val allDeviceItems by viewModel.deviceMediaItems.collectAsStateWithLifecycle()
                                 val allDevicePhotos by viewModel.devicePhotos.collectAsStateWithLifecycle()
                                 val unifiedItems by viewModel.unifiedGalleryItems.collectAsStateWithLifecycle()
@@ -1191,28 +1251,63 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 }
 
                                 val scopedDeviceItems = remember(allDeviceItems, allDevicePhotos, route.bucketName, isVideoRouteKey) {
+                                    val t0 = SystemClock.elapsedRealtime()
                                     val base = if (isVideoRouteKey) allDeviceItems else allDevicePhotos
                                     val bucket = route.bucketName
-                                    if (bucket.isNullOrBlank()) base
+                                    val res = if (bucket.isNullOrBlank()) base
                                     else base.filter { it.bucketName.equals(bucket, ignoreCase = true) }
+                                    Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE scopedDeviceItems in=${base.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                    res
                                 }
                                 val scopedUnifiedPhotos = remember(allUnifiedPhotos, route.bucketName) {
-                                    com.example.gallery.PhotoRepository.photosForBucket(allUnifiedPhotos, route.bucketName)
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    val bucket = route.bucketName?.trim().orEmpty()
+                                    // viewModel.allPhotos is already deduplicated & sorted by PhotoRepository.filterAndDeduplicatePhotos
+                                    val res = if (bucket.isEmpty()) {
+                                        allUnifiedPhotos
+                                    } else {
+                                        allUnifiedPhotos.filter { com.example.gallery.PhotoRepository.matchesAlbumBucket(it, bucket) }
+                                    }
+                                    Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE scopedUnifiedPhotos in=${allUnifiedPhotos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                    res
                                 }
-                                val scopedUnifiedVideos = remember(unifiedItems, route.bucketName) {
-                                    val bucket = route.bucketName
-                                    val vids = unifiedItems.filter { it.isVideo }
-                                    if (bucket.isNullOrBlank()) vids
-                                    else vids.filter { com.example.gallery.PhotoRepository.matchesAlbumBucket(it, bucket) }
+                                val scopedUnifiedVideos = remember(isVideoRouteKey, unifiedItems, route.bucketName) {
+                                    if (!isVideoRouteKey) {
+                                        emptyList()
+                                    } else {
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val bucket = route.bucketName
+                                        val vids = unifiedItems.filter { it.isVideo }
+                                        val res = if (bucket.isNullOrBlank()) vids
+                                        else vids.filter { com.example.gallery.PhotoRepository.matchesAlbumBucket(it, bucket) }
+                                        Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE scopedUnifiedVideos in=${unifiedItems.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                        res
+                                    }
                                 }
-                                val roomById = remember(roomMediaItems) { roomMediaItems.associateBy { it.id } }
+                                val roomById = remember(roomMediaItems) {
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    val map = roomMediaItems.associateBy { it.id }
+                                    Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE roomById size=${roomMediaItems.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                    map
+                                }
                                 val mappedPhotoMedia = remember(scopedUnifiedPhotos, roomById) {
-                                    UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedPhotos, roomById)
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    val res = UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedPhotos, roomById)
+                                    Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE mappedPhotoMedia in=${scopedUnifiedPhotos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                    res
                                 }
-                                val mappedVideoMedia = remember(scopedUnifiedVideos, roomById) {
-                                    UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedVideos, roomById)
+                                val mappedVideoMedia = remember(isVideoRouteKey, scopedUnifiedVideos, roomById) {
+                                    if (!isVideoRouteKey) {
+                                        emptyList()
+                                    } else {
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val res = UnifiedMediaEntityMapper.fromUnifiedGalleryItems(scopedUnifiedVideos, roomById)
+                                        Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE mappedVideoMedia in=${scopedUnifiedVideos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                        res
+                                    }
                                 }
                                 val targetItem = remember(mappedPhotoMedia, mappedVideoMedia, route.uniqueKey, isVideoRouteKey) {
+                                    val t0 = SystemClock.elapsedRealtime()
                                     val primaryList = if (isVideoRouteKey) mappedVideoMedia else mappedPhotoMedia
                                     val secondaryList = if (isVideoRouteKey) mappedPhotoMedia else mappedVideoMedia
                                     val findMatch: (List<com.example.database.MediaItemEntity>) -> com.example.database.MediaItemEntity? = { list ->
@@ -1222,19 +1317,26 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                                 it.id == "local_${route.uniqueKey}"
                                         }
                                     }
-                                    findMatch(primaryList) ?: findMatch(secondaryList)
+                                    val found = findMatch(primaryList) ?: findMatch(secondaryList)
+                                    Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE targetItem found=${found != null} isVideo=${found?.isVideo} ms=${SystemClock.elapsedRealtime() - t0}")
+                                    found
                                 }
 
                                 if (targetItem != null) {
                                     val activeUnified = if (targetItem.isVideo) scopedUnifiedVideos else scopedUnifiedPhotos
                                     val devMap = remember(activeUnified, scopedDeviceItems) {
+                                        val t0 = SystemClock.elapsedRealtime()
                                         val m = LinkedHashMap<String, com.example.gallery.DeviceMediaItem>(scopedDeviceItems.size)
                                         for (d in scopedDeviceItems) m[d.uniqueKey] = d
                                         for (u in activeUnified) u.deviceItem?.let { m[it.uniqueKey] = it }
+                                        Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE devMap size=${m.size} ms=${SystemClock.elapsedRealtime() - t0}")
                                         m
                                     }
                                     val cloudMap = remember(activeUnified) {
-                                        activeUnified.mapNotNull { u -> u.cloudFile?.let { it.internalId to it } }.toMap()
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val map = activeUnified.mapNotNull { u -> u.cloudFile?.let { it.internalId to it } }.toMap()
+                                        Log.i("TV_VIEWER_PERF", "DEVICE_ROUTE cloudMap size=${map.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                                        map
                                     }
                                     if (targetItem.isVideo) {
                                         val cloudId = targetItem.cloudInternalId

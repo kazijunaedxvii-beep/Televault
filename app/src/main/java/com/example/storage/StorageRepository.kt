@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
@@ -2673,8 +2674,13 @@ class StorageRepository @Inject constructor(
         val newDeferred = CompletableDeferred<Result<File>>()
         val existingDeferred = inFlightDownloads.putIfAbsent(internalId, newDeferred)
         if (existingDeferred != null) {
-            val awaited = runCatching { existingDeferred.await() }
-                .getOrElse { Result.failure(it) }
+            val awaited: Result<File> = try {
+                existingDeferred.await()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             if (awaited.isSuccess && pinOffline) {
                 val resFile = awaited.getOrNull()
                 if (resFile != null) {
@@ -3338,9 +3344,25 @@ class StorageRepository @Inject constructor(
      *   in-flight downloads across duplicate/repeated requests.
      */
     suspend fun openFileFromTelegramCloud(internalId: String): Result<CloudViewTarget> = withContext(Dispatchers.IO) {
+        val t0 = SystemClock.elapsedRealtime()
+        val cloudKey = internalId.hashCode().toUInt().toString(16)
         val entity = cloudFileDao.getFileById(internalId)
-            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
-        cloudFileDao.updateLastViewedAt(internalId, System.currentTimeMillis())
+        val dbReadMs = SystemClock.elapsedRealtime() - t0
+        if (entity == null) {
+            Log.w("TV_VIEWER_PERF", "repoOpen cloudKey=$cloudKey outcome=NOT_FOUND dbReadMs=$dbReadMs")
+            return@withContext Result.failure(IllegalArgumentException("File not found"))
+        }
+        val tViewed0 = SystemClock.elapsedRealtime()
+        val nowMs = System.currentTimeMillis()
+        val didUpdateViewed = entity.lastViewedAt <= 0L || (nowMs - entity.lastViewedAt) > 60_000L
+        if (didUpdateViewed) {
+            cloudFileDao.updateLastViewedAt(internalId, nowMs)
+        }
+        val updateViewedMs = SystemClock.elapsedRealtime() - tViewed0
+        Log.i(
+            "TV_VIEWER_PERF",
+            "repoOpenStart cloudKey=$cloudKey dbReadMs=$dbReadMs didUpdateViewed=$didUpdateViewed updateViewedMs=$updateViewedMs pinned=${entity.isOfflinePinned} enc=${entity.isClientEncrypted}"
+        )
 
         val existingPath = entity.localCachedPath
         if (entity.isOfflinePinned && !existingPath.isNullOrBlank()) {
@@ -3355,6 +3377,7 @@ class StorageRepository @Inject constructor(
                 )
             if (isValidPinned) {
                 if (!entity.isClientEncrypted) {
+                    Log.i("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=PINNED_HIT ms=${SystemClock.elapsedRealtime() - t0}")
                     return@withContext Result.success(
                         CloudViewTarget.LocalFileTarget(
                             internalId = internalId,
@@ -3366,9 +3389,11 @@ class StorageRepository @Inject constructor(
                     )
                 } else {
                     val decrypted = decryptIntoEphemeralTemp(entity, cached).getOrElse { err ->
+                        Log.e("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=PINNED_DECRYPT_FAIL err=${err.javaClass.simpleName} ms=${SystemClock.elapsedRealtime() - t0}")
                         Log.e(TAG, "Vault decryption failed for pinned $internalId: ${err.message}", err)
                         return@withContext Result.failure(err)
                     }
+                    Log.i("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=PINNED_DECRYPT_HIT ms=${SystemClock.elapsedRealtime() - t0}")
                     return@withContext Result.success(
                         CloudViewTarget.LocalFileTarget(
                             internalId = internalId,
@@ -3385,6 +3410,7 @@ class StorageRepository @Inject constructor(
         val viewerKind = DocumentParsers.detectViewerKind(entity.mimeType, entity.originalFilename)
         if (viewerKind == DocumentViewerKind.IMAGE && !entity.isClientEncrypted) {
             resolveViewerImageCacheFile(entity)?.let { cachedViewerFile ->
+                Log.i("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=VIEWER_CACHE_HIT ms=${SystemClock.elapsedRealtime() - t0}")
                 return@withContext Result.success(
                     CloudViewTarget.LocalFileTarget(
                         internalId = internalId,
@@ -3400,7 +3426,19 @@ class StorageRepository @Inject constructor(
             val newDeferred = CompletableDeferred<Result<File>>()
             val existingUnique = inFlightViewerUniqueDownloads.putIfAbsent(uniqueCacheKey, newDeferred)
             if (existingUnique != null) {
-                val sharedResult = runCatching { existingUnique.await() }.getOrElse { Result.failure(it) }
+                Log.i("TV_VIEWER_PERF", "repoOpenAwaitShared cloudKey=$cloudKey")
+                val sharedResult: Result<File> = try {
+                    existingUnique.await()
+                } catch (ce: CancellationException) {
+                    Log.w("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=SHARED_CANCEL ms=${SystemClock.elapsedRealtime() - t0}")
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                Log.i(
+                    "TV_VIEWER_PERF",
+                    "repoOpenDone cloudKey=$cloudKey outcome=SHARED_${if (sharedResult.isSuccess) "OK" else "FAIL"} err=${sharedResult.exceptionOrNull()?.javaClass?.simpleName} ms=${SystemClock.elapsedRealtime() - t0}"
+                )
                 return@withContext sharedResult.map { sharedFile ->
                     CloudViewTarget.LocalFileTarget(
                         internalId = internalId,
@@ -3413,12 +3451,16 @@ class StorageRepository @Inject constructor(
             }
 
             try {
+                val dlT0 = SystemClock.elapsedRealtime()
                 val fetchedFile = downloadFile(internalId, pinOffline = false, priority = 32)
                     .getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        Log.e("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=DOWNLOAD_FAIL err=${err.javaClass.simpleName} dlMs=${SystemClock.elapsedRealtime() - dlT0} totalMs=${SystemClock.elapsedRealtime() - t0}")
                         Log.e(TAG, "Image download failed for $internalId ($uniqueCacheKey): ${err.message}", err)
                         newDeferred.complete(Result.failure(err))
                         return@withContext Result.failure(err)
                     }
+                val dlMs = SystemClock.elapsedRealtime() - dlT0
                 val latestEntity = cloudFileDao.getFileById(internalId) ?: entity
                 val resolvedFileId = latestEntity.telegramFileId
                 val cachedViewerFile = storeInViewerImageCache(latestEntity, fetchedFile)
@@ -3429,6 +3471,7 @@ class StorageRepository @Inject constructor(
                     runCatching { tdLibGateway.deleteTdLibFile(resolvedFileId) }
                 }
                 newDeferred.complete(Result.success(cachedViewerFile))
+                Log.i("TV_VIEWER_PERF", "repoOpenDone cloudKey=$cloudKey outcome=DOWNLOAD_OK dlMs=$dlMs totalMs=${SystemClock.elapsedRealtime() - t0}")
                 return@withContext Result.success(
                     CloudViewTarget.LocalFileTarget(
                         internalId = internalId,
@@ -3438,7 +3481,19 @@ class StorageRepository @Inject constructor(
                         isEphemeralTemp = false
                     )
                 )
+            } catch (ce: CancellationException) {
+                Log.w(
+                    "TV_VIEWER_PERF",
+                    "repoOpenDone cloudKey=$cloudKey outcome=OWNER_CANCEL ms=${SystemClock.elapsedRealtime() - t0}"
+                )
+                // Cancel waiters rather than failing them with a terminal error so they can cleanly retry.
+                newDeferred.cancel(ce)
+                throw ce
             } catch (t: Throwable) {
+                Log.e(
+                    "TV_VIEWER_PERF",
+                    "repoOpenDone cloudKey=$cloudKey outcome=UNEXPECTED_FAIL err=${t.javaClass.simpleName} ms=${SystemClock.elapsedRealtime() - t0}"
+                )
                 Log.e(TAG, "Unexpected viewer image load failure for $internalId: ${t.message}", t)
                 newDeferred.complete(Result.failure(t))
                 return@withContext Result.failure(t)

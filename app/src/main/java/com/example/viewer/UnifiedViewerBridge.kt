@@ -3,12 +3,15 @@ package com.example.viewer
 import android.app.Activity
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -25,10 +28,12 @@ import com.example.gallery.UnifiedGalleryMerger
 import com.example.gallery.UriRecoveryResult
 import com.example.gallery.VaultViewModel
 import com.example.storage.CloudViewTarget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure mapper converting [UnifiedGalleryItem] / [CloudFileEntity] / [DeviceMediaItem] lists into
@@ -41,7 +46,8 @@ object UnifiedMediaEntityMapper {
         unifiedItems: List<UnifiedGalleryItem>,
         roomItemsById: Map<String, MediaItemEntity>
     ): List<MediaItemEntity> {
-        return unifiedItems.mapNotNull { item ->
+        val t0 = SystemClock.elapsedRealtime()
+        val result = unifiedItems.mapNotNull { item ->
             val room = roomItemsById[item.stableKey]
             if (room?.trashedAt != null || room?.isVaultLocked == true) {
                 return@mapNotNull null
@@ -54,7 +60,7 @@ object UnifiedMediaEntityMapper {
                 else -> MediaBackupState.NOT_BACKED_UP.name
             }
             val localUri = dev?.contentUriString
-                ?: cloud?.localCachedPath?.takeIf { it.isNotBlank() && File(it).exists() }?.let { Uri.fromFile(File(it)).toString() }
+                ?: cloud?.localCachedPath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)).toString() }
                 ?: room?.localUri
 
             MediaItemEntity(
@@ -93,6 +99,11 @@ object UnifiedMediaEntityMapper {
                 updatedAt = room?.updatedAt ?: item.sortTimestampMs
             )
         }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "mapper=unified in=${unifiedItems.size} out=${result.size} existsChecks=0 ms=${SystemClock.elapsedRealtime() - t0}"
+        )
+        return result
     }
 
     fun fromCloudFiles(
@@ -100,13 +111,14 @@ object UnifiedMediaEntityMapper {
         roomItemsById: Map<String, MediaItemEntity>,
         roomItemsByCloudId: Map<String, MediaItemEntity>
     ): List<MediaItemEntity> {
-        return files.mapNotNull { cloud ->
+        val t0 = SystemClock.elapsedRealtime()
+        val result = files.mapNotNull { cloud ->
             if (cloud.isDeleted) return@mapNotNull null
             val stableId = "cloud_${cloud.internalId}"
             val room = roomItemsByCloudId[cloud.internalId] ?: roomItemsById[stableId]
             if (room?.trashedAt != null) return@mapNotNull null
             val localUri = room?.localUri
-                ?: cloud.localCachedPath?.takeIf { it.isNotBlank() && File(it).exists() }?.let { Uri.fromFile(File(it)).toString() }
+                ?: cloud.localCachedPath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)).toString() }
 
             MediaItemEntity(
                 id = room?.id ?: stableId,
@@ -143,6 +155,11 @@ object UnifiedMediaEntityMapper {
                 updatedAt = room?.updatedAt ?: cloud.uploadTimestamp
             )
         }
+        Log.i(
+            "TV_VIEWER_PERF",
+            "mapper=cloud in=${files.size} out=${result.size} existsChecks=0 ms=${SystemClock.elapsedRealtime() - t0}"
+        )
+        return result
     }
 }
 
@@ -302,20 +319,63 @@ fun TeleVaultPhotoViewerRouteHost(
         }
     }
 
-    val thumbnailFilesById = remember(cloudFilesById) {
-        cloudFilesById.mapNotNull { (internalId, cloud) ->
-            val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val f = File(path)
-            if (f.exists() && f.length() > 0L) internalId to f else null
-        }.toMap()
+    // Verify cloud thumbnail files asynchronously on Dispatchers.IO with path-level memoization
+    // so main-thread composition never runs thousands of File.exists()/length() syscalls.
+    val thumbStatCache = remember { ConcurrentHashMap<String, Pair<String, File?>>() }
+    val thumbnailFilesById by produceState(
+        initialValue = remember(cloudFilesById) {
+            buildMap<String, File>(minOf(cloudFilesById.size, 64)) {
+                for ((internalId, cloud) in cloudFilesById) {
+                    val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: continue
+                    val cached = thumbStatCache[internalId]
+                    if (cached != null && cached.first == path) {
+                        cached.second?.let { put(internalId, it) }
+                    }
+                }
+            }
+        },
+        cloudFilesById
+    ) {
+        val result = withContext(Dispatchers.IO) {
+            val t0 = SystemClock.elapsedRealtime()
+            var checked = 0
+            val map = LinkedHashMap<String, File>(cloudFilesById.size)
+            for ((internalId, cloud) in cloudFilesById) {
+                val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: continue
+                val cached = thumbStatCache[internalId]
+                val verifiedFile: File? = if (cached != null && cached.first == path) {
+                    cached.second
+                } else {
+                    checked++
+                    val f = File(path)
+                    if (f.exists() && f.length() > 0L) f else null
+                }
+                thumbStatCache[internalId] = path to verifiedFile
+                if (verifiedFile != null) {
+                    map[internalId] = verifiedFile
+                }
+            }
+            Log.i(
+                "TV_VIEWER_PERF",
+                "hostThumbMapIO cloudFiles=${cloudFilesById.size} existsChecks=$checked hits=${map.size} ms=${SystemClock.elapsedRealtime() - t0}"
+            )
+            map
+        }
+        value = result
     }
     val cloudUniqueIdsById = remember(cloudFilesById) {
-        cloudFilesById.mapNotNull { (internalId, cloud) ->
+        val t0 = SystemClock.elapsedRealtime()
+        val map = cloudFilesById.mapNotNull { (internalId, cloud) ->
             val remote = cloud.telegramRemoteFileId?.takeIf { it.isNotBlank() }
                 ?: cloud.telegramFileId?.let { "fid_$it" }
                 ?: return@mapNotNull null
             internalId to remote
         }.toMap()
+        Log.i(
+            "TV_VIEWER_PERF",
+            "hostUniqueIdsMap cloudFiles=${cloudFilesById.size} hits=${map.size} ms=${SystemClock.elapsedRealtime() - t0}"
+        )
+        map
     }
 
     TeleVaultPhotoViewer(
@@ -329,22 +389,53 @@ fun TeleVaultPhotoViewerRouteHost(
         cloudUniqueIdsById = cloudUniqueIdsById,
         onBack = onBack,
         onActivePhotoChanged = { item ->
-            scope.launch { ensureInRoom(item) }
+            // Mutating actions (favorite/backup/download/share/edit/trash/rename/album/vault)
+            // already call ensureInRoom(item) before writing. Skipping Room upsert on swipe
+            // settle prevents invalidating media_items and triggering full-collection recompositions.
+            val key = item.id.hashCode().toUInt().toString(16)
+            Log.i(
+                "TV_VIEWER_PERF",
+                "activePhotoSettled key=$key hasDev=${item.deviceUniqueKey != null} hasCloud=${item.cloudInternalId != null}"
+            )
         },
         onVerifyOrRecoverLocalUri = { item, forceRetry ->
             viewModel.verifyOrRecoverLocalUri(item, forceRetry)
         },
         onResolveCloudImageSourceResult = { item ->
             val cloudId = item.cloudInternalId
+            val key = item.id.hashCode().toUInt().toString(16)
+            val t0 = SystemClock.elapsedRealtime()
             if (cloudId.isNullOrBlank()) {
+                Log.w("TV_VIEWER_PERF", "bridgeCloudResolve key=$key outcome=MISSING_CLOUD_ID ms=0")
                 Result.failure(IllegalStateException("Cloud file reference missing"))
             } else {
-                viewModel.openFileFromTelegramCloud(cloudId).mapCatching { target ->
-                    when (target) {
-                        is CloudViewTarget.CloudImageMemory -> target.bytes
-                        is CloudViewTarget.LocalFileTarget -> target.file
-                        else -> throw IllegalStateException("Unsupported cloud image target")
+                val cloudKey = cloudId.hashCode().toUInt().toString(16)
+                Log.i("TV_VIEWER_PERF", "bridgeCloudResolveStart key=$key cloudKey=$cloudKey inCloudMap=${cloudFilesById.containsKey(cloudId)} hasThumb=${thumbnailFilesById.containsKey(cloudId)}")
+                try {
+                    val result = viewModel.openFileFromTelegramCloud(cloudId).mapCatching { target ->
+                        when (target) {
+                            is CloudViewTarget.CloudImageMemory -> target.bytes
+                            is CloudViewTarget.LocalFileTarget -> target.file
+                            else -> throw IllegalStateException("Unsupported cloud image target")
+                        }
                     }
+                    result.fold(
+                        onSuccess = { payload ->
+                            val type = when (payload) {
+                                is File -> "File"
+                                is ByteArray -> "Bytes"
+                                else -> payload.javaClass.simpleName
+                            }
+                            Log.i("TV_VIEWER_PERF", "bridgeCloudResolveDone key=$key cloudKey=$cloudKey outcome=OK type=$type ms=${SystemClock.elapsedRealtime() - t0}")
+                        },
+                        onFailure = { err ->
+                            Log.w("TV_VIEWER_PERF", "bridgeCloudResolveDone key=$key cloudKey=$cloudKey outcome=FAIL err=${err.javaClass.simpleName} ms=${SystemClock.elapsedRealtime() - t0}")
+                        }
+                    )
+                    result
+                } catch (ce: CancellationException) {
+                    Log.w("TV_VIEWER_PERF", "bridgeCloudResolveDone key=$key cloudKey=$cloudKey outcome=CANCEL ms=${SystemClock.elapsedRealtime() - t0}")
+                    throw ce
                 }
             }
         },
