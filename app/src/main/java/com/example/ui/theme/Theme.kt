@@ -72,7 +72,7 @@ val RobotoBoldFontFamily = FontFamily(
 
 @Composable
 fun TeleVaultBrandLogo(
-    @Suppress("UNUSED_PARAMETER") isDarkTheme: Boolean,
+    isDarkTheme: Boolean,
     showTitle: Boolean = true,
     badgeSize: Dp = 38.dp,
     modifier: Modifier = Modifier
@@ -82,24 +82,13 @@ fun TeleVaultBrandLogo(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(badgeSize)
-                .neuRaised(
-                    shape = RoundedCornerShape(TeleVaultTheme.Radii.IconWell),
-                    fillColor = colors.accent,
-                    shadowOffset = TeleVaultTheme.Shadows.TileOffset,
-                    blurRadius = TeleVaultTheme.Shadows.TileBlur
-                )
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_televault_notification),
-                contentDescription = "TeleVault logo",
-                tint = colors.onAccent,
-                modifier = Modifier.size(badgeSize * 0.58f)
-            )
-        }
+        TeleVaultLogoMark(
+            size = badgeSize,
+            showShadow = !isDarkTheme,
+            tileColor = TeleVaultBrandColors.Background,
+            darkShadowColor = if (isDarkTheme) colors.shadowDark else TeleVaultBrandColors.ShadowDark,
+            lightShadowColor = if (isDarkTheme) colors.shadowLight else TeleVaultBrandColors.ShadowLight
+        )
         if (showTitle) {
             Spacer(modifier = Modifier.width(10.dp))
             Text(
@@ -108,7 +97,7 @@ fun TeleVaultBrandLogo(
                 fontWeight = FontWeight.Bold,
                 fontSize = 22.sp,
                 letterSpacing = (-0.4).sp,
-                color = colors.text,
+                color = if (isDarkTheme) colors.text else TeleVaultBrandColors.Title,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

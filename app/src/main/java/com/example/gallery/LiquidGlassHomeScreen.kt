@@ -310,7 +310,8 @@ fun HomeScreen(
     onAddBackupFolder: (Uri) -> Unit = {},
     onRemoveBackupFolder: (String) -> Unit = {},
     onFreeSpaceMediaStoreDeleted: (Int, Long) -> Unit = { _, _ -> },
-    onFreeSpaceSafDelete: (List<FreeSpaceCandidate.SafDocument>) -> Unit = {}
+    onFreeSpaceSafDelete: (List<FreeSpaceCandidate.SafDocument>) -> Unit = {},
+    onSetPhotoGridColumns: (Int) -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     var activeTab by rememberSaveable { mutableStateOf(LiquidHomeTab.GALLERY) }
@@ -524,6 +525,8 @@ fun HomeScreen(
                 onNotifyUser = onNotifyUser,
                 onBackToHome = null,
                 embeddedInHomeShell = true,
+                gridColumns = settings.photoGridColumns,
+                onGridColumnsChanged = onSetPhotoGridColumns,
                 profileInitials = profileInitials,
                 profilePhotoPath = resolvedProfilePhotoPath,
                 onMenuClick = { showDrawerMenu = true },

@@ -15,10 +15,12 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,6 +29,11 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -97,7 +104,10 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -106,11 +116,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -118,14 +131,20 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -193,6 +212,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class GallerySubTab(val label: String) {
@@ -200,6 +220,21 @@ enum class GallerySubTab(val label: String) {
     ALBUMS("Albums"),
     SEARCH("Search")
 }
+
+private enum class GalleryTopChip(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos"),
+    ALBUMS("Albums"),
+    NOT_BACKED_UP("Not Backed Up")
+}
+
+private data class FilteredMediaTimeline(
+    val items: List<UnifiedGalleryItem>,
+    val entries: List<UnifiedGalleryGridEntry>?,
+    val timelineIndex: GalleryTimelineIndex?,
+    val versionToken: Long?
+)
 
 private enum class GallerySearchFilter(val label: String) {
     ALL("All"),
@@ -273,6 +308,8 @@ fun GooglePhotosGalleryScreen(
     onNotifyUser: (String) -> Unit = {},
     onBackToHome: (() -> Unit)? = null,
     embeddedInHomeShell: Boolean = false,
+    gridColumns: Int = 3,
+    onGridColumnsChanged: (Int) -> Unit = {},
     profileInitials: String = "TV",
     profilePhotoPath: String? = null,
     onMenuClick: (() -> Unit)? = null,
@@ -284,6 +321,12 @@ fun GooglePhotosGalleryScreen(
     val scope = rememberCoroutineScope()
 
     var activeSubTab by rememberSaveable(initialSubTab) { mutableStateOf(initialSubTab) }
+    var activeTopChip by rememberSaveable(initialSubTab) {
+        mutableStateOf(
+            if (initialSubTab == GallerySubTab.ALBUMS) GalleryTopChip.ALBUMS else GalleryTopChip.ALL
+        )
+    }
+    var lastMediaChip by rememberSaveable(initialSubTab) { mutableStateOf(GalleryTopChip.ALL) }
     var activeBackupFilter by rememberSaveable { mutableStateOf(GalleryBackupFilter.ALL) }
     var selectedBucketFilter by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedKeysState = rememberSaveable(
@@ -452,7 +495,10 @@ fun GooglePhotosGalleryScreen(
         when {
             selectionMode -> selectedKeys = emptySet()
             selectedBucketFilter != null -> selectedBucketFilter = null
-            activeSubTab != GallerySubTab.PHOTOS -> activeSubTab = GallerySubTab.PHOTOS
+            activeSubTab != GallerySubTab.PHOTOS -> {
+                activeSubTab = GallerySubTab.PHOTOS
+                activeTopChip = lastMediaChip
+            }
             onBackToHome != null -> onBackToHome()
         }
     }
@@ -550,7 +596,7 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
-    val filteredTimelineItems = remember(unifiedGalleryTimeline, resolvedAllItems, activeBackupFilter) {
+    val baseTimelineItems = remember(unifiedGalleryTimeline, resolvedAllItems, activeBackupFilter) {
         if (unifiedGalleryTimeline != null &&
             (unifiedGalleryTimeline.allItems.isNotEmpty() || resolvedAllItems.isEmpty())
         ) {
@@ -560,7 +606,7 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
-    val filteredTimelineEntries = remember(unifiedGalleryTimeline, activeBackupFilter) {
+    val baseTimelineEntries = remember(unifiedGalleryTimeline, activeBackupFilter) {
         if (unifiedGalleryTimeline != null &&
             (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
         ) {
@@ -570,7 +616,7 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
-    val filteredTimelineIndex = remember(unifiedGalleryTimeline, activeBackupFilter) {
+    val baseTimelineIndex = remember(unifiedGalleryTimeline, activeBackupFilter) {
         if (unifiedGalleryTimeline != null &&
             (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
         ) {
@@ -580,7 +626,7 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
-    val filteredTimelineVersion = remember(unifiedGalleryTimeline, activeBackupFilter) {
+    val baseTimelineVersion = remember(unifiedGalleryTimeline, activeBackupFilter) {
         if (unifiedGalleryTimeline != null &&
             (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
         ) {
@@ -589,6 +635,64 @@ fun GooglePhotosGalleryScreen(
             null
         }
     }
+
+    val mediaTypeChip = if (activeSubTab == GallerySubTab.ALBUMS) lastMediaChip else activeTopChip
+    val isMediaTypeFiltered = mediaTypeChip == GalleryTopChip.PHOTOS || mediaTypeChip == GalleryTopChip.VIDEOS
+
+    val asyncMediaTypeTimeline by produceState<FilteredMediaTimeline?>(
+        initialValue = null,
+        key1 = baseTimelineItems,
+        key2 = mediaTypeChip,
+        key3 = baseTimelineVersion
+    ) {
+        if (!isMediaTypeFiltered) {
+            value = null
+            return@produceState
+        }
+        val wantVideo = mediaTypeChip == GalleryTopChip.VIDEOS
+        val versionToken = (baseTimelineVersion ?: baseTimelineItems.size.toLong()) xor
+            if (wantVideo) 0x564944L else 0x50484FL
+        val computed = if (baseTimelineItems.size <= 80) {
+            val filtered = baseTimelineItems.filter { it.isVideo == wantVideo }
+            val entries = UnifiedGalleryMerger.buildFlattenedGridEntries(
+                UnifiedGalleryMerger.groupByMonthYear(filtered)
+            )
+            val index = UnifiedGalleryPagerFactory.buildTimelineIndex(entries)
+            FilteredMediaTimeline(filtered, entries, index, versionToken)
+        } else {
+            withContext(Dispatchers.Default) {
+                val filtered = baseTimelineItems.filter { it.isVideo == wantVideo }
+                val entries = UnifiedGalleryMerger.buildFlattenedGridEntries(
+                    UnifiedGalleryMerger.groupByMonthYear(filtered)
+                )
+                val index = UnifiedGalleryPagerFactory.buildTimelineIndex(entries)
+                FilteredMediaTimeline(filtered, entries, index, versionToken)
+            }
+        }
+        value = computed
+    }
+
+    val filteredTimelineItems = if (isMediaTypeFiltered) {
+        asyncMediaTypeTimeline?.items.orEmpty()
+    } else {
+        baseTimelineItems
+    }
+    val filteredTimelineEntries = if (isMediaTypeFiltered) {
+        asyncMediaTypeTimeline?.entries
+    } else {
+        baseTimelineEntries
+    }
+    val filteredTimelineIndex = if (isMediaTypeFiltered) {
+        asyncMediaTypeTimeline?.timelineIndex
+    } else {
+        baseTimelineIndex
+    }
+    val filteredTimelineVersion = if (isMediaTypeFiltered) {
+        asyncMediaTypeTimeline?.versionToken
+    } else {
+        baseTimelineVersion
+    }
+    val isMediaTypeComputing = isMediaTypeFiltered && asyncMediaTypeTimeline == null
 
     val activeAlbumItems = remember<List<UnifiedGalleryItem>>(resolvedAllItems, selectedBucketFilter) {
         val bucket = selectedBucketFilter ?: return@remember emptyList()
@@ -847,10 +951,11 @@ fun GooglePhotosGalleryScreen(
                     onSearchClick = {
                         selectedKeys = emptySet()
                         selectedBucketFilter = null
-                        activeSubTab = if (activeSubTab == GallerySubTab.SEARCH) {
-                            GallerySubTab.PHOTOS
+                        if (activeSubTab == GallerySubTab.SEARCH) {
+                            activeSubTab = GallerySubTab.PHOTOS
+                            activeTopChip = lastMediaChip
                         } else {
-                            GallerySubTab.SEARCH
+                            activeSubTab = GallerySubTab.SEARCH
                         }
                     },
                     isSearchActive = activeSubTab == GallerySubTab.SEARCH,
@@ -858,58 +963,6 @@ fun GooglePhotosGalleryScreen(
                     avatarPhotoPath = profilePhotoPath,
                     onAvatarClick = onAvatarClick ?: onOpenSettings
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .teleVaultEnter(
-                            entranceKey = "photos_tabs_row",
-                            offsetY = TeleVaultMotion.PhotosFilterRiseDp,
-                            durationMs = TeleVaultMotion.ItemEnterMs
-                        )
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 4.dp)
-                ) {
-                    GalleryFlatTabPill(
-                        label = GallerySubTab.PHOTOS.label,
-                        selected = activeSubTab == GallerySubTab.PHOTOS,
-                        leadingIcon = Icons.Outlined.PhotoLibrary,
-                        onClick = {
-                            selectedKeys = emptySet()
-                            selectedBucketFilter = null
-                            activeSubTab = GallerySubTab.PHOTOS
-                        },
-                        modifier = Modifier.testTag("gallery_nav_photos")
-                    )
-                    GalleryFlatTabPill(
-                        label = GallerySubTab.ALBUMS.label,
-                        selected = activeSubTab == GallerySubTab.ALBUMS,
-                        leadingIcon = Icons.Outlined.PhotoAlbum,
-                        onClick = {
-                            selectedKeys = emptySet()
-                            if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
-                                selectedBucketFilter = null
-                            }
-                            activeSubTab = GallerySubTab.ALBUMS
-                        },
-                        modifier = Modifier.testTag("gallery_nav_albums")
-                    )
-                    GalleryFlatTabPill(
-                        label = backupStatusText,
-                        selected = activeUploadCount > 0 || syncState.isSyncing,
-                        leadingIcon = if (activeUploadCount > 0 || syncState.isSyncing) {
-                            Icons.Outlined.CloudUpload
-                        } else {
-                            Icons.Outlined.CloudDone
-                        },
-                        onClick = {
-                            onSyncCloudNow()
-                            onOpenBackupDashboard()
-                        },
-                        modifier = Modifier.testTag("gallery_backup_status_pill")
-                    )
-                }
             } else if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1001,35 +1054,59 @@ fun GooglePhotosGalleryScreen(
                 )
             }
 
-            // 3-option Gallery Filter (All | Backed Up | Not Backed Up)
-            if (activeSubTab == GallerySubTab.PHOTOS &&
+            // Single horizontally scrollable chip row: All | Photos | Videos | Albums | Not Backed Up
+            val showTopChipRow = (activeSubTab == GallerySubTab.PHOTOS ||
+                (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter == null)) &&
                 (permissionState != GalleryPermissionState.DENIED || resolvedAllItems.isNotEmpty())
-            ) {
-                GalleryBackupFilterBar(
-                    activeFilter = activeBackupFilter,
-                    allCount = resolvedAllItems.size,
-                    backedUpCount = backedUpCount,
-                    notBackedUpCount = (resolvedAllItems.size - backedUpCount).coerceAtLeast(0),
-                    onSelectFilter = { filter ->
-                        if (filter != activeBackupFilter) {
-                            selectedKeys = emptySet()
-                            activeBackupFilter = filter
+            if (showTopChipRow) {
+                GalleryTopFilterChipRow(
+                    activeChip = if (activeSubTab == GallerySubTab.ALBUMS) GalleryTopChip.ALBUMS else activeTopChip,
+                    onSelectChip = { chip ->
+                        selectedKeys = emptySet()
+                        when (chip) {
+                            GalleryTopChip.ALL -> {
+                                selectedBucketFilter = null
+                                activeTopChip = GalleryTopChip.ALL
+                                lastMediaChip = GalleryTopChip.ALL
+                                activeBackupFilter = GalleryBackupFilter.ALL
+                                activeSubTab = GallerySubTab.PHOTOS
+                            }
+                            GalleryTopChip.PHOTOS -> {
+                                selectedBucketFilter = null
+                                activeTopChip = GalleryTopChip.PHOTOS
+                                lastMediaChip = GalleryTopChip.PHOTOS
+                                activeBackupFilter = GalleryBackupFilter.ALL
+                                activeSubTab = GallerySubTab.PHOTOS
+                            }
+                            GalleryTopChip.VIDEOS -> {
+                                selectedBucketFilter = null
+                                activeTopChip = GalleryTopChip.VIDEOS
+                                lastMediaChip = GalleryTopChip.VIDEOS
+                                activeBackupFilter = GalleryBackupFilter.ALL
+                                activeSubTab = GallerySubTab.PHOTOS
+                            }
+                            GalleryTopChip.ALBUMS -> {
+                                if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
+                                    selectedBucketFilter = null
+                                }
+                                activeTopChip = GalleryTopChip.ALBUMS
+                                activeSubTab = GallerySubTab.ALBUMS
+                            }
+                            GalleryTopChip.NOT_BACKED_UP -> {
+                                selectedBucketFilter = null
+                                activeTopChip = GalleryTopChip.NOT_BACKED_UP
+                                lastMediaChip = GalleryTopChip.NOT_BACKED_UP
+                                activeBackupFilter = GalleryBackupFilter.NOT_BACKED_UP
+                                activeSubTab = GallerySubTab.PHOTOS
+                            }
                         }
                     },
-                    modifier = Modifier
-                        .teleVaultEnter(
-                            entranceKey = "photos_filter_bar",
-                            offsetY = TeleVaultMotion.PhotosFilterRiseDp,
-                            durationMs = TeleVaultMotion.ItemEnterMs,
-                            delayMs = 40
-                        )
-                        .padding(horizontal = 20.dp, vertical = 2.dp)
-                )
-
-                GallerySyncStatusStrip(
-                    syncState = syncState,
-                    onRetrySync = onRetrySync,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.teleVaultEnter(
+                        entranceKey = "photos_filter_bar",
+                        offsetY = TeleVaultMotion.PhotosFilterRiseDp,
+                        durationMs = TeleVaultMotion.ItemEnterMs,
+                        delayMs = 40
+                    )
                 )
             }
 
@@ -1051,13 +1128,21 @@ fun GooglePhotosGalleryScreen(
                     )
                 }
                 activeSubTab == GallerySubTab.PHOTOS -> {
-                    val (emptyTitle, emptySubtitle) = when (activeBackupFilter) {
-                        GalleryBackupFilter.ALL -> "No Photos or Videos Found" to
-                            "Photos and videos from your device and TeleVault cloud backups appear here automatically."
-                        GalleryBackupFilter.BACKED_UP -> "No Backed-Up Photos or Videos" to
-                            "Items confirmed in Telegram cloud storage will appear here with a cloud indicator."
-                        GalleryBackupFilter.NOT_BACKED_UP -> "All Local Media Is Backed Up" to
+                    val (emptyTitle, emptySubtitle) = when (activeTopChip) {
+                        GalleryTopChip.PHOTOS -> "No Photos Found" to
+                            "Photos from your device and TeleVault cloud backups appear here automatically."
+                        GalleryTopChip.VIDEOS -> "No Videos Found" to
+                            "Videos from your device and TeleVault cloud backups appear here automatically."
+                        GalleryTopChip.NOT_BACKED_UP -> "All Local Media Is Backed Up" to
                             "Every photo and video on this device has a confirmed cloud backup."
+                        else -> "No Photos or Videos Found" to
+                            "Photos and videos from your device and TeleVault cloud backups appear here automatically."
+                    }
+                    val activeGridScopeKey = when (activeTopChip) {
+                        GalleryTopChip.PHOTOS -> "photos_IMAGES_ONLY"
+                        GalleryTopChip.VIDEOS -> "photos_VIDEOS_ONLY"
+                        GalleryTopChip.NOT_BACKED_UP -> "photos_${GalleryBackupFilter.NOT_BACKED_UP.name}"
+                        else -> "photos_${activeBackupFilter.name}"
                     }
                     UnifiedGalleryTimelineGrid(
                         items = filteredTimelineItems,
@@ -1066,11 +1151,13 @@ fun GooglePhotosGalleryScreen(
                         timelineVersionToken = filteredTimelineVersion,
                         backupOverlaysState = backupOverlaysState,
                         uploadProgressSource = uploadProgressSource,
-                        isLoading = isLoadingMedia,
+                        isLoading = isLoadingMedia || isMediaTypeComputing,
                         selectedKeysState = selectedKeysState,
                         selectionModeState = selectionModeState,
                         newItemKeysState = newItemKeysState,
-                        gridScopeKey = "photos_${activeBackupFilter.name}",
+                        gridScopeKey = activeGridScopeKey,
+                        gridColumns = gridColumns,
+                        onGridColumnsChanged = onGridColumnsChanged,
                         bottomPadding = effectiveBottomPadding,
                         emptyTitle = emptyTitle,
                         emptySubtitle = emptySubtitle,
@@ -1096,6 +1183,8 @@ fun GooglePhotosGalleryScreen(
                             selectionModeState = selectionModeState,
                             newItemKeysState = newItemKeysState,
                             gridScopeKey = "album_${selectedBucketFilter.orEmpty()}",
+                            gridColumns = gridColumns,
+                            onGridColumnsChanged = onGridColumnsChanged,
                             bottomPadding = effectiveBottomPadding,
                             emptyTitle = "Folder is Empty",
                             emptySubtitle = "No photos or videos remain in $selectedBucketFilter.",
@@ -1153,6 +1242,7 @@ fun GooglePhotosGalleryScreen(
                         },
                         onOpenDeviceAlbum = { bucketName ->
                             activeSubTab = GallerySubTab.ALBUMS
+                            activeTopChip = GalleryTopChip.ALBUMS
                             selectedBucketFilter = bucketName
                         },
                         onOpenCloudFile = onOpenCloudViewer,
@@ -1233,6 +1323,11 @@ fun GooglePhotosGalleryScreen(
                         selectedBucketFilter = null
                     } else if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
                         selectedBucketFilter = null
+                    }
+                    if (tab == GallerySubTab.ALBUMS) {
+                        activeTopChip = GalleryTopChip.ALBUMS
+                    } else if (tab == GallerySubTab.PHOTOS) {
+                        activeTopChip = lastMediaChip
                     }
                     activeSubTab = tab
                 },
@@ -1507,89 +1602,75 @@ private fun GalleryPermissionNoticeBanner(
 }
 
 @Composable
-private fun GalleryFlatTabPill(
-    label: String,
-    selected: Boolean,
-    leadingIcon: ImageVector? = null,
-    onClick: () -> Unit,
+private fun GalleryTopFilterChipRow(
+    activeChip: GalleryTopChip,
+    onSelectChip: (GalleryTopChip) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = TeleVaultTheme.colors
-    val containerColor = if (selected) {
-        colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.13f)
-    } else {
-        Color.Transparent
-    }
-    val contentColor = if (selected) colors.accent else colors.mutedText
-    Box(
-        contentAlignment = Alignment.Center,
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
-            .minimumInteractiveComponentSize()
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("gallery_top_chip_row")
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(containerColor)
-                .padding(horizontal = 14.dp, vertical = 7.dp)
-        ) {
-            if (leadingIcon != null) {
-                Icon(
-                    imageVector = leadingIcon,
-                    contentDescription = null,
-                    tint = contentColor,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-            Text(
-                text = label,
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                color = contentColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+        GalleryTopChip.entries.forEach { chip ->
+            GalleryTopFilterPill(
+                label = chip.label,
+                selected = chip == activeChip,
+                onClick = { onSelectChip(chip) },
+                modifier = Modifier.testTag("gallery_top_chip_${chip.name.lowercase()}")
             )
         }
     }
 }
 
 @Composable
-private fun GalleryBackupFilterBar(
-    activeFilter: GalleryBackupFilter,
-    allCount: Int,
-    backedUpCount: Int,
-    notBackedUpCount: Int,
-    onSelectFilter: (GalleryBackupFilter) -> Unit,
+private fun GalleryTopFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    val colors = TeleVaultTheme.colors
+    val pillShape = RoundedCornerShape(999.dp)
+    val fillColor = if (selected) {
+        colors.accent
+            .copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+            .compositeOver(colors.surface)
+    } else {
+        colors.surface
+    }
+    val contentColor = if (selected) colors.accent else colors.text
+
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .testTag("gallery_backup_filter_bar")
-    ) {
-        GalleryBackupFilter.entries.forEach { option ->
-            val selected = option == activeFilter
-            val count = when (option) {
-                GalleryBackupFilter.ALL -> allCount
-                GalleryBackupFilter.BACKED_UP -> backedUpCount
-                GalleryBackupFilter.NOT_BACKED_UP -> notBackedUpCount
-            }
-            GalleryFlatTabPill(
-                label = if (count > 0) "${option.label} ($count)" else option.label,
-                selected = selected,
-                leadingIcon = if (option == GalleryBackupFilter.BACKED_UP) Icons.Rounded.Check else null,
-                onClick = { onSelectFilter(option) },
-                modifier = Modifier.testTag("gallery_filter_${option.name.lowercase()}")
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .semantics { this.selected = selected }
+            .neuRaised(
+                shape = pillShape,
+                fillColor = fillColor,
+                shadowOffset = 3.dp,
+                blurRadius = 6.dp
             )
-        }
+            .clip(pillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.sp,
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip
+        )
     }
 }
 
@@ -1863,6 +1944,8 @@ private fun UnifiedGalleryTimelineGrid(
     selectionModeState: State<Boolean>,
     newItemKeysState: State<Set<String>> = remember<State<Set<String>>> { mutableStateOf<Set<String>>(emptySet()) },
     gridScopeKey: String = "default",
+    gridColumns: Int = 3,
+    onGridColumnsChanged: (Int) -> Unit = {},
     bottomPadding: Dp,
     emptyTitle: String,
     emptySubtitle: String,
@@ -1875,9 +1958,30 @@ private fun UnifiedGalleryTimelineGrid(
 ) {
     val colors = TeleVaultTheme.colors
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val gridState = rememberSaveable(gridScopeKey, saver = LazyGridState.Saver) {
         LazyGridState()
     }
+    var currentColumns by remember { mutableIntStateOf(gridColumns.coerceIn(2, 5)) }
+    var isPinching by remember { mutableStateOf(false) }
+    var targetPinchScale by remember { mutableFloatStateOf(1f) }
+    var pinchPivotY by remember { mutableFloatStateOf(0.5f) }
+    LaunchedEffect(gridColumns, isPinching) {
+        val coerced = gridColumns.coerceIn(2, 5)
+        if (!isPinching && coerced != currentColumns) {
+            currentColumns = coerced
+        }
+    }
+    val animatedPinchScale by animateFloatAsState(
+        targetValue = targetPinchScale,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "gallery_pinch_scale"
+    )
+    val latestGridColumns by rememberUpdatedState(currentColumns)
+    val latestOnGridColumnsChanged by rememberUpdatedState(onGridColumnsChanged)
     val clickHandler by rememberUpdatedState(onItemClick)
     val longClickHandler by rememberUpdatedState(onItemLongClick)
     val requestCloudThumbHandler by rememberUpdatedState(onRequestCloudThumb)
@@ -1916,6 +2020,7 @@ private fun UnifiedGalleryTimelineGrid(
 
     if ((isLoading && items.isEmpty()) || (items.isNotEmpty() && gridEntries == null)) {
         GallerySkeletonGrid(
+            gridColumns = currentColumns,
             bottomPadding = bottomPadding,
             modifier = modifier
         )
@@ -2002,9 +2107,12 @@ private fun UnifiedGalleryTimelineGrid(
     }
     val lazyPagingItems = pagedEntriesFlow.collectAsLazyPagingItems()
 
-    BoxWithConstraints(modifier = modifier) {
-        val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
+    BoxWithConstraints(modifier = modifier.clipToBounds()) {
+        val columnCount = currentColumns
         val density = LocalDensity.current
+        val maxWidthPx = with(density) { maxWidth.toPx() }
+        val latestMaxWidthPx by rememberUpdatedState(maxWidthPx)
+        val latestItemCount by rememberUpdatedState(lazyPagingItems.itemCount)
         val tilePx = remember(maxWidth, columnCount, density) {
             val colWidthPx = with(density) { (maxWidth / columnCount).toPx() }
             (((colWidthPx.roundToInt() / 32) * 32).coerceIn(192, 352))
@@ -2185,6 +2293,112 @@ private fun UnifiedGalleryTimelineGrid(
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = animatedPinchScale
+                    scaleY = animatedPinchScale
+                    transformOrigin = TransformOrigin(0.5f, pinchPivotY)
+                }
+                .pointerInput(gridState) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var gesturePinching = false
+                        var cumulativeZoom = 1f
+                        var lastCentroidX = size.width / 2f
+                        var lastCentroidY = size.height / 2f
+
+                        try {
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+
+                                if (pressedCount >= 2) {
+                                    if (!gesturePinching) {
+                                        gesturePinching = true
+                                        isPinching = true
+                                        cumulativeZoom = 1f
+                                    }
+                                    val zoom = event.calculateZoom()
+                                    val centroid = event.calculateCentroid(useCurrent = false)
+                                    if (centroid.isSpecified) {
+                                        lastCentroidX = centroid.x
+                                        lastCentroidY = centroid.y
+                                        if (size.height > 0) {
+                                            pinchPivotY = (centroid.y / size.height).coerceIn(0.15f, 0.85f)
+                                        }
+                                    }
+                                    if (zoom.isFinite() && zoom > 0f) {
+                                        cumulativeZoom *= zoom
+                                    }
+                                    // Consume while pinching so one-finger scroll and tile clicks stay suppressed.
+                                    event.changes.forEach { change ->
+                                        if (change.pressed || change.positionChanged()) {
+                                            change.consume()
+                                        }
+                                    }
+
+                                    val oldCols = latestGridColumns
+                                    val stepUp = cumulativeZoom >= 1.24f && oldCols > 2
+                                    val stepDown = cumulativeZoom <= 0.80f && oldCols < 5
+
+                                    if (stepUp || stepDown) {
+                                        val newCols = (if (stepUp) oldCols - 1 else oldCols + 1).coerceIn(2, 5)
+                                        cumulativeZoom = 1f
+                                        targetPinchScale = 1f
+
+                                        val visible = gridState.layoutInfo.visibleItemsInfo
+                                        val anchorItem = visible.firstOrNull { info ->
+                                            lastCentroidY in info.offset.y.toFloat()..(info.offset.y + info.size.height).toFloat() &&
+                                                lastCentroidX in info.offset.x.toFloat()..(info.offset.x + info.size.width).toFloat()
+                                        } ?: visible.minByOrNull { info ->
+                                            abs((info.offset.y + info.size.height / 2f) - lastCentroidY)
+                                        }
+                                        val anchorIndex = anchorItem?.index
+                                        val anchorCenterY = anchorItem?.let { it.offset.y + it.size.height / 2f }
+
+                                        currentColumns = newCols
+                                        latestOnGridColumnsChanged(newCols)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                                        if (anchorIndex != null && anchorCenterY != null && latestItemCount > 0) {
+                                            val fallbackRowH = latestMaxWidthPx / newCols
+                                            pagerScope.launch {
+                                                withFrameNanos {}
+                                                val countNow = latestItemCount
+                                                if (countNow > 0) {
+                                                    val safeIdx = anchorIndex.coerceIn(0, countNow - 1)
+                                                    gridState.scrollToItem(safeIdx, 0)
+                                                    val placedH = gridState.layoutInfo.visibleItemsInfo
+                                                        .firstOrNull { it.index == safeIdx }
+                                                        ?.size?.height?.toFloat() ?: fallbackRowH
+                                                    val desiredTopY = anchorCenterY - placedH / 2f
+                                                    if (abs(desiredTopY) > 1f) {
+                                                        gridState.scrollBy(-desiredTopY)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        val atMinEdge = oldCols <= 2 && cumulativeZoom > 1f
+                                        val atMaxEdge = oldCols >= 5 && cumulativeZoom < 1f
+                                        targetPinchScale = when {
+                                            atMinEdge -> 1f + (cumulativeZoom - 1f).coerceIn(0f, 0.25f) * 0.14f
+                                            atMaxEdge -> 1f + (cumulativeZoom - 1f).coerceIn(-0.25f, 0f) * 0.14f
+                                            else -> cumulativeZoom.coerceIn(0.92f, 1.08f)
+                                        }
+                                    }
+                                } else if (gesturePinching) {
+                                    // Suppress trailing drag/up events after releasing from a pinch.
+                                    event.changes.forEach { change -> change.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            if (gesturePinching) {
+                                isPinching = false
+                                targetPinchScale = 1f
+                            }
+                        }
+                    }
+                }
                 .testTag("device_gallery_grid")
         ) {
             items(
@@ -2250,6 +2464,7 @@ private fun UnifiedGalleryTimelineGrid(
                                 UnifiedGallerySquareTile(
                                     item = entry.item,
                                     tilePx = tilePx,
+                                    isCompactTile = columnCount >= 4,
                                     selectedKeysState = selectedKeysState,
                                     selectionModeState = selectionModeState,
                                     newItemKeysState = newItemKeysState,
@@ -2265,6 +2480,7 @@ private fun UnifiedGalleryTimelineGrid(
                             UnifiedGallerySquareTile(
                                 item = entry.item,
                                 tilePx = tilePx,
+                                isCompactTile = columnCount >= 4,
                                 selectedKeysState = selectedKeysState,
                                 selectionModeState = selectionModeState,
                                 newItemKeysState = newItemKeysState,
@@ -2281,25 +2497,12 @@ private fun UnifiedGalleryTimelineGrid(
             }
         }
 
-        var isFastScrollDragging by remember { mutableStateOf(false) }
-
-        if (!isFastScrollDragging) {
-            StickyMonthPillOverlay(
-                gridState = gridState,
-                totalEntries = timelineIndex.totalEntries,
-                resolveDateLabel = resolveMonthLabel,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp)
-            )
-        }
-
         GalleryVerticalFastScrollbar(
             gridState = gridState,
             totalEntries = timelineIndex.totalEntries,
             resolveDateLabel = resolveMonthLabel,
             bottomPadding = bottomPadding,
-            onDraggingChanged = { isFastScrollDragging = it },
+            onDraggingChanged = {},
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
@@ -2421,6 +2624,7 @@ private fun GallerySyncStatusStrip(
 
 @Composable
 private fun GallerySkeletonGrid(
+    gridColumns: Int = 3,
     bottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
@@ -2440,7 +2644,7 @@ private fun GallerySkeletonGrid(
     BoxWithConstraints(
         modifier = modifier.testTag("gallery_skeleton_grid")
     ) {
-        val columnCount = remember(maxWidth) { computeGalleryColumnCount(maxWidth) }
+        val columnCount = gridColumns.coerceIn(2, 5)
         val totalSlots = remember(columnCount) { columnCount * 6 }
         LazyVerticalGrid(
             columns = GridCells.Fixed(columnCount),
@@ -2482,6 +2686,7 @@ private fun GallerySkeletonGrid(
 private fun UnifiedGallerySquareTile(
     item: UnifiedGalleryItem,
     tilePx: Int = 288,
+    isCompactTile: Boolean = false,
     selectedKeysState: State<Set<String>>,
     selectionModeState: State<Boolean>,
     newItemKeysState: State<Set<String>> = remember<State<Set<String>>> { mutableStateOf<Set<String>>(emptySet()) },
@@ -2512,6 +2717,7 @@ private fun UnifiedGallerySquareTile(
     UnifiedGallerySquareTileContent(
         item = item,
         tilePx = tilePx,
+        isCompactTile = isCompactTile,
         isSelected = isSelected,
         selectionMode = selectionMode,
         isNewItem = isNewItem,
@@ -2529,6 +2735,7 @@ private fun UnifiedGallerySquareTile(
 private fun UnifiedGallerySquareTileContent(
     item: UnifiedGalleryItem,
     tilePx: Int = 288,
+    isCompactTile: Boolean = false,
     isSelected: Boolean,
     selectionMode: Boolean,
     isNewItem: Boolean = false,
@@ -2729,21 +2936,22 @@ private fun UnifiedGallerySquareTileContent(
             }
         )
 
+        val badgePad = if (isCompactTile) 4.dp else 6.dp
         if (isNewItem && !selectionMode) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(5.dp)
+                    .padding(if (isCompactTile) 3.dp else 5.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(colors.accent)
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                    .padding(horizontal = if (isCompactTile) 4.dp else 5.dp, vertical = if (isCompactTile) 1.dp else 2.dp)
                     .testTag("gallery_new_badge_${item.stableKey}")
             ) {
                 Text(
                     text = "New",
                     fontFamily = RobotoBoldFontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
+                    fontSize = if (isCompactTile) 8.sp else 9.sp,
                     color = colors.onAccent,
                     maxLines = 1
                 )
@@ -2759,10 +2967,10 @@ private fun UnifiedGallerySquareTileContent(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .align(if (selectionMode) Alignment.TopStart else Alignment.TopEnd)
-                    .padding(6.dp)
+                    .padding(badgePad)
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color.Black.copy(alpha = 0.48f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                    .padding(horizontal = if (isCompactTile) 3.dp else 5.dp, vertical = if (isCompactTile) 1.dp else 2.dp)
                     .testTag("gallery_video_badge_${item.stableKey}")
             ) {
                 if (item.durationMs > 0L) {
@@ -2770,16 +2978,17 @@ private fun UnifiedGallerySquareTileContent(
                         text = formattedDuration,
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
-                        color = Color.White
+                        fontSize = if (isCompactTile) 8.5.sp else 10.sp,
+                        color = Color.White,
+                        maxLines = 1
                     )
-                    Spacer(Modifier.width(3.dp))
+                    Spacer(Modifier.width(if (isCompactTile) 2.dp else 3.dp))
                 }
                 Icon(
                     imageVector = Icons.Default.PlayCircle,
                     contentDescription = "Video",
                     tint = Color.White,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(if (isCompactTile) 10.dp else 13.dp)
                 )
             }
         }
@@ -2790,8 +2999,8 @@ private fun UnifiedGallerySquareTileContent(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(24.dp)
+                    .padding(badgePad)
+                    .size(if (isCompactTile) 20.dp else 24.dp)
                     .clip(CircleShape)
                     .background(if (isSelected) colors.accent else colors.surface.copy(alpha = 0.88f))
                     .testTag("gallery_select_tick_${item.stableKey}")
@@ -2800,12 +3009,18 @@ private fun UnifiedGallerySquareTileContent(
                     imageVector = if (isSelected) Icons.Rounded.Check else Icons.Outlined.Circle,
                     contentDescription = if (isSelected) "Selected" else "Not selected",
                     tint = if (isSelected) colors.onAccent else colors.text,
-                    modifier = Modifier.size(if (isSelected) 15.dp else 19.dp)
+                    modifier = Modifier.size(
+                        if (isCompactTile) {
+                            if (isSelected) 13.dp else 16.dp
+                        } else {
+                            if (isSelected) 15.dp else 19.dp
+                        }
+                    )
                 )
             }
         }
 
-        // Bottom-right backup indicator (18dp, 6dp from edges)
+        // Bottom-right backup indicator (18dp, 6dp from edges; compact at 4-5 columns)
         if (backupOverlay.state != GalleryBackupVisualState.NONE) {
             ThumbnailBackupBadge(
                 stableKey = item.stableKey,
@@ -2813,7 +3028,8 @@ private fun UnifiedGallerySquareTileContent(
                 uploadProgressFlow = uploadProgressFlow,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(6.dp)
+                    .padding(badgePad)
+                    .size(if (isCompactTile) 15.dp else 18.dp)
             )
         }
     }

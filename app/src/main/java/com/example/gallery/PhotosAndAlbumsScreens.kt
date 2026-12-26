@@ -92,6 +92,7 @@ fun PhotosScreen(
     storageUsedPercent: Int = 62,
     storageDetailLabel: String? = null,
     onCycleGridColumns: () -> Unit,
+    onSetGridColumns: (Int) -> Unit = {},
     onSyncNow: () -> Unit,
     onSelectPhotoFolder: (Uri) -> Unit = {},
     onOpenBackupDashboard: () -> Unit = {},
@@ -201,6 +202,8 @@ fun PhotosScreen(
         onSyncCloudNow = onSyncNow,
         onNotifyUser = onNotifyUser,
         onBackToHome = onBack ?: onSwitchToDrive,
+        gridColumns = gridColumns,
+        onGridColumnsChanged = onSetGridColumns,
         modifier = Modifier.fillMaxSize()
     )
 }

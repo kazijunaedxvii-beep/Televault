@@ -8,4 +8,5 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="televault_brand_blue">#FF1F5EFF</color>
+    <color name="televault_splash_bg">#FFE6EBF2</color>
 </resources>

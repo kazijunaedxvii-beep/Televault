@@ -127,7 +127,9 @@ import com.example.ui.theme.LocalAnimationsEnabled
 import com.example.ui.theme.NeuDialog
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.TeleVaultBrandColors
 import com.example.ui.theme.TeleVaultMotion
+import com.example.ui.theme.TeleVaultSplashScreen
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
 import com.example.ui.theme.VaultBackdrop
@@ -160,25 +162,31 @@ class MainActivity : FragmentActivity() {
             val viewModel: VaultViewModel = vaultViewModel
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             val isDark = settings.themePreference.isDarkResolved()
+            var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
 
             DisposableEffect(Unit) {
                 val disposeRefreshRate = DisplayRefreshRateOptimizer.registerRefreshRateListener(this@MainActivity)
                 onDispose { disposeRefreshRate() }
             }
 
-            DisposableEffect(isDark) {
-                val bgArgb = (if (isDark) TeleVaultTheme.Dark.Background else TeleVaultTheme.Light.Background).toArgb()
+            DisposableEffect(isDark, showLaunchSplash) {
+                val useDarkBars = isDark && !showLaunchSplash
+                val bgArgb = when {
+                    showLaunchSplash -> TeleVaultBrandColors.Background.toArgb()
+                    isDark -> TeleVaultTheme.Dark.Background.toArgb()
+                    else -> TeleVaultTheme.Light.Background.toArgb()
+                }
                 this@MainActivity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                     this@MainActivity.window.isNavigationBarContrastEnforced = false
                 }
                 enableEdgeToEdge(
-                    statusBarStyle = if (isDark) {
+                    statusBarStyle = if (useDarkBars) {
                         SystemBarStyle.dark(AndroidColor.TRANSPARENT)
                     } else {
                         SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
                     },
-                    navigationBarStyle = if (isDark) {
+                    navigationBarStyle = if (useDarkBars) {
                         SystemBarStyle.dark(AndroidColor.TRANSPARENT)
                     } else {
                         SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
@@ -189,8 +197,16 @@ class MainActivity : FragmentActivity() {
 
             CompositionLocalProvider(LocalTeleVaultPipController provides pipController) {
                 TeleVaultTheme(themePreference = settings.themePreference) {
-                    VaultBackdrop {
-                        TeleVaultRoot(viewModel = viewModel)
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        VaultBackdrop {
+                            TeleVaultRoot(viewModel = viewModel)
+                        }
+                        if (showLaunchSplash) {
+                            TeleVaultSplashScreen(
+                                onFinished = { showLaunchSplash = false },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }
@@ -598,7 +614,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onAddBackupFolder = viewModel::addBackupFolder,
                                     onRemoveBackupFolder = viewModel::removeBackupFolder,
                                     onFreeSpaceMediaStoreDeleted = viewModel::onMediaStoreFreeSpaceCompleted,
-                                    onFreeSpaceSafDelete = viewModel::executeSafFreeSpaceCleanup
+                                    onFreeSpaceSafDelete = viewModel::executeSafFreeSpaceCleanup,
+                                    onSetPhotoGridColumns = viewModel::setPhotoGridColumns
                                 )
                             }
 
@@ -640,9 +657,10 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     storageUsedPercent = storagePercent,
                                     storageDetailLabel = storageDetail,
                                     onCycleGridColumns = {
-                                        val next = if (settings.photoGridColumns >= 4) 2 else settings.photoGridColumns + 1
+                                        val next = if (settings.photoGridColumns >= 5) 2 else settings.photoGridColumns + 1
                                         viewModel.setPhotoGridColumns(next)
                                     },
+                                    onSetGridColumns = viewModel::setPhotoGridColumns,
                                     onSyncNow = viewModel::syncChannelHistory,
                                     onSelectPhotoFolder = viewModel::addBackupFolder,
                                     onOpenBackupDashboard = { navigateTopLevel(BackupDashboardRoute) },
