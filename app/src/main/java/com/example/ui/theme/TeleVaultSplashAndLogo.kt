@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +35,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.PathOperation
@@ -487,6 +489,9 @@ fun TeleVaultSplashScreen(
         // Scale proportionally relative to the 390x844 reference while preserving clean phone sizing.
         val refScale = (maxWidth / 390.dp).coerceIn(0.85f, 1.25f)
         val circleSize = 260.dp * refScale
+        // Generous shadow margin (>= offset 14dp + full BlurMaskFilter Gaussian tail ~43dp)
+        // kept INSIDE the animated graphicsLayer so shadows never clip into square edges.
+        val shadowPad = 64.dp * refScale
         val barWidth = 140.dp * refScale
         val barHeight = 6.dp * refScale
         val titleSize = (36f * refScale).sp
@@ -501,59 +506,66 @@ fun TeleVaultSplashScreen(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.fillMaxSize()
         ) {
-            // 1. 260 px raised neumorphic circle with trail, white cloud, and folded paper plane
+            // 1. 260 px raised neumorphic circle with trail, white cloud, and folded paper plane.
+            // Outer Box keeps the exact 260.dp layout slot unchanged while the inner animated
+            // layer expands with requiredSize so full shadows fade out unclipped on every frame.
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(circleSize)
-                    .graphicsLayer {
-                        alpha = circleAlpha
-                        scaleX = circleScale
-                        scaleY = circleScale
-                    }
-                    .testTag("televault_splash_circle")
+                modifier = Modifier.size(circleSize)
             ) {
-                // Raised neumorphic circle background with soft white top-left & #BCC5D3 bottom-right shadows
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val radius = size.minDimension / 2f
-                    val center = Offset(size.width / 2f, size.height / 2f)
-                    val sOff = 14.dp.toPx() * refScale
-                    val blurPx = (24.dp.toPx() * refScale).coerceAtLeast(1f)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .requiredSize(circleSize + shadowPad * 2)
+                        .graphicsLayer {
+                            alpha = circleAlpha
+                            scaleX = circleScale
+                            scaleY = circleScale
+                            compositingStrategy = CompositingStrategy.Offscreen
+                        }
+                        .testTag("televault_splash_circle")
+                ) {
+                    // Raised neumorphic circle background with soft white top-left & #BCC5D3 bottom-right shadows
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val radius = circleSize.toPx() / 2f
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val sOff = 14.dp.toPx() * refScale
+                        val blurPx = (24.dp.toPx() * refScale).coerceAtLeast(1f)
 
-                    val circleAndroidPath = Path().apply {
-                        addOval(Rect(center.x - radius, center.y - radius, center.x + radius, center.y + radius))
-                    }.asAndroidPath()
+                        val circleAndroidPath = Path().apply {
+                            addOval(Rect(center.x - radius, center.y - radius, center.x + radius, center.y + radius))
+                        }.asAndroidPath()
 
-                    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = TeleVaultBrandColors.ShadowDark.toArgb()
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                        val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                            color = TeleVaultBrandColors.ShadowDark.toArgb()
+                            style = AndroidPaint.Style.FILL
+                            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                        }
+                        val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                            color = TeleVaultBrandColors.ShadowLight.toArgb()
+                            style = AndroidPaint.Style.FILL
+                            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                        }
+                        val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                            color = TeleVaultBrandColors.Background.toArgb()
+                            style = AndroidPaint.Style.FILL
+                        }
+                        drawIntoCanvas { canvas ->
+                            val nc = canvas.nativeCanvas
+                            nc.save()
+                            nc.translate(sOff, sOff)
+                            nc.drawPath(circleAndroidPath, darkPaint)
+                            nc.restore()
+                            nc.save()
+                            nc.translate(-sOff, -sOff)
+                            nc.drawPath(circleAndroidPath, lightPaint)
+                            nc.restore()
+                            nc.drawPath(circleAndroidPath, fillPaint)
+                        }
                     }
-                    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = TeleVaultBrandColors.ShadowLight.toArgb()
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-                    }
-                    val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = TeleVaultBrandColors.Background.toArgb()
-                        style = AndroidPaint.Style.FILL
-                    }
-                    drawIntoCanvas { canvas ->
-                        val nc = canvas.nativeCanvas
-                        nc.save()
-                        nc.translate(sOff, sOff)
-                        nc.drawPath(circleAndroidPath, darkPaint)
-                        nc.restore()
-                        nc.save()
-                        nc.translate(-sOff, -sOff)
-                        nc.drawPath(circleAndroidPath, lightPaint)
-                        nc.restore()
-                        nc.drawPath(circleAndroidPath, fillPaint)
-                    }
-                }
 
-                // Foreground artwork: trail (behind cloud), cloud, folded paper plane
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                    // Foreground artwork: trail (behind cloud), cloud, folded paper plane
+                    Canvas(modifier = Modifier.size(circleSize)) {
                     val d = size.minDimension
                     val cx = size.width / 2f
                     val cy = size.height / 2f
@@ -666,6 +678,7 @@ fun TeleVaultSplashScreen(
                                 color = TeleVaultBrandColors.PlaneLight.copy(alpha = planeDrawAlpha)
                             )
                         }
+                    }
                     }
                 }
             }

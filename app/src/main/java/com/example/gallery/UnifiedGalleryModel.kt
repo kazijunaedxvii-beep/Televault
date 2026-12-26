@@ -59,6 +59,7 @@ data class UnifiedGalleryMonthSection(
 sealed interface UnifiedGalleryGridEntry {
     val gridKey: String
 
+    @Immutable
     data class MonthHeader(
         override val gridKey: String,
         val sectionKey: String,
@@ -67,6 +68,7 @@ sealed interface UnifiedGalleryGridEntry {
         val itemKeys: List<String>
     ) : UnifiedGalleryGridEntry
 
+    @Immutable
     data class MediaTile(
         override val gridKey: String,
         val sectionKey: String,
@@ -426,18 +428,38 @@ object UnifiedGalleryMerger {
         sections: List<UnifiedGalleryMonthSection>
     ): List<UnifiedGalleryGridEntry> {
         if (sections.isEmpty()) return emptyList()
-        val entries = ArrayList<UnifiedGalleryGridEntry>(sections.sumOf { it.items.size + 1 })
+        val expectedSize = sections.sumOf { it.items.size + 1 }
+        val entries = ArrayList<UnifiedGalleryGridEntry>(expectedSize)
+        val seenKeys = HashSet<String>(expectedSize)
         for (section in sections) {
+            val baseHeaderKey = "header_${section.key}"
+            val headerKey = if (seenKeys.add(baseHeaderKey)) {
+                baseHeaderKey
+            } else {
+                var suffix = 2
+                var candidate = "${baseHeaderKey}_$suffix"
+                while (!seenKeys.add(candidate)) {
+                    suffix++
+                    candidate = "${baseHeaderKey}_$suffix"
+                }
+                candidate
+            }
+            val uniqueSectionItems = ArrayList<UnifiedGalleryItem>(section.items.size)
+            for (item in section.items) {
+                if (seenKeys.add(item.stableKey)) {
+                    uniqueSectionItems.add(item)
+                }
+            }
             entries.add(
                 UnifiedGalleryGridEntry.MonthHeader(
-                    gridKey = "header_${section.key}",
+                    gridKey = headerKey,
                     sectionKey = section.key,
                     label = section.label,
-                    itemCount = section.items.size,
-                    itemKeys = section.items.map { it.stableKey }
+                    itemCount = uniqueSectionItems.size,
+                    itemKeys = uniqueSectionItems.map { it.stableKey }
                 )
             )
-            for (item in section.items) {
+            for (item in uniqueSectionItems) {
                 entries.add(
                     UnifiedGalleryGridEntry.MediaTile(
                         gridKey = item.stableKey,
