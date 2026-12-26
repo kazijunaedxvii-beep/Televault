@@ -2163,7 +2163,9 @@ class StorageRepository @Inject constructor(
         val fileId = activeDownloadFileIds.remove(internalId)
         if (fileId != null) {
             downloadFileIdToInternalId.remove(fileId)
-            runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+            scope.launch {
+                runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+            }
             val current = _activeDownloadProgress.value.toMutableMap()
             if (current.remove(fileId) != null) {
                 _activeDownloadProgress.value = current
