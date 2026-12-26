@@ -60,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -122,6 +123,8 @@ fun DeviceMediaViewerScreen(
     val scope = rememberCoroutineScope()
 
     val pagerItems = remember(items) { DeviceMediaTimelineHelper.deduplicateAndSort(items) }
+    val latestPagerItems by rememberUpdatedState(pagerItems)
+    var syncedPagerItems by remember { mutableStateOf(pagerItems) }
     val initialIndex = remember(initialUniqueKey, pagerItems.size) {
         pagerItems.indexOfFirst { it.uniqueKey == initialUniqueKey }.coerceAtLeast(0)
     }
@@ -153,13 +156,15 @@ fun DeviceMediaViewerScreen(
                     isProgrammaticScroll = false
                 }
             }
+            syncedPagerItems = pagerItems
         }
     }
 
-    // 2. Track currently visible page during user swipes (never triggers programmatic scroll)
-    LaunchedEffect(pagerState.currentPage, pagerItems) {
-        if (pagerItems.isEmpty() || isProgrammaticScroll) return@LaunchedEffect
-        val current = pagerItems.getOrNull(pagerState.currentPage)
+    // 2. Track currently visible page during user swipes (never triggers programmatic scroll or dataset-shift clobber)
+    LaunchedEffect(pagerState.currentPage) {
+        val currentList = latestPagerItems
+        if (currentList.isEmpty() || isProgrammaticScroll || currentList !== syncedPagerItems) return@LaunchedEffect
+        val current = currentList.getOrNull(pagerState.currentPage)
         if (current != null) {
             trackedUniqueKey = current.uniqueKey
         }
@@ -167,31 +172,38 @@ fun DeviceMediaViewerScreen(
 
     // 3. React to dataset changes (deletion fallback or list shift)
     LaunchedEffect(pagerItems) {
-        if (pagerItems.isEmpty() || lastHandledExternalKey == null) return@LaunchedEffect
-        val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == trackedUniqueKey }
-        if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
-                isProgrammaticScroll = true
-                try {
-                    pagerState.scrollToPage(targetIdx)
-                } finally {
-                    isProgrammaticScroll = false
-                }
-            }
-        } else {
-            val fallbackIdx = if (pagerItems.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
-            val neighbor = pagerItems.getOrNull(fallbackIdx)
-            if (neighbor != null) {
-                trackedUniqueKey = neighbor.uniqueKey
-                if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
+        if (pagerItems.isEmpty() || lastHandledExternalKey == null) {
+            syncedPagerItems = pagerItems
+            return@LaunchedEffect
+        }
+        try {
+            val targetIdx = pagerItems.indexOfFirst { it.uniqueKey == trackedUniqueKey }
+            if (targetIdx >= 0) {
+                if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
                     isProgrammaticScroll = true
                     try {
-                        pagerState.scrollToPage(fallbackIdx)
+                        pagerState.scrollToPage(targetIdx)
                     } finally {
                         isProgrammaticScroll = false
                     }
                 }
+            } else {
+                val fallbackIdx = if (pagerItems.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerItems.lastIndex)
+                val neighbor = pagerItems.getOrNull(fallbackIdx)
+                if (neighbor != null) {
+                    trackedUniqueKey = neighbor.uniqueKey
+                    if (pagerState.currentPage != fallbackIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
+                        isProgrammaticScroll = true
+                        try {
+                            pagerState.scrollToPage(fallbackIdx)
+                        } finally {
+                            isProgrammaticScroll = false
+                        }
+                    }
+                }
             }
+        } finally {
+            syncedPagerItems = pagerItems
         }
     }
 

@@ -1117,6 +1117,15 @@ fun GooglePhotosGalleryScreen(
                 )
             }
 
+            if (activeSubTab != GallerySubTab.SEARCH &&
+                (permissionState != GalleryPermissionState.DENIED || resolvedAllItems.isNotEmpty())
+            ) {
+                GallerySyncStatusStrip(
+                    syncState = syncState,
+                    onRetrySync = onRetrySync
+                )
+            }
+
             when {
                 permissionState == GalleryPermissionState.DENIED &&
                     resolvedAllItems.isEmpty() &&
@@ -2896,7 +2905,7 @@ private fun GallerySyncStatusStrip(
         onRetrySync = onRetrySync,
         modifier = modifier,
         tagPrefix = "gallery_sync",
-        showUpToDateConfirmation = true
+        showUpToDateConfirmation = false
     )
 }
 

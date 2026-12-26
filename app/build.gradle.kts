@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -108,6 +109,13 @@ android {
         if (offlineRobolectricDir.exists()) {
           it.systemProperty("robolectric.offline", "true")
           it.systemProperty("robolectric.dependency.dir", offlineRobolectricDir.absolutePath)
+        }
+        it.testLogging {
+          events("failed")
+          exceptionFormat = TestExceptionFormat.FULL
+          showExceptions = true
+          showCauses = true
+          showStackTraces = true
         }
       }
     }

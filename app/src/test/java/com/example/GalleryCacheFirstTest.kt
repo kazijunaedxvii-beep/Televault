@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -420,7 +421,7 @@ class GalleryCacheFirstTest {
         composeRule.onNodeWithTag("gallery_sync_progress_bar").assertIsDisplayed()
         composeRule.onNodeWithText("Checking for new files").assertIsDisplayed()
 
-        // Saved item arrives + sync finishes -> skeleton gone, "Up to date" + "New" badge visible
+        // Saved item arrives + sync finishes -> skeleton gone, "Up to date" row remains hidden (per upper layout redesign) + "New" badge visible
         val item = sampleUnifiedItem("42", isBackedUp = true)
         composeRule.runOnIdle {
             itemsHolder.value = listOf(item)
@@ -435,7 +436,7 @@ class GalleryCacheFirstTest {
         }
         composeRule.mainClock.advanceTimeBy(500L)
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Up to date \u2022 1 new").assertIsDisplayed()
+        composeRule.onNodeWithText("Up to date \u2022 1 new").assertDoesNotExist()
         composeRule.onNodeWithTag("gallery_new_badge_${item.stableKey}", useUnmergedTree = true).assertIsDisplayed()
 
         // Offline error -> keeps showing saved gallery item + retry message

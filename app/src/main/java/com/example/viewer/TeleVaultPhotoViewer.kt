@@ -208,6 +208,8 @@ fun TeleVaultPhotoViewer(
         )
         res
     }
+    val latestPagerPhotos by rememberUpdatedState(pagerPhotos)
+    var syncedPagerPhotos by remember { mutableStateOf(pagerPhotos) }
     val initialIndex = remember(initialMediaId, pagerPhotos.size) {
         pagerPhotos.indexOfFirst { it.id == initialMediaId }.coerceAtLeast(0)
     }
@@ -245,46 +247,52 @@ fun TeleVaultPhotoViewer(
                     isProgrammaticScroll = false
                 }
             }
+            syncedPagerPhotos = pagerPhotos
         }
     }
 
-    // 2. Track currently visible page during user swipes (never triggers programmatic scroll)
-    LaunchedEffect(pagerState.currentPage, pagerPhotos) {
-        if (pagerPhotos.isEmpty() || isProgrammaticScroll) return@LaunchedEffect
-        val current = pagerPhotos.getOrNull(pagerState.currentPage)
+    // 2. Track currently visible page during user swipes (never triggers programmatic scroll or dataset-shift clobber)
+    LaunchedEffect(pagerState.currentPage) {
+        val currentList = latestPagerPhotos
+        if (currentList.isEmpty() || isProgrammaticScroll || currentList !== syncedPagerPhotos) return@LaunchedEffect
+        val current = currentList.getOrNull(pagerState.currentPage)
         if (current != null) {
             trackedMediaId = current.id
             Log.i(
                 "TV_VIEWER_PERF",
-                "viewerPage page=${pagerState.currentPage} settled=${pagerState.settledPage} size=${pagerPhotos.size} key=${current.id.hashCode().toUInt().toString(16)} hasLocal=${!current.localUri.isNullOrBlank()} hasCloud=${!current.cloudInternalId.isNullOrBlank()}"
+                "viewerPage page=${pagerState.currentPage} settled=${pagerState.settledPage} size=${currentList.size} key=${current.id.hashCode().toUInt().toString(16)} hasLocal=${!current.localUri.isNullOrBlank()} hasCloud=${!current.cloudInternalId.isNullOrBlank()}"
             )
         }
     }
 
     // 3. React to dataset changes (deletion fallback or list shift) with O(1) fast-path
     LaunchedEffect(pagerPhotos) {
-        if (pagerPhotos.isEmpty() || lastHandledExternalId == null) return@LaunchedEffect
-        val t0 = SystemClock.elapsedRealtime()
-        val currentAtPage = pagerPhotos.getOrNull(pagerState.currentPage)
-        val targetIdx = if (currentAtPage?.id == trackedMediaId) {
-            pagerState.currentPage
-        } else {
-            pagerPhotos.indexOfFirst { it.id == trackedMediaId }
+        if (pagerPhotos.isEmpty() || lastHandledExternalId == null) {
+            syncedPagerPhotos = pagerPhotos
+            return@LaunchedEffect
         }
-        Log.i(
-            "TV_VIEWER_PERF",
-            "viewerDatasetSync size=${pagerPhotos.size} targetIdx=$targetIdx cur=${pagerState.currentPage} settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}"
-        )
-        if (targetIdx >= 0) {
-            if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
-                isProgrammaticScroll = true
-                try {
-                    pagerState.scrollToPage(targetIdx)
-                } finally {
-                    isProgrammaticScroll = false
-                }
+        try {
+            val t0 = SystemClock.elapsedRealtime()
+            val currentAtPage = pagerPhotos.getOrNull(pagerState.currentPage)
+            val targetIdx = if (currentAtPage?.id == trackedMediaId) {
+                pagerState.currentPage
+            } else {
+                pagerPhotos.indexOfFirst { it.id == trackedMediaId }
             }
-        } else {
+            Log.i(
+                "TV_VIEWER_PERF",
+                "viewerDatasetSync size=${pagerPhotos.size} targetIdx=$targetIdx cur=${pagerState.currentPage} settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}"
+            )
+            if (targetIdx >= 0) {
+                if (pagerState.currentPage != targetIdx && !pagerState.isScrollInProgress && pagerState.currentPage == pagerState.settledPage) {
+                    isProgrammaticScroll = true
+                    try {
+                        pagerState.scrollToPage(targetIdx)
+                    } finally {
+                        isProgrammaticScroll = false
+                    }
+                }
+            } else {
             val fallbackIdx = if (pagerPhotos.isEmpty()) 0 else pagerState.currentPage.coerceIn(0, pagerPhotos.lastIndex)
             val neighbor = pagerPhotos.getOrNull(fallbackIdx)
             if (neighbor != null) {
@@ -298,7 +306,10 @@ fun TeleVaultPhotoViewer(
                     }
                 }
                 onActivePhotoChanged(neighbor)
+                }
             }
+        } finally {
+            syncedPagerPhotos = pagerPhotos
         }
     }
 
@@ -342,7 +353,6 @@ fun TeleVaultPhotoViewer(
     val activeCacheBaseById = remember { mutableMapOf<String, String>() }
     var hasSeenScroll by remember { mutableStateOf(false) }
     var thumbPreloadTick by remember { mutableIntStateOf(0) }
-    val latestPagerPhotos by rememberUpdatedState(pagerPhotos)
     val latestResolveCloudUniqueId by rememberUpdatedState(resolveCloudUniqueId)
     val latestOnActivePhotoChanged by rememberUpdatedState(onActivePhotoChanged)
     LaunchedEffect(pagerState.isScrollInProgress) {
@@ -367,7 +377,7 @@ fun TeleVaultPhotoViewer(
             .distinctUntilChanged()
             .collect { settledIdx ->
                 val list = latestPagerPhotos
-                if (isProgrammaticScroll || list.isEmpty()) return@collect
+                if (isProgrammaticScroll || list.isEmpty() || list !== syncedPagerPhotos) return@collect
                 isZoomed = false
                 isInlineRotating = false
                 pendingRotationDeg = 0

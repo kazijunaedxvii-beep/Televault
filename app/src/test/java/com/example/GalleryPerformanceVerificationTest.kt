@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -221,22 +222,27 @@ class GalleryPerformanceVerificationTest {
         composeRule.onNodeWithTag("gallery_selection_clear").performClick()
         composeRule.waitForIdle()
 
-        // 5. Filter switching: All -> Backed Up -> Not Backed Up -> All
-        composeRule.onNodeWithTag("gallery_filter_backed_up").performClick()
-        composeRule.waitForIdle()
-        assertTrue(
+        // 5. Filter switching across upper chip row: All -> Photos -> Videos -> Not Backed Up -> All
+        composeRule.onNodeWithTag("gallery_top_chip_photos").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("gallery_tile_${unified[2].stableKey}")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+
+        composeRule.onNodeWithTag("gallery_top_chip_videos").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithTag("gallery_tile_${unified[0].stableKey}")
                 .fetchSemanticsNodes().isNotEmpty()
-        )
+        }
 
-        composeRule.onNodeWithTag("gallery_filter_not_backed_up").performClick()
+        composeRule.onNodeWithTag("gallery_top_chip_not_backed_up").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertTrue(
             composeRule.onAllNodesWithTag("gallery_tile_${unified[1].stableKey}")
                 .fetchSemanticsNodes().isNotEmpty()
         )
 
-        composeRule.onNodeWithTag("gallery_filter_all").performClick()
+        composeRule.onNodeWithTag("gallery_top_chip_all").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("device_gallery_grid").assertIsDisplayed()
     }
