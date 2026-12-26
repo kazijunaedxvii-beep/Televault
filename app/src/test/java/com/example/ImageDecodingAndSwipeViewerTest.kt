@@ -369,6 +369,11 @@ class ImageDecodingAndSwipeViewerTest {
         }
         composeRule.waitForIdle()
         assertEquals("photo_64", visitedIds.lastOrNull())
+        // TeleVaultPhotoViewer debounces settled-page checks (120ms) and verifies local URIs on Dispatchers.IO.
+        composeRule.mainClock.advanceTimeBy(250L)
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("viewer_photo_error_box").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag("viewer_photo_error_box").assertIsDisplayed()
         // If chrome auto-hid during 65+ swipes, reveal chrome or confirm current title
         if (composeRule.onAllNodesWithText("Photo_64.jpg").fetchSemanticsNodes().isEmpty()) {
@@ -386,6 +391,10 @@ class ImageDecodingAndSwipeViewerTest {
         }
         assertTrue(targetMissingFile.exists())
         composeRule.onNodeWithTag("viewer_photo_retry").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("viewer_photo_error_box").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.mainClock.advanceTimeBy(250L)
         composeRule.waitForIdle()
         assertEquals(
             "Error box must disappear after file is restored and retried",
