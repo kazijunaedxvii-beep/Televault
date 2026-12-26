@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -143,6 +144,10 @@ fun TeleVaultPhotoViewer(
     vaultBiometricEnabled: Boolean,
     thumbnailFilesById: Map<String, File> = emptyMap(),
     cloudUniqueIdsById: Map<String, String> = emptyMap(),
+    onResolveCloudUniqueId: ((String) -> String?)? = null,
+    onGetCachedCloudThumbFile: ((String) -> File?)? = null,
+    onResolveCloudThumbFile: ((String) -> File?)? = null,
+    onResolveCloudThumbMemoryKeys: ((MediaItemEntity) -> List<String>)? = null,
     onBack: () -> Unit,
     onActivePhotoChanged: (MediaItemEntity) -> Unit = {},
     onVerifyOrRecoverLocalUri: (suspend (MediaItemEntity, Boolean) -> UriRecoveryResult)? = null,
@@ -179,12 +184,27 @@ fun TeleVaultPhotoViewer(
     var viewerContainerW by remember { mutableIntStateOf(initialDisplayMetrics.widthPixels) }
     var viewerContainerH by remember { mutableIntStateOf(initialDisplayMetrics.heightPixels) }
 
+    val resolveCloudUniqueId: (String) -> String? = remember(onResolveCloudUniqueId, cloudUniqueIdsById) {
+        { cloudId -> onResolveCloudUniqueId?.invoke(cloudId) ?: cloudUniqueIdsById[cloudId] }
+    }
+    val getCachedCloudThumb: (String) -> File? = remember(onGetCachedCloudThumbFile, thumbnailFilesById) {
+        { cloudId -> onGetCachedCloudThumbFile?.invoke(cloudId) ?: thumbnailFilesById[cloudId] }
+    }
+
     val pagerPhotos = remember(photos) {
         val t0 = SystemClock.elapsedRealtime()
-        val res = ViewerPaginationHelper.deduplicateById(photos.filter { !it.isVideo }) { it.id }
+        var hasVideo = false
+        for (item in photos) {
+            if (item.isVideo) {
+                hasVideo = true
+                break
+            }
+        }
+        val filtered = if (hasVideo) photos.filter { !it.isVideo } else photos
+        val res = ViewerPaginationHelper.deduplicateById(filtered) { it.id }
         Log.i(
             "TV_VIEWER_PERF",
-            "viewerDedup in=${photos.size} out=${res.size} ms=${SystemClock.elapsedRealtime() - t0}"
+            "viewerDedup in=${photos.size} out=${res.size} copy=${res !== photos} ms=${SystemClock.elapsedRealtime() - t0}"
         )
         res
     }
@@ -201,11 +221,15 @@ fun TeleVaultPhotoViewer(
     var lastHandledExternalId by remember { mutableStateOf<String?>(null) }
     var isProgrammaticScroll by remember { mutableStateOf(false) }
 
-    // 1. Explicit external jump / initial media alignment
+    // 1. Explicit external jump / initial media alignment (O(1) fast-path when already aligned)
     LaunchedEffect(initialMediaId, pagerPhotos.size) {
         if (pagerPhotos.isEmpty() || initialMediaId.isBlank() || initialMediaId == lastHandledExternalId) return@LaunchedEffect
         val t0 = SystemClock.elapsedRealtime()
-        val targetIdx = pagerPhotos.indexOfFirst { it.id == initialMediaId }
+        val targetIdx = if (pagerPhotos.getOrNull(pagerState.currentPage)?.id == initialMediaId) {
+            pagerState.currentPage
+        } else {
+            pagerPhotos.indexOfFirst { it.id == initialMediaId }
+        }
         Log.i(
             "TV_VIEWER_PERF",
             "viewerInitAlign key=${initialMediaId.hashCode().toUInt().toString(16)} targetIdx=$targetIdx size=${pagerPhotos.size} cur=${pagerState.currentPage} isScroll=${pagerState.isScrollInProgress} ms=${SystemClock.elapsedRealtime() - t0}"
@@ -237,11 +261,16 @@ fun TeleVaultPhotoViewer(
         }
     }
 
-    // 3. React to dataset changes (deletion fallback or list shift)
+    // 3. React to dataset changes (deletion fallback or list shift) with O(1) fast-path
     LaunchedEffect(pagerPhotos) {
         if (pagerPhotos.isEmpty() || lastHandledExternalId == null) return@LaunchedEffect
         val t0 = SystemClock.elapsedRealtime()
-        val targetIdx = pagerPhotos.indexOfFirst { it.id == trackedMediaId }
+        val currentAtPage = pagerPhotos.getOrNull(pagerState.currentPage)
+        val targetIdx = if (currentAtPage?.id == trackedMediaId) {
+            pagerState.currentPage
+        } else {
+            pagerPhotos.indexOfFirst { it.id == trackedMediaId }
+        }
         Log.i(
             "TV_VIEWER_PERF",
             "viewerDatasetSync size=${pagerPhotos.size} targetIdx=$targetIdx cur=${pagerState.currentPage} settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}"
@@ -310,50 +339,67 @@ fun TeleVaultPhotoViewer(
     val retryNonceById = remember { mutableStateMapOf<String, Int>() }
     val autoRecoverAttemptedUriById = remember { mutableStateMapOf<String, String>() }
 
+    val activeCacheBaseById = remember { mutableMapOf<String, String>() }
+    val latestPagerPhotos by rememberUpdatedState(pagerPhotos)
+    val latestResolveCloudUniqueId by rememberUpdatedState(resolveCloudUniqueId)
+    val latestOnActivePhotoChanged by rememberUpdatedState(onActivePhotoChanged)
+
     DisposableEffect(initialMediaId) {
         onDispose {
             localResolveStates.clear()
             cloudResolveStates.clear()
             retryNonceById.clear()
             autoRecoverAttemptedUriById.clear()
+            activeCacheBaseById.clear()
         }
     }
 
-    // Synchronize active item callback and sliding-window memory eviction on page settle
-    LaunchedEffect(pagerPhotos, lastHandledExternalId) {
+    // Synchronize active item callback and O(1) sliding-window memory eviction on page settle.
+    // Keyed only on lastHandledExternalId so dataset updates never tear down or restart this collector.
+    LaunchedEffect(lastHandledExternalId) {
+        if (lastHandledExternalId == null) return@LaunchedEffect
         snapshotFlow { pagerState.settledPage }
             .distinctUntilChanged()
             .collect { settledIdx ->
-                if (lastHandledExternalId == null || isProgrammaticScroll || pagerPhotos.isEmpty()) return@collect
+                val list = latestPagerPhotos
+                if (isProgrammaticScroll || list.isEmpty()) return@collect
                 isZoomed = false
                 isInlineRotating = false
                 pendingRotationDeg = 0
-                val current = pagerPhotos.getOrNull(settledIdx)
+                val current = list.getOrNull(settledIdx)
                 if (current != null) {
                     trackedMediaId = current.id
-                    onActivePhotoChanged(current)
+                    latestOnActivePhotoChanged(current)
                 }
                 val minKeep = (settledIdx - 2).coerceAtLeast(0)
-                val maxKeep = (settledIdx + 2).coerceAtMost(pagerPhotos.lastIndex)
-                val keepIds = (minKeep..maxKeep).map { pagerPhotos[it].id }.toSet()
+                val maxKeep = (settledIdx + 2).coerceAtMost(list.lastIndex)
+                val keepIds = HashSet<String>((maxKeep - minKeep + 1) * 2)
+                for (i in minKeep..maxKeep) {
+                    keepIds.add(list[i].id)
+                }
                 val dm = context.resources.displayMetrics
                 val targetPx = ViewerImageCacheHelper.computeViewerTargetPx(dm.widthPixels, dm.heightPixels)
-                val staleIds = (localResolveStates.keys + cloudResolveStates.keys + retryNonceById.keys + autoRecoverAttemptedUriById.keys)
-                    .filter { it !in keepIds }
-                    .distinct()
+                val staleIds = HashSet<String>()
+                for (k in localResolveStates.keys) if (k !in keepIds) staleIds.add(k)
+                for (k in cloudResolveStates.keys) if (k !in keepIds) staleIds.add(k)
+                for (k in retryNonceById.keys) if (k !in keepIds) staleIds.add(k)
+                for (k in autoRecoverAttemptedUriById.keys) if (k !in keepIds) staleIds.add(k)
+                for (k in activeCacheBaseById.keys) if (k !in keepIds) staleIds.add(k)
                 for (staleId in staleIds) {
-                    val resolvedLocal = (localResolveStates[staleId] as? LocalUriResolveState.Ready)?.uriString
                     localResolveStates.remove(staleId)
                     cloudResolveStates.remove(staleId)
                     autoRecoverAttemptedUriById.remove(staleId)
-                    val staleNonce = retryNonceById.remove(staleId) ?: 0
-                    pagerPhotos.firstOrNull { it.id == staleId }?.let { staleItem ->
-                        val staleBase = buildStablePhotoCacheKey(
-                            item = staleItem,
-                            resolvedUri = resolvedLocal ?: staleItem.localUri,
-                            cloudUniqueId = staleItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
-                        ) + if (staleNonce > 0) "_r$staleNonce" else ""
-                        ViewerImageCacheHelper.evictViewerKeysForBaseKey(context, staleBase, targetPx)
+                    retryNonceById.remove(staleId)
+                    // O(1) eviction using tracked base cache key; preserves tiny thumbs in Coil LRU
+                    // so fast swipe-back never flashes black.
+                    val staleBase = activeCacheBaseById.remove(staleId)
+                    if (!staleBase.isNullOrBlank()) {
+                        ViewerImageCacheHelper.evictViewerKeysForBaseKey(
+                            context = context,
+                            baseCacheKey = staleBase,
+                            targetPx = targetPx,
+                            evictThumb = false
+                        )
                     }
                 }
             }
@@ -365,20 +411,34 @@ fun TeleVaultPhotoViewer(
         heroDragFraction = 0f
     }
 
-    val networkTier = remember(pagerState.settledPage, context) {
+    // Cache network tier per session and refresh at most every 15s off the main thread so swiping
+    // never invokes ConnectivityManager IPC on the UI thread.
+    var networkTier by remember(context) { mutableStateOf(NetworkQualityTier.FAST) }
+    var lastNetworkTierCheckMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(pagerState.settledPage, context) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastNetworkTierCheckMs != 0L && (now - lastNetworkTierCheckMs) < 15_000L) return@LaunchedEffect
+        lastNetworkTierCheckMs = now
         val t0 = SystemClock.elapsedRealtime()
-        val tier = NetworkAdaptiveImagePolicy.detectNetworkTier(context)
-        Log.i("TV_VIEWER_PERF", "networkTier=$tier settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}")
-        tier
+        val detected = withContext(Dispatchers.IO) {
+            NetworkAdaptiveImagePolicy.detectNetworkTier(context)
+        }
+        networkTier = detected
+        Log.i("TV_VIEWER_PERF", "networkTier=$detected settled=${pagerState.settledPage} ms=${SystemClock.elapsedRealtime() - t0}")
     }
 
-    // Keep adjacent preload requests alive until pages leave the [current-2, current+2] window
-    // or the viewer exits composition, matching SubsampledPhotoCanvas cache keys identically.
+    // Keep adjacent preload requests alive until pages leave the preload window:
+    // - Full-resolution images preload at adaptive radius 1–2 (memory-safe for unlimited libraries).
+    // - Tiny 384px thumbnails preload at radius 3 under a stable targetPx-independent key ("tv_thumb_<id>")
+    //   so rapid multi-page swipes always render immediately instead of flashing black.
     val activePreloadHandles = remember { mutableMapOf<String, Disposable>() }
+    val activeThumbPreloadHandles = remember { mutableMapOf<String, Disposable>() }
     DisposableEffect(Unit) {
         onDispose {
             activePreloadHandles.values.forEach { it.dispose() }
             activePreloadHandles.clear()
+            activeThumbPreloadHandles.values.forEach { it.dispose() }
+            activeThumbPreloadHandles.clear()
         }
     }
     LaunchedEffect(
@@ -392,6 +452,7 @@ fun TeleVaultPhotoViewer(
         if (lastHandledExternalId == null || pagerPhotos.isEmpty()) return@LaunchedEffect
         val preloadStartMs = SystemClock.elapsedRealtime()
         var preloadFullStarted = 0
+        var preloadThumbStarted = 0
         var preloadSkippedNull = 0
         val baseTargetPx = ViewerImageCacheHelper.computeViewerTargetPx(viewerContainerW, viewerContainerH)
         val currentIdx = pagerState.currentPage
@@ -401,20 +462,73 @@ fun TeleVaultPhotoViewer(
             totalCount = pagerPhotos.size,
             radius = preloadRadius
         )
-        val desiredIds = desiredIndices.map { pagerPhotos[it].id }.toSet()
+        val thumbDesiredIndices = ViewerPaginationHelper.computeThumbPreloadIndices(
+            currentPage = currentIdx,
+            totalCount = pagerPhotos.size,
+            radius = 3
+        )
+        val desiredIds = HashSet<String>(desiredIndices.size)
+        for (i in desiredIndices) desiredIds.add(pagerPhotos[i].id)
+        val thumbDesiredIds = HashSet<String>(thumbDesiredIndices.size)
+        for (i in thumbDesiredIndices) thumbDesiredIds.add(pagerPhotos[i].id)
 
-        val iter = activePreloadHandles.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.key !in desiredIds && !desiredIds.any { entry.key == "${it}_thumb" }) {
+        val fullIter = activePreloadHandles.entries.iterator()
+        while (fullIter.hasNext()) {
+            val entry = fullIter.next()
+            if (entry.key !in desiredIds) {
                 entry.value.dispose()
-                iter.remove()
+                fullIter.remove()
+            }
+        }
+        val thumbIter = activeThumbPreloadHandles.entries.iterator()
+        while (thumbIter.hasNext()) {
+            val entry = thumbIter.next()
+            if (entry.key !in thumbDesiredIds) {
+                entry.value.dispose()
+                thumbIter.remove()
             }
         }
 
+        // 1. Warm tiny thumbnails across radius 3 first (fast, negligible RAM, kills black frames).
+        for (idx in thumbDesiredIndices) {
+            currentCoroutineContext().ensureActive()
+            val adj = pagerPhotos.getOrNull(idx) ?: continue
+            val stableThumbKey = "tv_thumb_${adj.id}"
+            if (activeThumbPreloadHandles.containsKey(adj.id)) continue
+            if (ViewerImageCacheHelper.getCachedBitmapInMemory(context, stableThumbKey) != null) continue
+            val cloudThumb = adj.cloudInternalId?.let { cloudId ->
+                getCachedCloudThumb(cloudId) ?: withContext(Dispatchers.IO) {
+                    onResolveCloudThumbFile?.invoke(cloudId)
+                }
+            }
+            val thumbFile = cloudThumb ?: withContext(Dispatchers.IO) {
+                ViewerImageCacheHelper.resolveCachedThumbnailFileForItem(
+                    context = context,
+                    deviceUniqueKey = adj.deviceUniqueKey,
+                    sizeBytes = adj.size,
+                    dateTakenMs = adj.dateTaken,
+                    cloudThumbFile = null,
+                    dateModifiedSec = adj.dateModifiedSec,
+                    volumeName = adj.volumeName
+                )
+            }
+            if (thumbFile != null) {
+                ViewerImageCacheHelper.preloadThumbForViewerWithKey(
+                    context = context,
+                    thumbFile = thumbFile,
+                    thumbCacheKey = stableThumbKey
+                )?.let {
+                    activeThumbPreloadHandles[adj.id] = it
+                    preloadThumbStarted++
+                }
+            }
+        }
+
+        // 2. Warm full-resolution images across adaptive radius 1–2.
         for (idx in desiredIndices) {
             currentCoroutineContext().ensureActive()
             val adj = pagerPhotos.getOrNull(idx) ?: continue
+            if (activePreloadHandles.containsKey(adj.id)) continue
             val verifiedLocal = if (onVerifyOrRecoverLocalUri != null && !adj.localUri.isNullOrBlank()) {
                 when (val recovery = onVerifyOrRecoverLocalUri(adj, false)) {
                     is UriRecoveryResult.Valid -> recovery.uriString
@@ -430,24 +544,15 @@ fun TeleVaultPhotoViewer(
             val baseKey = buildStablePhotoCacheKey(
                 item = adj,
                 resolvedUri = verifiedLocal ?: adj.localUri,
-                cloudUniqueId = adj.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                cloudUniqueId = adj.cloudInternalId?.let { latestResolveCloudUniqueId(it) }
             )
+            activeCacheBaseById[adj.id] = baseKey
             val adjUri = verifiedLocal?.let { runCatching { Uri.parse(it) }.getOrNull() }
             val prefetchPx = NetworkAdaptiveImagePolicy.resolveViewerTargetPx(
                 baseMaxPx = baseTargetPx,
                 tier = networkTier,
                 isZoomedOrFullRequested = (adjUri != null)
             )
-            val fullPreloadKey = ViewerImageCacheHelper.buildViewerCacheKey(baseKey, prefetchPx)
-            if (!activePreloadHandles.containsKey("${adj.id}_thumb")) {
-                val cloudThumb = adj.cloudInternalId?.let { thumbnailFilesById[it] }
-                ViewerImageCacheHelper.preloadThumbForViewer(
-                    context = context,
-                    thumbFile = cloudThumb,
-                    fullCacheKey = fullPreloadKey
-                )?.let { activePreloadHandles["${adj.id}_thumb"] = it }
-            }
-            if (activePreloadHandles.containsKey(adj.id)) continue
             val handle = if (adjUri != null) {
                 ViewerImageCacheHelper.preloadLocalOrBytePhoto(
                     context = context,
@@ -492,7 +597,7 @@ fun TeleVaultPhotoViewer(
         }
         Log.i(
             "TV_VIEWER_PERF",
-            "preload cur=$currentIdx radius=$preloadRadius indices=$desiredIndices started=$preloadFullStarted skippedNull=$preloadSkippedNull ms=${SystemClock.elapsedRealtime() - preloadStartMs}"
+            "preload cur=$currentIdx radius=$preloadRadius thumbs=$preloadThumbStarted full=$preloadFullStarted skippedNull=$preloadSkippedNull ms=${SystemClock.elapsedRealtime() - preloadStartMs}"
         )
     }
 
@@ -817,7 +922,7 @@ fun TeleVaultPhotoViewer(
                     }
                     cloudResolveStates[pageItem.id] = CloudImageResolveState.Loading
                     val cloudT0 = SystemClock.elapsedRealtime()
-                    Log.i("TV_VIEWER_PERF", "cloudReqStart page=$pageIndex key=$key retry=$retryNonce hasThumb=${pageItem.cloudInternalId?.let { thumbnailFilesById.containsKey(it) } == true}")
+                    Log.i("TV_VIEWER_PERF", "cloudReqStart page=$pageIndex key=$key retry=$retryNonce hasThumb=${pageItem.cloudInternalId?.let { getCachedCloudThumb(it) != null } == true}")
                     val resolveResult: Result<Any> = try {
                         if (onResolveCloudImageSourceResult != null) {
                             onResolveCloudImageSourceResult(pageItem)
@@ -883,54 +988,61 @@ fun TeleVaultPhotoViewer(
                     else -> "Original image unavailable"
                 }
 
-                val cloudThumbFile = pageItem.cloudInternalId?.let { thumbnailFilesById[it] }
+                val stableThumbCacheKey = "tv_thumb_${pageItem.id}"
+                val cachedCloudThumb = pageItem.cloudInternalId?.let { getCachedCloudThumb(it) }
                 val memThumbMemoryKey = remember(
                     pageItem.id,
                     pageItem.deviceUniqueKey,
+                    pageItem.cloudInternalId,
                     pageItem.dateModifiedSec,
                     pageItem.size,
                     pageItem.volumeName
                 ) {
+                    val cloudCandidates = onResolveCloudThumbMemoryKeys?.invoke(pageItem).orEmpty()
+                    val allCandidates = buildList(cloudCandidates.size + 1) {
+                        add(stableThumbCacheKey)
+                        addAll(cloudCandidates)
+                    }
                     ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                         context = context,
                         deviceUniqueKey = pageItem.deviceUniqueKey,
                         sizeBytes = pageItem.size,
                         dateModifiedSec = pageItem.dateModifiedSec,
-                        volumeName = pageItem.volumeName
+                        volumeName = pageItem.volumeName,
+                        additionalKeyCandidates = allCandidates
                     )
                 }
                 val memThumbBitmap = remember(
                     pageItem.id,
                     memThumbMemoryKey
                 ) {
-                    memThumbMemoryKey?.let { key ->
-                        context.imageLoader.memoryCache
-                            ?.get(coil.memory.MemoryCache.Key(key))
-                            ?.bitmap
-                            ?.takeIf { !it.isRecycled }
-                    }
+                    ViewerImageCacheHelper.getCachedBitmapInMemory(context, memThumbMemoryKey)
                 }
                 val diskThumbFile by produceState<File?>(
-                    initialValue = cloudThumbFile,
+                    initialValue = cachedCloudThumb,
                     pageItem.id,
                     pageItem.deviceUniqueKey,
+                    pageItem.cloudInternalId,
                     pageItem.dateModifiedSec,
                     pageItem.size,
                     pageItem.volumeName,
-                    cloudThumbFile,
+                    cachedCloudThumb,
                     memThumbBitmap != null
                 ) {
-                    if (cloudThumbFile != null || memThumbBitmap != null) {
-                        value = cloudThumbFile
+                    if (cachedCloudThumb != null || memThumbBitmap != null) {
+                        value = cachedCloudThumb
                         return@produceState
                     }
                     value = withContext(Dispatchers.IO) {
+                        val cloudFile = pageItem.cloudInternalId?.let { cid ->
+                            onResolveCloudThumbFile?.invoke(cid) ?: thumbnailFilesById[cid]
+                        }
                         ViewerImageCacheHelper.resolveCachedThumbnailFileForItem(
                             context = context,
                             deviceUniqueKey = pageItem.deviceUniqueKey,
                             sizeBytes = pageItem.size,
                             dateTakenMs = pageItem.dateTaken,
-                            cloudThumbFile = null,
+                            cloudThumbFile = cloudFile,
                             dateModifiedSec = pageItem.dateModifiedSec,
                             volumeName = pageItem.volumeName
                         )
@@ -942,17 +1054,19 @@ fun TeleVaultPhotoViewer(
                 val stableCacheKey = buildStablePhotoCacheKey(
                     item = pageItem,
                     resolvedUri = effectiveUriForKey,
-                    cloudUniqueId = pageItem.cloudInternalId?.let { cloudUniqueIdsById[it] }
+                    cloudUniqueId = pageItem.cloudInternalId?.let { resolveCloudUniqueId(it) }
                 ) + if (retryNonce > 0) "_r$retryNonce" else ""
+                activeCacheBaseById[pageItem.id] = stableCacheKey
 
                 val viewerResetKey = "${pageItem.id}_${pageItem.dateModifiedSec}_${pageItem.size}_${effectiveUriForKey.orEmpty().hashCode()}_$retryNonce"
                 val isCurrentPage = pageIndex == pagerState.currentPage
                 SubsampledPhotoCanvas(
                         imageData = resolvedSource,
                         localUriForRegion = verifiedLocalUri,
-                        thumbnailPreviewFile = cloudThumbFile,
+                        thumbnailPreviewFile = diskThumbFile ?: cachedCloudThumb,
                         thumbnailPreviewData = resolvedThumbPreview,
                         placeholderMemoryCacheKey = memThumbMemoryKey,
+                        thumbCacheKey = stableThumbCacheKey,
                         cacheKey = stableCacheKey,
                         contentDescription = pageItem.displayName,
                         resetKey = viewerResetKey,

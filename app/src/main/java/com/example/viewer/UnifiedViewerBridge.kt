@@ -11,12 +11,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.util.MediaIdentityUtils
 import com.example.database.CloudFileEntity
 import com.example.database.MediaBackupState
 import com.example.database.MediaItemEntity
@@ -319,63 +320,64 @@ fun TeleVaultPhotoViewerRouteHost(
         }
     }
 
-    // Verify cloud thumbnail files asynchronously on Dispatchers.IO with path-level memoization
-    // so main-thread composition never runs thousands of File.exists()/length() syscalls.
+    // O(1) on-demand cloud metadata & thumbnail resolution with path-level memoization:
+    // eliminates scanning/allocating maps over all N cloud files so startup and swiping stay
+    // constant-time regardless of whether the gallery has 100 or 100,000+ photos.
+    val latestCloudFilesById by rememberUpdatedState(cloudFilesById)
     val thumbStatCache = remember { ConcurrentHashMap<String, Pair<String, File?>>() }
-    val thumbnailFilesById by produceState(
-        initialValue = remember(cloudFilesById) {
-            buildMap<String, File>(minOf(cloudFilesById.size, 64)) {
-                for ((internalId, cloud) in cloudFilesById) {
-                    val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: continue
-                    val cached = thumbStatCache[internalId]
-                    if (cached != null && cached.first == path) {
-                        cached.second?.let { put(internalId, it) }
-                    }
-                }
-            }
-        },
-        cloudFilesById
-    ) {
-        val result = withContext(Dispatchers.IO) {
-            val t0 = SystemClock.elapsedRealtime()
-            var checked = 0
-            val map = LinkedHashMap<String, File>(cloudFilesById.size)
-            for ((internalId, cloud) in cloudFilesById) {
-                val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: continue
+    val resolveCloudUniqueId: (String) -> String? = remember {
+        val resolver: (String) -> String? = { internalId ->
+            val cloud = latestCloudFilesById[internalId]
+            cloud?.telegramRemoteFileId?.takeIf { it.isNotBlank() }
+                ?: cloud?.telegramFileId?.let { "fid_$it" }
+        }
+        resolver
+    }
+    val getCachedCloudThumbFile: (String) -> File? = remember {
+        val resolver: (String) -> File? = { internalId ->
+            val path = latestCloudFilesById[internalId]?.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+            if (path == null) {
+                null
+            } else {
                 val cached = thumbStatCache[internalId]
-                val verifiedFile: File? = if (cached != null && cached.first == path) {
+                if (cached != null && cached.first == path) cached.second else null
+            }
+        }
+        resolver
+    }
+    val resolveCloudThumbFile: (String) -> File? = remember {
+        val resolver: (String) -> File? = { internalId ->
+            val path = latestCloudFilesById[internalId]?.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+            if (path == null) {
+                null
+            } else {
+                val cached = thumbStatCache[internalId]
+                if (cached != null && cached.first == path) {
                     cached.second
                 } else {
-                    checked++
                     val f = File(path)
-                    if (f.exists() && f.length() > 0L) f else null
-                }
-                thumbStatCache[internalId] = path to verifiedFile
-                if (verifiedFile != null) {
-                    map[internalId] = verifiedFile
+                    val verified = if (f.exists() && f.length() > 0L) f else null
+                    thumbStatCache[internalId] = path to verified
+                    verified
                 }
             }
-            Log.i(
-                "TV_VIEWER_PERF",
-                "hostThumbMapIO cloudFiles=${cloudFilesById.size} existsChecks=$checked hits=${map.size} ms=${SystemClock.elapsedRealtime() - t0}"
-            )
-            map
         }
-        value = result
+        resolver
     }
-    val cloudUniqueIdsById = remember(cloudFilesById) {
-        val t0 = SystemClock.elapsedRealtime()
-        val map = cloudFilesById.mapNotNull { (internalId, cloud) ->
-            val remote = cloud.telegramRemoteFileId?.takeIf { it.isNotBlank() }
-                ?: cloud.telegramFileId?.let { "fid_$it" }
-                ?: return@mapNotNull null
-            internalId to remote
-        }.toMap()
-        Log.i(
-            "TV_VIEWER_PERF",
-            "hostUniqueIdsMap cloudFiles=${cloudFilesById.size} hits=${map.size} ms=${SystemClock.elapsedRealtime() - t0}"
-        )
-        map
+    val resolveCloudThumbMemoryKeys: (MediaItemEntity) -> List<String> = remember {
+        val gridBuckets = listOf(192, 224, 256, 288, 320, 352)
+        val resolver: (MediaItemEntity) -> List<String> = { item ->
+            val cloudId = item.cloudInternalId
+            val cloud = if (cloudId != null) latestCloudFilesById[cloudId] else null
+            val thumbPath = cloud?.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+            if (cloud == null || thumbPath == null) {
+                emptyList()
+            } else {
+                val prefix = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, thumbPath)
+                gridBuckets.map { px -> "${prefix}_$px" }
+            }
+        }
+        resolver
     }
 
     TeleVaultPhotoViewer(
@@ -385,8 +387,10 @@ fun TeleVaultPhotoViewerRouteHost(
         albums = albums,
         hasVaultPin = hasVaultPin,
         vaultBiometricEnabled = settings.vaultBiometricEnabled,
-        thumbnailFilesById = thumbnailFilesById,
-        cloudUniqueIdsById = cloudUniqueIdsById,
+        onResolveCloudUniqueId = resolveCloudUniqueId,
+        onGetCachedCloudThumbFile = getCachedCloudThumbFile,
+        onResolveCloudThumbFile = resolveCloudThumbFile,
+        onResolveCloudThumbMemoryKeys = resolveCloudThumbMemoryKeys,
         onBack = onBack,
         onActivePhotoChanged = { item ->
             // Mutating actions (favorite/backup/download/share/edit/trash/rename/album/vault)
@@ -410,7 +414,7 @@ fun TeleVaultPhotoViewerRouteHost(
                 Result.failure(IllegalStateException("Cloud file reference missing"))
             } else {
                 val cloudKey = cloudId.hashCode().toUInt().toString(16)
-                Log.i("TV_VIEWER_PERF", "bridgeCloudResolveStart key=$key cloudKey=$cloudKey inCloudMap=${cloudFilesById.containsKey(cloudId)} hasThumb=${thumbnailFilesById.containsKey(cloudId)}")
+                Log.i("TV_VIEWER_PERF", "bridgeCloudResolveStart key=$key cloudKey=$cloudKey inCloudMap=${cloudFilesById.containsKey(cloudId)} hasThumb=${getCachedCloudThumbFile(cloudId) != null}")
                 try {
                     val result = viewModel.openFileFromTelegramCloud(cloudId).mapCatching { target ->
                         when (target) {

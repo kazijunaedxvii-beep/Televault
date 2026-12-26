@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
 import coil.decode.DataSource
+import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -112,6 +113,7 @@ fun SubsampledPhotoCanvas(
     thumbnailPreviewFile: File? = null,
     thumbnailPreviewData: Any? = null,
     placeholderMemoryCacheKey: String? = null,
+    thumbCacheKey: String? = null,
     cacheKey: String,
     contentDescription: String,
     resetKey: String,
@@ -204,27 +206,38 @@ fun SubsampledPhotoCanvas(
         }
 
         // Use cached thumbnail (File or Bitmap) as progressive preview AND fallback when original is missing.
+        // Avoid main-thread File.exists()/length() syscalls: callers verify thumbnail files on Dispatchers.IO.
         val lowResFile = remember(thumbnailPreviewFile, thumbnailPreviewData) {
             when {
-                thumbnailPreviewData is File && thumbnailPreviewData.exists() && thumbnailPreviewData.length() > 0L -> thumbnailPreviewData
-                thumbnailPreviewFile != null && thumbnailPreviewFile.exists() && thumbnailPreviewFile.length() > 0L -> thumbnailPreviewFile
+                thumbnailPreviewData is File -> thumbnailPreviewData
+                thumbnailPreviewFile != null -> thumbnailPreviewFile
                 else -> null
             }
         }
-        val lowResBitmap = remember(thumbnailPreviewData) {
+        val effectiveThumbCacheKey = remember(thumbCacheKey, fullCacheKey) {
+            thumbCacheKey?.takeIf { it.isNotBlank() } ?: "${fullCacheKey}_thumb"
+        }
+        val lowResBitmap = remember(thumbnailPreviewData, effectiveThumbCacheKey, placeholderMemoryCacheKey, context) {
             (thumbnailPreviewData as? Bitmap)?.takeIf { !it.isRecycled }
+                ?: ViewerImageCacheHelper.getCachedBitmapInMemory(context, effectiveThumbCacheKey)
+                ?: ViewerImageCacheHelper.getCachedBitmapInMemory(context, placeholderMemoryCacheKey)
         }
         val hasThumbnailPreview = lowResFile != null || lowResBitmap != null
 
-        val lowResRequest = remember(fullCacheKey, lowResFile, context) {
+        val lowResRequest = remember(effectiveThumbCacheKey, lowResFile, placeholderMemoryCacheKey, context) {
             lowResFile?.let {
                 ImageRequest.Builder(context)
                     .data(it)
                     .size(384, 384)
                     .scale(Scale.FIT)
                     .precision(Precision.INEXACT)
-                    .allowHardware(true)
-                    .memoryCacheKey("${fullCacheKey}_thumb")
+                    .allowHardware(false)
+                    .memoryCacheKey(effectiveThumbCacheKey)
+                    .apply {
+                        if (!placeholderMemoryCacheKey.isNullOrBlank()) {
+                            placeholderMemoryCacheKey(MemoryCache.Key(placeholderMemoryCacheKey))
+                        }
+                    }
                     .memoryCachePolicy(CachePolicy.ENABLED)
                     .diskCachePolicy(CachePolicy.DISABLED)
                     .crossfade(false)
@@ -568,16 +581,18 @@ fun SubsampledPhotoCanvas(
                     transformModifier
                 }
                 val previewMod = basePreviewMod
-                if (lowResRequest != null) {
-                    AsyncImage(
-                        model = lowResRequest,
+                // Draw an already-decoded in-memory bitmap synchronously on frame 0 to prevent black flashes;
+                // only fall back to AsyncImage when no thumbnail bitmap is in memory yet.
+                if (lowResBitmap != null) {
+                    Image(
+                        bitmap = lowResBitmap.asImageBitmap(),
                         contentDescription = if (hasError) "$contentDescription (thumbnail)" else null,
                         contentScale = ContentScale.Fit,
                         modifier = previewMod
                     )
-                } else if (lowResBitmap != null) {
-                    Image(
-                        bitmap = lowResBitmap.asImageBitmap(),
+                } else if (lowResRequest != null) {
+                    AsyncImage(
+                        model = lowResRequest,
                         contentDescription = if (hasError) "$contentDescription (thumbnail)" else null,
                         contentScale = ContentScale.Fit,
                         modifier = previewMod

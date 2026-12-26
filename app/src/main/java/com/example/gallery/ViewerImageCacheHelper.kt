@@ -32,6 +32,14 @@ object ViewerImageCacheHelper {
         return swHit != null
     }
 
+    fun getCachedBitmapInMemory(context: Context, cacheKey: String?): android.graphics.Bitmap? {
+        if (cacheKey.isNullOrBlank()) return null
+        return context.imageLoader.memoryCache
+            ?.get(MemoryCache.Key(cacheKey))
+            ?.bitmap
+            ?.takeIf { !it.isRecycled }
+    }
+
     fun computeViewerTargetPx(containerWidthPx: Int, containerHeightPx: Int): Int {
         val raw = max(containerWidthPx, containerHeightPx).coerceAtLeast(1080)
         // 1.5x display max side (bucketed to 64px, capped at 2400px) keeps photos sharp
@@ -200,12 +208,19 @@ object ViewerImageCacheHelper {
         }
     }
 
-    fun evictViewerKeysForBaseKey(context: Context, baseCacheKey: String, targetPx: Int) {
+    fun evictViewerKeysForBaseKey(
+        context: Context,
+        baseCacheKey: String,
+        targetPx: Int,
+        evictThumb: Boolean = false
+    ) {
         if (baseCacheKey.isBlank()) return
         val fullKey = buildViewerCacheKey(baseCacheKey, targetPx)
         evictViewerMemoryKey(context, fullKey)
         evictViewerMemoryKey(context, "${fullKey}_sw")
-        evictViewerMemoryKey(context, "${fullKey}_thumb")
+        if (evictThumb) {
+            evictViewerMemoryKey(context, "${fullKey}_thumb")
+        }
     }
 
     @OptIn(ExperimentalCoilApi::class)
@@ -323,29 +338,42 @@ object ViewerImageCacheHelper {
         context: Context,
         thumbFile: File?,
         fullCacheKey: String
+    ): Disposable? = preloadThumbForViewerWithKey(
+        context = context,
+        thumbFile = thumbFile,
+        thumbCacheKey = "${fullCacheKey}_thumb"
+    )
+
+    /**
+     * Warms a tiny 384px thumbnail bitmap under an explicit, targetPx-independent memory cache key
+     * so rapid swiping renders immediately from RAM even before full-res decoding finishes.
+     */
+    fun preloadThumbForViewerWithKey(
+        context: Context,
+        thumbFile: File?,
+        thumbCacheKey: String
     ): Disposable? {
-        val validFile = thumbFile?.takeIf { it.exists() && it.length() > 0L } ?: return null
-        val thumbKey = "${fullCacheKey}_thumb"
-        if (hasViewerBitmapInMemory(context, thumbKey)) return null
-        if (!inFlightPreloadKeys.add(thumbKey)) return null
+        if (thumbFile == null || thumbCacheKey.isBlank()) return null
+        if (hasViewerBitmapInMemory(context, thumbCacheKey)) return null
+        if (!inFlightPreloadKeys.add(thumbCacheKey)) return null
         val req = ImageRequest.Builder(context)
-            .data(validFile)
+            .data(thumbFile)
             .size(384, 384)
             .scale(Scale.FIT)
             .precision(Precision.INEXACT)
-            .allowHardware(true)
-            .memoryCacheKey(thumbKey)
+            .allowHardware(false)
+            .memoryCacheKey(thumbCacheKey)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.DISABLED)
             .crossfade(false)
             .listener(
-                onSuccess = { _, _ -> inFlightPreloadKeys.remove(thumbKey) },
-                onError = { _, _ -> inFlightPreloadKeys.remove(thumbKey) },
-                onCancel = { inFlightPreloadKeys.remove(thumbKey) }
+                onSuccess = { _, _ -> inFlightPreloadKeys.remove(thumbCacheKey) },
+                onError = { _, _ -> inFlightPreloadKeys.remove(thumbCacheKey) },
+                onCancel = { inFlightPreloadKeys.remove(thumbCacheKey) }
             )
             .build()
         return runCatching { context.imageLoader.enqueue(req) }.getOrElse {
-            inFlightPreloadKeys.remove(thumbKey)
+            inFlightPreloadKeys.remove(thumbCacheKey)
             null
         }
     }
@@ -392,9 +420,25 @@ object ViewerPaginationHelper {
         return ordered
     }
 
+    fun computeThumbPreloadIndices(
+        currentPage: Int,
+        totalCount: Int,
+        radius: Int = 3
+    ): List<Int> = computePreloadIndices(currentPage, totalCount, radius)
+
     fun <T> deduplicateById(items: List<T>, idSelector: (T) -> String): List<T> {
         if (items.size <= 1) return items
         val seen = HashSet<String>(items.size)
+        var needsCopy = false
+        for (item in items) {
+            val id = idSelector(item)
+            if (id.isBlank() || !seen.add(id)) {
+                needsCopy = true
+                break
+            }
+        }
+        if (!needsCopy) return items
+        seen.clear()
         val out = ArrayList<T>(items.size)
         for (item in items) {
             val id = idSelector(item)
