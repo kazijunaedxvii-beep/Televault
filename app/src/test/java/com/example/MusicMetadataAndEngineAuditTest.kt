@@ -358,7 +358,8 @@ class MusicMetadataAndEngineAuditTest {
             title = "Real Song",
             artist = "Real Artist",
             extractionStatus = AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name,
-            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION
+            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION,
+            parserVersion = AudioMetadataReader.CURRENT_PARSER_VERSION
         )
 
         assertFalse(

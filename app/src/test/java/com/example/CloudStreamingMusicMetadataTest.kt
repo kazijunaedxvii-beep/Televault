@@ -447,7 +447,8 @@ class CloudStreamingMusicMetadataTest {
             uriOrRef = "stream_probed://-100/1",
             extractionStatus = AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name,
             lastVerifiedMs = now,
-            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION
+            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION,
+            parserVersion = AudioMetadataReader.CURRENT_PARSER_VERSION
         )
         assertFalse(
             AudioMetadataReader.shouldBackfillCloudStream(

@@ -441,7 +441,8 @@ class MediaStoreReliabilityTest {
                 CloudDatabase.MIGRATION_8_9,
                 CloudDatabase.MIGRATION_9_10,
                 CloudDatabase.MIGRATION_10_11,
-                CloudDatabase.MIGRATION_11_12
+                CloudDatabase.MIGRATION_11_12,
+                CloudDatabase.MIGRATION_12_13
             )
             .allowMainThreadQueries()
             .build()
