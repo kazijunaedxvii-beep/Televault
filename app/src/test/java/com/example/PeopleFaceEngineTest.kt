@@ -233,13 +233,18 @@ class PeopleFaceEngineTest {
     }
 
     @Test
-    fun peopleUiState_shouldShowRow_trueWhileScanningOrWhenPeopleExist() {
-        assertFalse(PeopleUiState().shouldShowRow)
+    fun peopleUiState_shouldShowRow_staysVisibleWhileScanningOrWhenNoFacesFoundYet() {
+        val initialEmpty = PeopleUiState()
+        assertTrue(initialEmpty.shouldShowRow)
+        assertFalse(initialEmpty.hasCompletedScan)
+
         assertTrue(PeopleUiState(isScanning = true).shouldShowRow)
+        assertTrue(PeopleUiState(isScanning = false, hasCompletedScan = true, totalPhotos = 25).shouldShowRow)
         assertTrue(
             PeopleUiState(
                 people = listOf(PeoplePersonUi(id = "p1", name = null, coverThumbPath = null, photoCount = 3)),
-                isScanning = false
+                isScanning = false,
+                hasCompletedScan = true
             ).shouldShowRow
         )
     }

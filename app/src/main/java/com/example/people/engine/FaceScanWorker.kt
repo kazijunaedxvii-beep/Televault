@@ -76,17 +76,15 @@ class FaceScanWorker @AssistedInject constructor(
             }
 
             val existingMeta = peopleDao.getScanMeta()
-            if (existingMeta == null || existingMeta.lastCompletedAt == 0L) {
-                peopleDao.upsertScanMeta(
-                    FaceScanMetaEntity(
-                        id = 1,
-                        totalPhotos = existingMeta?.totalPhotos ?: 0,
-                        scannedPhotos = existingMeta?.scannedPhotos ?: 0,
-                        isScanning = true,
-                        lastCompletedAt = existingMeta?.lastCompletedAt ?: 0L
-                    )
+            peopleDao.upsertScanMeta(
+                FaceScanMetaEntity(
+                    id = 1,
+                    totalPhotos = existingMeta?.totalPhotos ?: 0,
+                    scannedPhotos = existingMeta?.scannedPhotos ?: 0,
+                    isScanning = true,
+                    lastCompletedAt = existingMeta?.lastCompletedAt ?: 0L
                 )
-            }
+            )
 
             val candidates = collectPhotoCandidates()
             val existingStates = peopleDao.getAllScanStates()

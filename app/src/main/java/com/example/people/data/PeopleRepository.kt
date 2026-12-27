@@ -30,13 +30,14 @@ data class PeopleUiState(
     val people: List<PeoplePersonUi> = emptyList(),
     val isScanning: Boolean = false,
     val scannedPhotos: Int = 0,
-    val totalPhotos: Int = 0
+    val totalPhotos: Int = 0,
+    val hasCompletedScan: Boolean = false
 ) {
     val scanProgress: Float
         get() = if (totalPhotos > 0) (scannedPhotos.toFloat() / totalPhotos.toFloat()).coerceIn(0f, 1f) else 0f
 
     val shouldShowRow: Boolean
-        get() = people.isNotEmpty() || isScanning
+        get() = true
 }
 
 @Singleton
@@ -49,7 +50,6 @@ class PeopleRepository @Inject constructor(
         peopleDao.observeScanMeta(),
         scanScheduler.observeWorkActive()
     ) { people, meta, workActive ->
-        val showInitialWorkActive = workActive && (meta == null || meta.lastCompletedAt == 0L)
         PeopleUiState(
             people = people.map { p ->
                 PeoplePersonUi(
@@ -59,9 +59,10 @@ class PeopleRepository @Inject constructor(
                     photoCount = p.faceCount
                 )
             },
-            isScanning = (meta?.isScanning == true) || showInitialWorkActive,
+            isScanning = (meta?.isScanning == true) || workActive,
             scannedPhotos = meta?.scannedPhotos ?: 0,
-            totalPhotos = meta?.totalPhotos ?: 0
+            totalPhotos = meta?.totalPhotos ?: 0,
+            hasCompletedScan = (meta?.lastCompletedAt ?: 0L) > 0L
         )
     }.distinctUntilChanged()
 

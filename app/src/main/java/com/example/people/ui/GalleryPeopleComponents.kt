@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.outlined.MergeType
 import androidx.compose.material.icons.outlined.PersonOff
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -74,7 +76,8 @@ fun GalleryPeopleRow(
     state: PeopleUiState,
     onPersonClick: (PeoplePersonUi) -> Unit,
     onPersonLongClick: (PeoplePersonUi) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onScanClick: () -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     if (!state.shouldShowRow) return
@@ -102,9 +105,9 @@ fun GalleryPeopleRow(
                 )
                 Text(
                     text = if (state.totalPhotos > 0) {
-                        "Finding people on device (${state.scannedPhotos}/${state.totalPhotos})"
+                        "Scanning photos for faces (${state.scannedPhotos}/${state.totalPhotos})"
                     } else {
-                        "Finding people on device..."
+                        "Scanning photos for faces..."
                     },
                     fontFamily = RobotoBoldFontFamily,
                     fontWeight = FontWeight.Bold,
@@ -135,7 +138,9 @@ fun GalleryPeopleRow(
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gallery_people_list")
             ) {
                 items(
                     items = state.people,
@@ -179,6 +184,166 @@ fun GalleryPeopleRow(
                             maxLines = 1,
                             textAlign = TextAlign.Center
                         )
+                    }
+                }
+            }
+        } else {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gallery_people_empty_list")
+            ) {
+                item(key = "people_placeholder_avatar") {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(76.dp)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(enabled = !state.isScanning, onClick = onScanClick)
+                            .padding(vertical = 4.dp)
+                            .testTag("gallery_people_placeholder_chip")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(CircleShape)
+                                .background(colors.surfaceMuted)
+                                .border(
+                                    width = 1.dp,
+                                    color = colors.borderSubtle,
+                                    shape = CircleShape
+                                )
+                        ) {
+                            if (state.isScanning) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.5.dp,
+                                    color = colors.accent,
+                                    trackColor = colors.background,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Person,
+                                    contentDescription = "People",
+                                    tint = colors.mutedText,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (state.isScanning) "Scanning" else "People",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = when {
+                                state.isScanning && state.totalPhotos > 0 -> "${state.scannedPhotos}/${state.totalPhotos}"
+                                state.isScanning -> "On-device"
+                                else -> "0 found"
+                            },
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
+                item(key = "people_status_card") {
+                    val statusTitle = when {
+                        state.isScanning -> "Scanning photos for faces..."
+                        else -> "No faces found yet"
+                    }
+                    val statusSubtitle = when {
+                        state.isScanning && state.totalPhotos > 0 ->
+                            "${state.scannedPhotos} of ${state.totalPhotos} checked on-device"
+                        state.isScanning ->
+                            "Checking device photos privately"
+                        state.hasCompletedScan && state.totalPhotos > 0 ->
+                            "Checked ${state.totalPhotos} photos • Tap to rescan"
+                        else ->
+                            "Faces stay on-device • Tap to scan"
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .widthIn(min = 248.dp, max = 320.dp)
+                            .heightIn(min = 68.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(colors.surfaceMuted.copy(alpha = 0.85f))
+                            .border(
+                                width = 1.dp,
+                                color = colors.borderSubtle,
+                                shape = RoundedCornerShape(18.dp)
+                            )
+                            .clickable(enabled = !state.isScanning, onClick = onScanClick)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("gallery_people_status_message")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = statusTitle,
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = colors.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = statusSubtitle,
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = colors.mutedText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (!state.isScanning) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.accent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("gallery_people_scan_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Scan for faces",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Scan",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = colors.accent
+                                )
+                            }
+                        }
                     }
                 }
             }

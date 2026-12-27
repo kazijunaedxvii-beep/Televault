@@ -1312,7 +1312,8 @@ fun GooglePhotosGalleryScreen(
                                     },
                                     onPersonLongClick = { person ->
                                         actionTargetPersonId = person.id
-                                    }
+                                    },
+                                    onScanClick = onRequestPeopleScan
                                 )
                             }
                         } else {
@@ -2282,53 +2283,74 @@ private fun UnifiedGalleryTimelineGrid(
     val gridEntries = precomputedEntries ?: asyncFallbackEntries
 
     if ((isLoading && items.isEmpty()) || (items.isNotEmpty() && gridEntries == null)) {
-        GallerySkeletonGrid(
-            gridColumns = currentColumns,
-            bottomPadding = bottomPadding,
-            modifier = modifier
-        )
+        if (peopleRowContent != null) {
+            Column(modifier = modifier) {
+                peopleRowContent()
+                GallerySkeletonGrid(
+                    gridColumns = currentColumns,
+                    bottomPadding = bottomPadding,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            }
+        } else {
+            GallerySkeletonGrid(
+                gridColumns = currentColumns,
+                bottomPadding = bottomPadding,
+                modifier = modifier
+            )
+        }
         return
     }
 
     if (items.isEmpty() || gridEntries.isNullOrEmpty()) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = modifier.padding(horizontal = 20.dp, vertical = 24.dp)
-        ) {
-            NeuCard(
-                cornerRadius = TeleVaultTheme.Radii.Card,
-                contentPadding = PaddingValues(16.dp),
-                modifier = Modifier.fillMaxWidth()
+        Column(modifier = modifier) {
+            if (peopleRowContent != null) {
+                peopleRowContent()
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 24.dp)
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                NeuCard(
+                    cornerRadius = TeleVaultTheme.Radii.Card,
+                    contentPadding = PaddingValues(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    NeuIconWell(size = 56.dp) {
-                        Icon(
-                            imageVector = Icons.Outlined.PhotoLibrary,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(28.dp)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        NeuIconWell(size = 56.dp) {
+                            Icon(
+                                imageVector = Icons.Outlined.PhotoLibrary,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                        Text(
+                            text = emptyTitle,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = colors.text,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = emptySubtitle,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = colors.mutedText,
+                            textAlign = TextAlign.Center
                         )
                     }
-                    Text(
-                        text = emptyTitle,
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                        color = colors.text,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = emptySubtitle,
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = colors.mutedText,
-                        textAlign = TextAlign.Center
-                    )
                 }
             }
         }
