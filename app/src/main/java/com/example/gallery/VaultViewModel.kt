@@ -100,6 +100,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -171,7 +173,8 @@ class VaultViewModel @Inject constructor(
     private val deviceDuplicateScanner: DeviceDuplicateScanner,
     private val cloudDuplicateEngine: CloudDuplicateEngine,
     private val appUpdateChecker: AppUpdateChecker,
-    private val sharedMediaImportManager: SharedMediaImportManager
+    private val sharedMediaImportManager: SharedMediaImportManager,
+    private val peopleRepository: com.example.people.data.PeopleRepository
 ) : ViewModel() {
 
     val sharedImportProgress: StateFlow<SharedImportProgress> = sharedMediaImportManager.progress
@@ -3304,6 +3307,64 @@ class VaultViewModel @Inject constructor(
             authManager.disconnectAccount()
                 .onSuccess { _snackbarEvents.tryEmit("Disconnected Telegram session") }
                 .onFailure { _snackbarEvents.tryEmit(it.message ?: "Failed to disconnect") }
+        }
+    }
+
+    private val _selectedPersonId = MutableStateFlow<String?>(null)
+
+    val peopleUiState: StateFlow<com.example.people.data.PeopleUiState> =
+        peopleRepository.peopleUiState
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = com.example.people.data.PeopleUiState()
+            )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val selectedPersonPhotoKeys: StateFlow<Set<String>> =
+        _selectedPersonId
+            .flatMapLatest { personId ->
+                if (personId.isNullOrBlank()) {
+                    flowOf(emptySet())
+                } else {
+                    peopleRepository.observePhotoKeysForPerson(personId).map { it.toSet() }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = emptySet()
+            )
+
+    fun selectPerson(personId: String?) {
+        _selectedPersonId.value = personId
+    }
+
+    fun requestPeopleScan() {
+        peopleRepository.requestIncrementalScan(replace = false)
+    }
+
+    fun renamePerson(personId: String, newName: String?) {
+        viewModelScope.launch {
+            peopleRepository.renamePerson(personId, newName)
+        }
+    }
+
+    fun mergePeople(sourcePersonId: String, targetPersonId: String) {
+        viewModelScope.launch {
+            peopleRepository.mergePeople(sourcePersonId, targetPersonId)
+        }
+    }
+
+    fun hidePerson(personId: String) {
+        viewModelScope.launch {
+            peopleRepository.hidePerson(personId)
+        }
+    }
+
+    fun removePhotoFromPerson(photoKey: String, personId: String) {
+        viewModelScope.launch {
+            peopleRepository.removePhotoFromPerson(photoKey, personId)
         }
     }
 }

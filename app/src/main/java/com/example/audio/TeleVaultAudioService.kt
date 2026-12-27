@@ -8,7 +8,10 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.Format
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
@@ -24,7 +27,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -77,6 +82,10 @@ class TeleVaultAudioService : MediaSessionService() {
                 StandaloneDatabaseProvider(this)
             )
         }.getOrNull().also { audioStreamCache = it }
+
+        transportBridge.readCachedStreamPrefix = { cacheKey, maxBytes ->
+            readContiguousPrefixFromCache(streamCache, cacheKey, maxBytes)
+        }
 
         val defaultFactory = DefaultDataSource.Factory(this)
         val cloudRawFactory = DataSource.Factory {
@@ -152,6 +161,45 @@ class TeleVaultAudioService : MediaSessionService() {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 transportBridge.currentAudioSessionId = audioSessionId
                 transportBridge.onAudioSessionIdChanged?.invoke(audioSessionId)
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                val mediaId = exoPlayer.currentMediaItem?.mediaId
+                val title = mediaMetadata.title?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                val artist = mediaMetadata.artist?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                val album = mediaMetadata.albumTitle?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                val albumArtist = mediaMetadata.albumArtist?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                if (title != null || artist != null || album != null || albumArtist != null) {
+                    transportBridge.onMediaMetadataChanged?.invoke(mediaId, title, artist, album, albumArtist)
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val mediaId = exoPlayer.currentMediaItem?.mediaId
+                var selectedAudioFormat: Format? = null
+                for (group in tracks.groups) {
+                    if (group.type == C.TRACK_TYPE_AUDIO) {
+                        for (i in 0 until group.length) {
+                            if (group.isTrackSelected(i)) {
+                                selectedAudioFormat = group.getTrackFormat(i)
+                                break
+                            }
+                        }
+                        if (selectedAudioFormat != null) break
+                    }
+                }
+                val fmt = selectedAudioFormat ?: return
+                val sampleRate = if (fmt.sampleRate != Format.NO_VALUE && fmt.sampleRate > 0) fmt.sampleRate else 0
+                val channels = if (fmt.channelCount != Format.NO_VALUE && fmt.channelCount > 0) fmt.channelCount else 0
+                val bitDepth = pcmEncodingToBitDepth(fmt.pcmEncoding)
+                transportBridge.onAudioFormatChanged?.invoke(
+                    mediaId,
+                    fmt.bitrate,
+                    fmt.averageBitrate,
+                    sampleRate,
+                    channels,
+                    bitDepth
+                )
             }
         })
 
@@ -236,6 +284,9 @@ class TeleVaultAudioService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     override fun onDestroy() {
         transportBridge.onWakeModeChanged = null
+        transportBridge.readCachedStreamPrefix = null
+        transportBridge.onMediaMetadataChanged = null
+        transportBridge.onAudioFormatChanged = null
         transportBridge.currentAudioSessionId = 0
         transportBridge.onAudioSessionIdChanged?.invoke(0)
         mediaSession?.run {
@@ -246,6 +297,56 @@ class TeleVaultAudioService : MediaSessionService() {
         runCatching { audioStreamCache?.release() }
         audioStreamCache = null
         super.onDestroy()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun readContiguousPrefixFromCache(
+        cache: SimpleCache?,
+        cacheKey: String,
+        maxBytes: Int
+    ): ByteArray? {
+        if (cache == null || cacheKey.isBlank() || maxBytes <= 0) return null
+        return runCatching {
+            val spans = cache.getCachedSpans(cacheKey)
+            if (spans.isEmpty()) return@runCatching null
+            val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+            val buf = ByteArray(16 * 1024)
+            var cursor = 0L
+            for (span in spans) {
+                if (!span.isCached) break
+                if (span.position > cursor) break
+                val spanFile = span.file ?: break
+                if (!spanFile.exists()) break
+                val skipInside = (cursor - span.position).coerceAtLeast(0L)
+                val availableInSpan = (span.length - skipInside).coerceAtLeast(0L)
+                if (availableInSpan <= 0L) continue
+                val remainingCap = (maxBytes - out.size()).toLong()
+                if (remainingCap <= 0L) break
+                val toReadTotal = minOf(availableInSpan, remainingCap)
+                RandomAccessFile(spanFile, "r").use { raf ->
+                    raf.seek(skipInside)
+                    var readSoFar = 0L
+                    while (readSoFar < toReadTotal) {
+                        val n = raf.read(buf, 0, minOf(buf.size.toLong(), toReadTotal - readSoFar).toInt())
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        readSoFar += n.toLong()
+                    }
+                }
+                cursor += toReadTotal
+                if (out.size() >= maxBytes) break
+            }
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun pcmEncodingToBitDepth(pcmEncoding: Int): Int = when (pcmEncoding) {
+        C.ENCODING_PCM_8BIT -> 8
+        C.ENCODING_PCM_16BIT -> 16
+        C.ENCODING_PCM_24BIT, C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 24
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_32BIT_BIG_ENDIAN, C.ENCODING_PCM_FLOAT -> 32
+        else -> 0
     }
 
     @OptIn(UnstableApi::class)

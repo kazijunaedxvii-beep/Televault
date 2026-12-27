@@ -983,6 +983,29 @@ class RealTdLibClient @Inject constructor(
                     isSending = isSending
                 )
             }
+            is TdApi.MessageAudio -> {
+                val audio = content.audio
+                val file = audio?.audio
+                val thumb = audio?.albumCoverThumbnail?.file
+                val fileName = audio?.fileName?.takeIf { it.isNotBlank() } ?: "audio_${message.id}.mp3"
+                TelegramMessageRecord(
+                    messageId = message.id,
+                    chatId = message.chatId,
+                    dateEpochSeconds = message.date.toLong(),
+                    caption = content.caption?.text ?: "",
+                    fileId = file?.id,
+                    remoteFileId = file?.remote?.id,
+                    fileName = fileName,
+                    mimeType = inferMimeFromName(audio?.mimeType, fileName),
+                    fileSize = maxOf(file?.expectedSize ?: 0L, file?.size ?: 0L),
+                    thumbnailFileId = thumb?.id,
+                    thumbnailRemoteFileId = thumb?.remote?.id,
+                    durationSeconds = audio?.duration ?: 0,
+                    isSending = isSending,
+                    audioTitle = audio?.title?.trim()?.takeIf { it.isNotBlank() },
+                    audioPerformer = audio?.performer?.trim()?.takeIf { it.isNotBlank() }
+                )
+            }
             is TdApi.MessagePhoto -> {
                 val sizes = content.photo?.sizes
                 // Always choose highest-resolution variant as the original photo

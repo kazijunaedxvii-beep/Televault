@@ -137,7 +137,15 @@ fun PhotosScreen(
     onRollbackHiddenCloudFiles: (List<String>) -> Unit = {},
     onReportBrokenDeviceUri: (String) -> Unit = {},
     onNotifyUser: (String) -> Unit = {},
-    onBack: (() -> Unit)? = null
+    onBack: (() -> Unit)? = null,
+    peopleUiState: com.example.people.data.PeopleUiState = com.example.people.data.PeopleUiState(),
+    selectedPersonPhotoKeys: Set<String> = emptySet(),
+    onSelectPerson: (String?) -> Unit = {},
+    onRenamePerson: (String, String?) -> Unit = { _, _ -> },
+    onMergePeople: (String, String) -> Unit = { _, _ -> },
+    onHidePerson: (String) -> Unit = {},
+    onRemovePhotoFromPerson: (String, String) -> Unit = { _, _ -> },
+    onRequestPeopleScan: () -> Unit = {}
 ) {
     val resolvedPhotosGalleryItems = remember(
         unifiedGalleryItems,
@@ -204,6 +212,14 @@ fun PhotosScreen(
         onBackToHome = onBack ?: onSwitchToDrive,
         gridColumns = gridColumns,
         onGridColumnsChanged = onSetGridColumns,
+        peopleUiState = peopleUiState,
+        selectedPersonPhotoKeys = selectedPersonPhotoKeys,
+        onSelectPerson = onSelectPerson,
+        onRenamePerson = onRenamePerson,
+        onMergePeople = onMergePeople,
+        onHidePerson = onHidePerson,
+        onRemovePhotoFromPerson = onRemovePhotoFromPerson,
+        onRequestPeopleScan = onRequestPeopleScan,
         modifier = Modifier.fillMaxSize()
     )
 }

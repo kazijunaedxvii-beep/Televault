@@ -32,7 +32,8 @@ data class ParsedAudioTags(
     val channels: Int = 0,
     val bitrateKbps: Int = 0,
     val artworkBytes: ByteArray? = null,
-    val artworkMimeType: String? = null
+    val artworkMimeType: String? = null,
+    val embeddedArtworkBytes: Long = 0L
 )
 
 object AudioTagParser {
@@ -65,6 +66,14 @@ object AudioTagParser {
         } else {
             containerTags
         }
+    }
+
+    fun parseFromBytes(bytes: ByteArray, length: Int = bytes.size): ParsedAudioTags {
+        val safeLen = length.coerceIn(0, bytes.size)
+        if (safeLen < 4) return ParsedAudioTags()
+        return runCatching {
+            parseFromStream(java.io.ByteArrayInputStream(bytes, 0, safeLen))
+        }.getOrDefault(ParsedAudioTags())
     }
 
     fun parseFromStream(rawStream: InputStream): ParsedAudioTags {
@@ -152,7 +161,8 @@ object AudioTagParser {
             channels = if (primary.channels > 0) primary.channels else fallback.channels,
             bitrateKbps = if (primary.bitrateKbps > 0) primary.bitrateKbps else fallback.bitrateKbps,
             artworkBytes = primary.artworkBytes ?: fallback.artworkBytes,
-            artworkMimeType = primary.artworkMimeType ?: fallback.artworkMimeType
+            artworkMimeType = primary.artworkMimeType ?: fallback.artworkMimeType,
+            embeddedArtworkBytes = maxOf(primary.embeddedArtworkBytes, fallback.embeddedArtworkBytes)
         )
 
     private fun parseId3v2(header: ByteArray, stream: InputStream): ParsedAudioTags {
@@ -194,6 +204,7 @@ object AudioTagParser {
         var bestArtBytes: ByteArray? = null
         var bestArtMime: String? = null
         var bestArtRank = -1
+        var totalArtBytes = 0L
 
         val minFrameHeaderSize = if (majorVersion == 2) 6 else 10
         while (remaining >= minFrameHeaderSize) {
@@ -254,6 +265,7 @@ object AudioTagParser {
                 }
                 val parsedArt = if (frameId == "PIC") parseId3v22Pic(raw) else parseId3v2Apic(raw)
                 if (parsedArt != null && AudioMetadataNormalizer.isValidImageBytes(parsedArt.bytes)) {
+                    totalArtBytes += frameSize.toLong()
                     val rank = pictureTypePriority(parsedArt.pictureType)
                     if (bestArtBytes == null || rank > bestArtRank) {
                         bestArtBytes = parsedArt.bytes
@@ -304,7 +316,8 @@ object AudioTagParser {
             genre = genre,
             durationMs = durationMs,
             artworkBytes = bestArtBytes,
-            artworkMimeType = bestArtMime
+            artworkMimeType = bestArtMime,
+            embeddedArtworkBytes = totalArtBytes.coerceAtLeast(bestArtBytes?.size?.toLong() ?: 0L)
         )
     }
 
@@ -376,6 +389,7 @@ object AudioTagParser {
         var bestArtBytes: ByteArray? = null
         var bestArtMime: String? = null
         var bestArtRank = -1
+        var totalArtBytes = 0L
 
         var isLast = false
         var blockCount = 0
@@ -447,6 +461,7 @@ object AudioTagParser {
                         val raw = readExact(stream, blockLength) ?: break
                         val pic = parseFlacPicture(raw)
                         if (pic != null && AudioMetadataNormalizer.isValidImageBytes(pic.bytes)) {
+                            totalArtBytes += blockLength.toLong()
                             val rank = pictureTypePriority(pic.pictureType)
                             if (bestArtBytes == null || rank > bestArtRank) {
                                 bestArtBytes = pic.bytes
@@ -455,6 +470,7 @@ object AudioTagParser {
                             }
                         }
                     } else {
+                        totalArtBytes += blockLength.toLong()
                         if (!skipFully(stream, blockLength.toLong())) break
                     }
                 }
@@ -478,7 +494,8 @@ object AudioTagParser {
             bitDepth = bitDepth,
             channels = channels,
             artworkBytes = bestArtBytes,
-            artworkMimeType = bestArtMime
+            artworkMimeType = bestArtMime,
+            embeddedArtworkBytes = totalArtBytes.coerceAtLeast(bestArtBytes?.size?.toLong() ?: 0L)
         )
     }
 
@@ -641,7 +658,8 @@ object AudioTagParser {
             sampleRateHz = sampleRateHz,
             channels = channels,
             artworkBytes = bestArtBytes,
-            artworkMimeType = bestArtMime
+            artworkMimeType = bestArtMime,
+            embeddedArtworkBytes = bestArtBytes?.size?.toLong() ?: 0L
         )
     }
 
@@ -781,7 +799,8 @@ object AudioTagParser {
             genre = genre,
             durationMs = durationMs,
             artworkBytes = artBytes,
-            artworkMimeType = artMime
+            artworkMimeType = artMime,
+            embeddedArtworkBytes = artBytes?.size?.toLong() ?: 0L
         )
     }
 
@@ -1011,7 +1030,8 @@ object AudioTagParser {
             channels = if (id3Tags.channels > 0) id3Tags.channels else channels,
             bitrateKbps = id3Tags.bitrateKbps,
             artworkBytes = id3Tags.artworkBytes,
-            artworkMimeType = id3Tags.artworkMimeType
+            artworkMimeType = id3Tags.artworkMimeType,
+            embeddedArtworkBytes = id3Tags.embeddedArtworkBytes
         )
     }
 
@@ -1365,25 +1385,21 @@ object AudioMetadataNormalizer {
     }
 
     fun displayArtistOrDefault(rawArtist: String?): String {
+        return displayArtistOrNull(rawArtist) ?: UNKNOWN_ARTIST
+    }
+
+    fun displayArtistOrNull(rawArtist: String?): String? {
         val cleaned = rawArtist?.trim()
         return if (!cleaned.isNullOrBlank() && !isInternalOrTechnicalCode(cleaned)) {
             cleaned
         } else {
-            UNKNOWN_ARTIST
+            null
         }
     }
 
     private fun splitArtistAndTitle(base: String): Pair<String?, String> {
-        val separator = when {
-            base.contains(" - ") -> " - "
-            base.contains(" – ") -> " – "
-            base.contains(" — ") -> " — "
-            else -> null
-        } ?: return null to base
-        val idx = base.indexOf(separator)
-        val left = base.substring(0, idx).trim()
-        val right = base.substring(idx + separator.length).trim()
-        return if (left.isNotBlank() && right.isNotBlank()) left to right else null to base
+        val (artist, title) = AudioMetadataPriorityResolver.parseUnambiguousFilename(base)
+        return if (artist != null && title != null) artist to title else null to (title ?: base)
     }
 
     fun isValidImageBytes(bytes: ByteArray?): Boolean {
@@ -1427,26 +1443,15 @@ object AudioMetadataNormalizer {
         formatLabel: String,
         sampleRateHz: Int = 0,
         bitDepth: Int = 0,
-        bitrateKbps: Int = 0
+        bitrateKbps: Int = 0,
+        isEstimatedBitrate: Boolean = false
     ): String {
-        val parts = mutableListOf<String>()
-        val cleanFormat = formatLabel.trim().uppercase().ifBlank { "AUDIO" }
-        parts += cleanFormat
-        if (sampleRateHz > 0) {
-            val khz = sampleRateHz / 1000.0
-            val khzLabel = if (sampleRateHz % 1000 == 0) {
-                "${sampleRateHz / 1000} kHz"
-            } else {
-                String.format(java.util.Locale.US, "%.1f kHz", khz)
-            }
-            if (bitDepth > 0) {
-                parts += "$khzLabel / $bitDepth-bit"
-            } else {
-                parts += khzLabel
-            }
-        } else if (bitrateKbps > 0) {
-            parts += "$bitrateKbps kbps"
-        }
-        return parts.joinToString(" • ")
+        return formatQualityLineWithBitrate(
+            formatLabel = formatLabel,
+            sampleRateHz = sampleRateHz,
+            bitDepth = bitDepth,
+            bitrateKbps = bitrateKbps,
+            isEstimatedBitrate = isEstimatedBitrate
+        )
     }
 }

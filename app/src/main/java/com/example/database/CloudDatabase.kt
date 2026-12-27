@@ -20,9 +20,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AudioMetadataEntity::class,
         CloudFileFingerprintEntity::class,
         CloudDuplicateScanCheckpointEntity::class,
-        CloudDuplicateDeleteLogEntity::class
+        CloudDuplicateDeleteLogEntity::class,
+        com.example.people.data.PersonEntity::class,
+        com.example.people.data.FaceInstanceEntity::class,
+        com.example.people.data.FaceScanStateEntity::class,
+        com.example.people.data.FaceScanMetaEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -40,6 +44,7 @@ abstract class CloudDatabase : RoomDatabase() {
     abstract fun cloudFileFingerprintDao(): CloudFileFingerprintDao
     abstract fun cloudDuplicateCheckpointDao(): CloudDuplicateCheckpointDao
     abstract fun cloudDuplicateDeleteLogDao(): CloudDuplicateDeleteLogDao
+    abstract fun peopleDao(): com.example.people.data.PeopleDao
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {
@@ -299,6 +304,83 @@ abstract class CloudDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE `transfer_records` ADD COLUMN `idempotencyKey` TEXT")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_status` ON `transfer_records` (`status`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_transfer_records_idempotencyKey` ON `transfer_records` (`idempotencyKey`)")
+            }
+        }
+
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `people` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT,
+                        `coverFaceId` TEXT,
+                        `coverThumbPath` TEXT,
+                        `centroidBlob` BLOB,
+                        `faceCount` INTEGER NOT NULL,
+                        `isHidden` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_isHidden` ON `people` (`isHidden`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_faceCount` ON `people` (`faceCount`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `face_instances` (
+                        `id` TEXT NOT NULL,
+                        `photoKey` TEXT NOT NULL,
+                        `personId` TEXT,
+                        `embeddingBlob` BLOB NOT NULL,
+                        `cropPath` TEXT,
+                        `boxLeft` REAL NOT NULL,
+                        `boxTop` REAL NOT NULL,
+                        `boxRight` REAL NOT NULL,
+                        `boxBottom` REAL NOT NULL,
+                        `rejectedPersonIds` TEXT NOT NULL,
+                        `isManuallyAssigned` INTEGER NOT NULL,
+                        `photoTimestampMs` INTEGER NOT NULL,
+                        `sourceSignature` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_face_instances_photoKey` ON `face_instances` (`photoKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_face_instances_personId` ON `face_instances` (`personId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_face_instances_personId_photoTimestampMs` ON `face_instances` (`personId`, `photoTimestampMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `face_scan_state` (
+                        `photoKey` TEXT NOT NULL,
+                        `sourceSignature` TEXT NOT NULL,
+                        `contentHash` TEXT NOT NULL,
+                        `faceCount` INTEGER NOT NULL,
+                        `scanStatus` TEXT NOT NULL,
+                        `lastScannedAt` INTEGER NOT NULL,
+                        `errorMessage` TEXT,
+                        PRIMARY KEY(`photoKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_face_scan_state_scanStatus` ON `face_scan_state` (`scanStatus`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `face_scan_meta` (
+                        `id` INTEGER NOT NULL,
+                        `totalPhotos` INTEGER NOT NULL,
+                        `scannedPhotos` INTEGER NOT NULL,
+                        `isScanning` INTEGER NOT NULL,
+                        `lastCompletedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
             }
         }
     }

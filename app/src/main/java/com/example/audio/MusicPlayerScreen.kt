@@ -946,7 +946,11 @@ internal fun NowPlayingContent(
     ) {
         val compactHeight = maxHeight < 740.dp
         val compactWidth = maxWidth < 340.dp
+        val narrowHeader = maxWidth < 430.dp
         val artSize = if (compactHeight) 176.dp else 206.dp
+        val headerButtonVisualSize = if (narrowHeader) 40.dp else 48.dp
+        val headerActionGap = if (narrowHeader) 0.dp else 8.dp
+        val contentHorizPad = if (narrowHeader) 12.dp else 20.dp
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -957,7 +961,7 @@ internal fun NowPlayingContent(
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .padding(horizontal = contentHorizPad, vertical = 12.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -967,36 +971,38 @@ internal fun NowPlayingContent(
             ) {
                 Box(
                     modifier = Modifier
-                        .width(5.dp)
+                        .width(if (narrowHeader) 4.dp else 5.dp)
                         .height(34.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(colors.accent)
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(if (narrowHeader) 6.dp else 10.dp))
 
                 MusicNeuCircleButton(
                     onClick = onOpenLibrary,
                     contentDescription = "Back to music library",
                     size = 48.dp,
+                    visualSize = headerButtonVisualSize,
                     modifier = Modifier.testTag("music_open_library_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = null,
                         tint = colors.accent,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(if (narrowHeader) 20.dp else 22.dp)
                     )
                 }
 
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(if (narrowHeader) 6.dp else 12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Now playing",
                         fontFamily = RobotoBoldFontFamily,
-                        fontSize = 19.sp,
+                        fontSize = if (narrowHeader) 16.5.sp else 19.sp,
                         color = colors.text,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (playbackState.musicQueue.isNotEmpty()) {
@@ -1006,7 +1012,8 @@ internal fun NowPlayingContent(
                             fontFamily = RobotoBoldFontFamily,
                             fontSize = 11.sp,
                             color = colors.mutedText,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1017,6 +1024,7 @@ internal fun NowPlayingContent(
                     isSelected = activeTrack?.isFavorite == true,
                     enabled = hasTrack,
                     size = 48.dp,
+                    visualSize = headerButtonVisualSize,
                     modifier = Modifier.testTag("music_favorite_button")
                 ) {
                     Icon(
@@ -1028,12 +1036,13 @@ internal fun NowPlayingContent(
                 }
 
                 if (onDownloadTrack != null) {
-                    Spacer(Modifier.width(8.dp))
+                    if (headerActionGap > 0.dp) Spacer(Modifier.width(headerActionGap))
                     MusicNeuCircleButton(
                         onClick = onDownloadTrack,
                         contentDescription = "Download track",
                         enabled = hasTrack,
                         size = 48.dp,
+                        visualSize = headerButtonVisualSize,
                         modifier = Modifier.testTag("music_download_button")
                     ) {
                         Icon(
@@ -1045,20 +1054,21 @@ internal fun NowPlayingContent(
                     }
                 }
 
-                Spacer(Modifier.width(8.dp))
+                if (headerActionGap > 0.dp) Spacer(Modifier.width(headerActionGap))
 
                 Box {
                     MusicNeuCircleButton(
                         onClick = { showMenu = true },
                         contentDescription = "Music player menu",
                         size = 48.dp,
+                        visualSize = headerButtonVisualSize,
                         modifier = Modifier.testTag("music_menu_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
                             contentDescription = null,
                             tint = colors.text,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(if (narrowHeader) 20.dp else 22.dp)
                         )
                     }
 
@@ -1234,13 +1244,11 @@ internal fun NowPlayingContent(
                     .testTag("music_track_title")
             )
 
-            Spacer(Modifier.height(6.dp))
-
             val artistText = remember(activeTrack, activeMeta) {
                 if (activeTrack == null) {
                     "Go back to browse your songs"
                 } else {
-                    AudioMetadataNormalizer.displayArtistOrDefault(
+                    AudioMetadataNormalizer.displayArtistOrNull(
                         activeMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
                             ?: activeTrack.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
                             ?: activeMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
@@ -1248,26 +1256,36 @@ internal fun NowPlayingContent(
                     )
                 }
             }
-            Text(
-                text = artistText,
-                fontFamily = RobotoBoldFontFamily,
-                fontSize = 15.sp,
-                color = colors.mutedText,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .testTag("music_artist_album")
-            )
+            if (!artistText.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = artistText,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontSize = 15.sp,
+                    color = colors.mutedText,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .testTag("music_artist_album")
+                )
+            }
 
             if (activeTrack != null) {
+                val effectiveBitrate = activeMeta?.bitrateKbps?.takeIf { it > 0 } ?: activeTrack.bitrateKbps
+                val effectiveEstimated = if (activeMeta != null && activeMeta.bitrateKbps > 0) {
+                    activeMeta.isBitrateEstimated
+                } else {
+                    activeTrack.isBitrateEstimated
+                }
                 val qualityLine = AudioMetadataNormalizer.formatAudioQualityLine(
                     formatLabel = activeTrack.formatLabel,
                     sampleRateHz = activeMeta?.sampleRateHz?.takeIf { it > 0 } ?: activeTrack.sampleRateHz,
                     bitDepth = activeMeta?.bitDepth?.takeIf { it > 0 } ?: activeTrack.bitDepth,
-                    bitrateKbps = activeMeta?.bitrateKbps?.takeIf { it > 0 } ?: activeTrack.bitrateKbps
+                    bitrateKbps = effectiveBitrate,
+                    isEstimatedBitrate = effectiveEstimated
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -1504,11 +1522,18 @@ internal fun TrackDetailsDialog(
                     ?: meta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
                     ?: track.albumArtist
             )
+            val effectiveDetailsBitrate = meta?.bitrateKbps?.takeIf { it > 0 } ?: track.bitrateKbps
+            val effectiveDetailsEstimated = if (meta != null && meta.bitrateKbps > 0) {
+                meta.isBitrateEstimated
+            } else {
+                track.isBitrateEstimated
+            }
             val qualityLine = AudioMetadataNormalizer.formatAudioQualityLine(
                 formatLabel = track.formatLabel,
                 sampleRateHz = meta?.sampleRateHz?.takeIf { it > 0 } ?: track.sampleRateHz,
                 bitDepth = meta?.bitDepth?.takeIf { it > 0 } ?: track.bitDepth,
-                bitrateKbps = meta?.bitrateKbps?.takeIf { it > 0 } ?: track.bitrateKbps
+                bitrateKbps = effectiveDetailsBitrate,
+                isEstimatedBitrate = effectiveDetailsEstimated
             )
             DetailRow("Title", normalizedTitle)
             DetailRow("Artist", normalizedArtist)

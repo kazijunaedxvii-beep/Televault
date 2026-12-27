@@ -44,6 +44,9 @@ data class AudioTrackMeta(
     val bitDepth: Int = 0,
     val channels: Int = 0,
     val bitrateKbps: Int = 0,
+    val isBitrateEstimated: Boolean = false,
+    val embeddedArtworkBytes: Long = 0L,
+    val hasHighResArt: Boolean = false,
     val extractionStatus: String? = null,
     val lastVerifiedMs: Long = 0L
 ) {
@@ -99,6 +102,258 @@ class AudioMetadataReader @Inject constructor(
             return if (resolvedArt != meta.artworkPath) meta.copy(artworkPath = resolvedArt) else meta
         }
         return buildFallbackMeta(file)
+    }
+
+    /**
+     * Returns true when verbatim extracted high-resolution artwork is already cached
+     * on disk for [file] (distinct from Telegram's compressed preview thumbnail).
+     */
+    fun hasVerifiedEmbeddedArt(file: CloudFileEntity): Boolean {
+        val cacheKey = buildVersionedKey(MediaIdentityUtils.buildAudioMetaKey(file))
+        return findCachedArtworkFile(cacheKey) != null
+    }
+
+    /**
+     * Persists header tags and verbatim embedded artwork extracted from a cloud stream
+     * prefix (FLAC/ID3v2/MP4/OGG/WAV) into memory, JSON disk cache, and Room.
+     * Never regresses existing higher-quality local artwork to a Telegram thumbnail.
+     */
+    suspend fun saveExtractedStreamTags(
+        file: CloudFileEntity,
+        parsed: ParsedAudioTags,
+        media3BitrateBps: Int = -1,
+        media3AverageBitrateBps: Int = -1
+    ): AudioTrackMeta = withContext(Dispatchers.IO) {
+        val stableKey = MediaIdentityUtils.buildAudioMetaKey(file)
+        val cacheKey = buildVersionedKey(stableKey)
+        val existingRoom = roomByFileId[file.internalId]
+            ?: runCatching { audioMetadataDao.getByFileId(file.internalId) }.getOrNull()?.also {
+                roomByFileId[file.internalId] = it
+            }
+        val priorMeta = existingRoom?.takeIf { it.stableFileKey == stableKey }?.toAudioTrackMeta()
+        val existingHdArt = findCachedArtworkFile(cacheKey)?.absolutePath
+
+        val validArtBytes = parsed.artworkBytes?.takeIf { AudioMetadataNormalizer.isValidImageBytes(it) }
+        val savedArtPath = existingHdArt
+            ?: validArtBytes?.let { bytes ->
+                saveArtworkPreservingQuality(cacheKey, bytes, parsed.artworkMimeType)
+            }
+            ?: priorMeta?.artworkPath?.takeIf { isValidArtPath(it) }
+            ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+
+        val hasHdArt = existingHdArt != null || (validArtBytes != null && savedArtPath != null)
+
+        val resolved = AudioMetadataPriorityResolver.resolve(
+            embeddedTitle = parsed.title,
+            embeddedArtist = parsed.artist,
+            embeddedAlbumArtist = parsed.albumArtist,
+            embeddedAlbum = parsed.album,
+            telegramTitle = priorMeta?.takeIf {
+                it.extractionStatus in VERIFIED_STATUSES
+            }?.title,
+            telegramPerformer = priorMeta?.takeIf {
+                it.extractionStatus in VERIFIED_STATUSES
+            }?.artist,
+            filename = file.originalFilename
+        )
+
+        val durationMs = listOf(
+            parsed.durationMs,
+            priorMeta?.durationMs ?: 0L,
+            (file.durationSeconds * 1000L).coerceAtLeast(0L)
+        ).firstOrNull { it > 0L } ?: 0L
+
+        val embeddedArtLen = maxOf(parsed.embeddedArtworkBytes, priorMeta?.embeddedArtworkBytes ?: 0L)
+        val resolvedBitrate = AudioBitrateEstimator.resolveBitrate(
+            headerBitrateKbps = parsed.bitrateKbps.takeIf { it > 0 } ?: priorMeta?.takeIf { !it.isBitrateEstimated }?.bitrateKbps ?: 0,
+            media3BitrateBps = media3BitrateBps,
+            media3AverageBitrateBps = media3AverageBitrateBps,
+            fileSizeBytes = file.fileSize.takeIf { it > 0L },
+            embeddedArtworkBytes = embeddedArtLen,
+            durationMs = durationMs
+        )
+
+        val hasEmbeddedData = !parsed.title.isNullOrBlank() ||
+            !parsed.artist.isNullOrBlank() ||
+            validArtBytes != null ||
+            parsed.sampleRateHz > 0 ||
+            parsed.durationMs > 0L
+
+        val status = when {
+            hasEmbeddedData -> AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+            priorMeta != null && priorMeta.extractionStatus in VERIFIED_STATUSES ->
+                priorMeta.extractionStatus ?: AudioMetadataExtractionStatus.VERIFIED_CACHED.name
+            else -> AudioMetadataExtractionStatus.FALLBACK_FILENAME.name
+        }
+
+        val merged = AudioTrackMeta(
+            internalId = file.internalId,
+            title = resolved.title,
+            artist = resolved.artist,
+            albumArtist = resolved.albumArtist ?: priorMeta?.albumArtist,
+            album = resolved.album ?: priorMeta?.album,
+            trackNumber = parsed.trackNumber ?: priorMeta?.trackNumber,
+            discNumber = parsed.discNumber ?: priorMeta?.discNumber,
+            year = parsed.year ?: priorMeta?.year,
+            genre = parsed.genre ?: priorMeta?.genre,
+            durationMs = durationMs,
+            artworkPath = savedArtPath,
+            sampleRateHz = if (parsed.sampleRateHz > 0) parsed.sampleRateHz else priorMeta?.sampleRateHz ?: 0,
+            bitDepth = if (parsed.bitDepth > 0) parsed.bitDepth else priorMeta?.bitDepth ?: 0,
+            channels = if (parsed.channels > 0) parsed.channels else priorMeta?.channels ?: 0,
+            bitrateKbps = resolvedBitrate?.kbps ?: priorMeta?.bitrateKbps ?: 0,
+            isBitrateEstimated = resolvedBitrate?.isEstimated ?: priorMeta?.isBitrateEstimated ?: false,
+            embeddedArtworkBytes = embeddedArtLen,
+            hasHighResArt = hasHdArt,
+            extractionStatus = status,
+            lastVerifiedMs = System.currentTimeMillis()
+        )
+
+        val jsonFile = File(metaCacheDir, "$cacheKey.json")
+        writeJsonAtomically(
+            jsonFile,
+            buildJsonPayload(
+                extracted = merged,
+                extra = mapOf(
+                    "telegramChannelId" to file.telegramChannelId,
+                    "telegramMessageId" to file.telegramMessageId,
+                    "versionNumber" to file.versionNumber
+                )
+            )
+        )
+        persistToRoom(
+            fileId = file.internalId,
+            stableKey = stableKey,
+            uriOrRef = file.localCachedPath?.takeIf { it.isNotBlank() }
+                ?: "cloud://${file.telegramChannelId}/${file.telegramMessageId}",
+            fileName = file.originalFilename,
+            fileSize = file.fileSize.coerceAtLeast(0L),
+            lastModifiedMs = file.uploadTimestamp,
+            format = MusicQueueEngine.inferAudioFormatLabel(file.originalFilename, file.mimeType),
+            meta = merged
+        )
+        memoryCache[cacheKey] = merged
+        merged
+    }
+
+    /**
+     * Merges live Media3 container metadata (`onMediaMetadataChanged`) and audio format metrics
+     * (`onTracksChanged`: bitrate, sampleRate, channels, bitDepth) into the track cache without
+     * overwriting already-verified embedded header tags or full-res artwork.
+     */
+    suspend fun mergeLiveMedia3Metadata(
+        track: MusicTrack,
+        mediaTitle: String? = null,
+        mediaArtist: String? = null,
+        mediaAlbum: String? = null,
+        mediaAlbumArtist: String? = null,
+        bitrateBps: Int = -1,
+        averageBitrateBps: Int = -1,
+        sampleRateHz: Int = 0,
+        channels: Int = 0,
+        bitDepth: Int = 0,
+        durationMs: Long = 0L
+    ): AudioTrackMeta? = withContext(Dispatchers.IO) {
+        val cloud = track.cloudFile
+        val stableKey = if (cloud != null) {
+            MediaIdentityUtils.buildAudioMetaKey(cloud)
+        } else {
+            val existing = roomByFileId[track.id] ?: return@withContext null
+            existing.stableFileKey
+        }
+        val cacheKey = buildVersionedKey(stableKey)
+        val prior = memoryCache[cacheKey]
+            ?: roomByFileId[track.id]?.toAudioTrackMeta()
+            ?: cloud?.let { buildFallbackMeta(it) }
+            ?: return@withContext null
+
+        val isPriorVerifiedEmbedded = prior.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+        val resolvedTitle = firstValidTag(
+            if (isPriorVerifiedEmbedded) prior.title else mediaTitle,
+            prior.title,
+            mediaTitle
+        ) ?: prior.title
+        val resolvedArtist = firstValidTag(
+            if (isPriorVerifiedEmbedded) prior.artist else mediaArtist,
+            prior.artist,
+            mediaArtist
+        )
+        val resolvedAlbum = firstValidTag(prior.album, mediaAlbum)
+        val resolvedAlbumArtist = firstValidTag(prior.albumArtist, mediaAlbumArtist)
+        val effectiveDurationMs = listOf(durationMs, prior.durationMs, track.durationMs).firstOrNull { it > 0L } ?: 0L
+        val effectiveFileSize = track.fileSizeBytes.takeIf { it > 0L } ?: cloud?.fileSize?.takeIf { it > 0L }
+
+        val resolvedBitrate = AudioBitrateEstimator.resolveBitrate(
+            headerBitrateKbps = if (!prior.isBitrateEstimated) prior.bitrateKbps else 0,
+            media3BitrateBps = bitrateBps,
+            media3AverageBitrateBps = averageBitrateBps,
+            fileSizeBytes = effectiveFileSize,
+            embeddedArtworkBytes = prior.embeddedArtworkBytes,
+            durationMs = effectiveDurationMs
+        )
+
+        val nextSampleRate = if (prior.sampleRateHz > 0) prior.sampleRateHz else sampleRateHz.coerceAtLeast(0)
+        val nextChannels = if (prior.channels > 0) prior.channels else channels.coerceAtLeast(0)
+        val nextBitDepth = if (prior.bitDepth > 0) prior.bitDepth else bitDepth.coerceAtLeast(0)
+        val nextBitrateKbps = resolvedBitrate?.kbps ?: prior.bitrateKbps
+        val nextBitrateEst = resolvedBitrate?.isEstimated ?: prior.isBitrateEstimated
+
+        val unchanged = resolvedTitle == prior.title &&
+            resolvedArtist == prior.artist &&
+            resolvedAlbum == prior.album &&
+            resolvedAlbumArtist == prior.albumArtist &&
+            nextSampleRate == prior.sampleRateHz &&
+            nextChannels == prior.channels &&
+            nextBitDepth == prior.bitDepth &&
+            nextBitrateKbps == prior.bitrateKbps &&
+            nextBitrateEst == prior.isBitrateEstimated &&
+            effectiveDurationMs == prior.durationMs
+        if (unchanged) return@withContext null
+
+        val updated = prior.copy(
+            title = resolvedTitle,
+            artist = resolvedArtist,
+            album = resolvedAlbum,
+            albumArtist = resolvedAlbumArtist,
+            durationMs = effectiveDurationMs,
+            sampleRateHz = nextSampleRate,
+            channels = nextChannels,
+            bitDepth = nextBitDepth,
+            bitrateKbps = nextBitrateKbps,
+            isBitrateEstimated = nextBitrateEst,
+            extractionStatus = if (!mediaTitle.isNullOrBlank() || !mediaArtist.isNullOrBlank()) {
+                AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+            } else {
+                prior.extractionStatus
+            },
+            lastVerifiedMs = System.currentTimeMillis()
+        )
+        memoryCache[cacheKey] = updated
+        if (cloud != null) {
+            persistToRoom(
+                fileId = cloud.internalId,
+                stableKey = stableKey,
+                uriOrRef = cloud.localCachedPath?.takeIf { it.isNotBlank() }
+                    ?: "cloud://${cloud.telegramChannelId}/${cloud.telegramMessageId}",
+                fileName = cloud.originalFilename,
+                fileSize = cloud.fileSize.coerceAtLeast(0L),
+                lastModifiedMs = cloud.uploadTimestamp,
+                format = MusicQueueEngine.inferAudioFormatLabel(cloud.originalFilename, cloud.mimeType),
+                meta = updated
+            )
+            writeJsonAtomically(
+                File(metaCacheDir, "$cacheKey.json"),
+                buildJsonPayload(
+                    extracted = updated,
+                    extra = mapOf(
+                        "telegramChannelId" to cloud.telegramChannelId,
+                        "telegramMessageId" to cloud.telegramMessageId,
+                        "versionNumber" to cloud.versionNumber
+                    )
+                )
+            )
+        }
+        updated
     }
 
     suspend fun readMetadata(
@@ -214,6 +469,9 @@ class AudioMetadataReader @Inject constructor(
                         bitDepth = obj.optInt("bitDepth", 0),
                         channels = obj.optInt("channels", 0),
                         bitrateKbps = obj.optInt("bitrateKbps", 0),
+                        isBitrateEstimated = obj.optBoolean("isBitrateEstimated", false),
+                        embeddedArtworkBytes = obj.optLong("embeddedArtworkBytes", 0L),
+                        hasHighResArt = artFromOriginal || extractedCacheArt != null,
                         extractionStatus = if (artFromOriginal) {
                             AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
                         } else {
@@ -544,6 +802,9 @@ class AudioMetadataReader @Inject constructor(
             put("bitDepth", extracted.bitDepth)
             put("channels", extracted.channels)
             put("bitrateKbps", extracted.bitrateKbps)
+            put("isBitrateEstimated", extracted.isBitrateEstimated)
+            put("embeddedArtworkBytes", extracted.embeddedArtworkBytes)
+            put("hasHighResArt", extracted.hasHighResArt)
             put("extractionStatus", extracted.extractionStatus.orEmpty())
             put("lastVerifiedMs", extracted.lastVerifiedMs)
         }.toString()
@@ -793,6 +1054,9 @@ class AudioMetadataReader @Inject constructor(
             bitDepth = mergedBitDepth,
             channels = mergedChannels,
             bitrateKbps = mergedBitrate,
+            isBitrateEstimated = false,
+            embeddedArtworkBytes = parsed.embeddedArtworkBytes,
+            hasHighResArt = existingExtractedArtPath != null || bestArtBytes != null,
             extractionStatus = status,
             lastVerifiedMs = System.currentTimeMillis()
         )
@@ -1054,15 +1318,22 @@ class AudioMetadataReader @Inject constructor(
     private fun buildVersionedKey(base: String): String = "${base}_v$META_SCHEMA_VERSION"
 
     private fun buildFallbackMeta(file: CloudFileEntity): AudioTrackMeta {
-        val cleanTitle = AudioMetadataNormalizer.cleanDisplayTitle(null, file.originalFilename)
-        val cleanArtist = AudioMetadataNormalizer.cleanDisplayArtist(null, file.originalFilename)
+        val resolved = AudioMetadataPriorityResolver.resolve(filename = file.originalFilename)
         val thumb = file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+        val durationMs = (file.durationSeconds * 1000L).coerceAtLeast(0L)
+        val estBitrate = AudioBitrateEstimator.estimateKbps(
+            fileSizeBytes = file.fileSize.takeIf { it > 0L },
+            embeddedArtworkBytes = 0L,
+            durationMs = durationMs
+        )
         return AudioTrackMeta(
             internalId = file.internalId,
-            title = cleanTitle,
-            artist = cleanArtist,
+            title = resolved.title,
+            artist = resolved.artist,
             album = null,
-            durationMs = (file.durationSeconds * 1000L).coerceAtLeast(0L),
+            durationMs = durationMs,
+            bitrateKbps = estBitrate ?: 0,
+            isBitrateEstimated = estBitrate != null,
             artworkPath = thumb
         )
     }

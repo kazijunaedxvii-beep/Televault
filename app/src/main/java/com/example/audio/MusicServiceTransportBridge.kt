@@ -30,5 +30,26 @@ class MusicServiceTransportBridge @Inject constructor() {
 
     @Volatile
     var audioCacheLimitBytes: Long = 128L * 1024L * 1024L
-}
 
+    @Volatile
+    var onMediaMetadataChanged: ((
+        mediaId: String?,
+        title: String?,
+        artist: String?,
+        album: String?,
+        albumArtist: String?
+    ) -> Unit)? = null
+
+    @Volatile
+    var onAudioFormatChanged: ((
+        mediaId: String?,
+        bitrateBps: Int,
+        averageBitrateBps: Int,
+        sampleRateHz: Int,
+        channelCount: Int,
+        bitDepth: Int
+    ) -> Unit)? = null
+
+    @Volatile
+    var readCachedStreamPrefix: ((cacheKey: String, maxBytes: Int) -> ByteArray?)? = null
+}

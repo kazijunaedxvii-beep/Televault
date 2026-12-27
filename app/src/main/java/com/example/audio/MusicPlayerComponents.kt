@@ -112,6 +112,7 @@ fun MusicNeuCircleButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     size: Dp = 48.dp,
+    visualSize: Dp = size,
     isAccent: Boolean = false,
     isSelected: Boolean = false,
     enabled: Boolean = true,
@@ -156,7 +157,7 @@ fun MusicNeuCircleButton(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(size)
+                .size(visualSize)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -282,7 +283,9 @@ fun MusicCoverArtwork(
     showShadow: Boolean = true,
     surfaceColor: Color? = null,
     decodeMaxPx: Int? = 512,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    enableCrossfade: Boolean = false,
+    useDiskCacheKey: Boolean = false
 ) {
     val context = LocalContext.current
     val artFile = remember(artworkPath) {
@@ -297,7 +300,14 @@ fun MusicCoverArtwork(
     val resolvedCacheKey = remember(trackId, artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), sizeKey) {
         artFile?.let { "${trackId}_${it.absolutePath}_${it.lastModified()}_${it.length()}_$sizeKey" } ?: trackId
     }
-    val request = remember(resolvedCacheKey, context) {
+    val stableDiskKey = remember(trackId, artFile?.length(), artFile?.lastModified(), sizeKey) {
+        if (!trackId.isNullOrBlank() && artFile != null) {
+            "track_art_${trackId}_${artFile.length()}_${artFile.lastModified()}_$sizeKey"
+        } else {
+            resolvedCacheKey
+        }
+    }
+    val request = remember(resolvedCacheKey, stableDiskKey, context, enableCrossfade, useDiskCacheKey) {
         artFile?.let {
             ImageRequest.Builder(context)
                 .data(it)
@@ -307,12 +317,17 @@ fun MusicCoverArtwork(
                     } else {
                         size(Size.ORIGINAL)
                     }
+                    if (useDiskCacheKey) {
+                        diskCachePolicy(CachePolicy.ENABLED)
+                        diskCacheKey(stableDiskKey)
+                    } else {
+                        diskCachePolicy(CachePolicy.DISABLED)
+                    }
                 }
                 .allowRgb565(false)
                 .memoryCachePolicy(CachePolicy.ENABLED)
-                .diskCachePolicy(CachePolicy.DISABLED)
                 .memoryCacheKey(resolvedCacheKey)
-                .crossfade(false)
+                .crossfade(enableCrossfade)
                 .build()
         }
     }
@@ -326,6 +341,7 @@ fun MusicCoverArtwork(
         showShadow = showShadow,
         surfaceColor = surfaceColor,
         contentScale = contentScale,
+        smoothReveal = enableCrossfade,
         shadowOffset = MusicNeumorphicTokens.RaisedOffset,
         blurRadius = MusicNeumorphicTokens.RaisedBlur,
         modifier = modifier,
@@ -479,6 +495,8 @@ fun MusicAlbumVinylShowcase(
             iconSize = 68.dp,
             decodeMaxPx = null,
             contentScale = ContentScale.Fit,
+            enableCrossfade = true,
+            useDiskCacheKey = true,
             modifier = Modifier
                 .offset(x = artShiftLeft)
                 .size(artSize)

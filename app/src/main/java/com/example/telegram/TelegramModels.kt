@@ -93,7 +93,9 @@ data class TelegramMessageRecord(
     val width: Int = 0,
     val height: Int = 0,
     val durationSeconds: Int = 0,
-    val isSending: Boolean = false
+    val isSending: Boolean = false,
+    val audioTitle: String? = null,
+    val audioPerformer: String? = null
 )
 
 data class ChannelHistoryPage(

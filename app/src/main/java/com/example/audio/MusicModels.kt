@@ -121,6 +121,8 @@ data class MusicTrack(
     val sampleRateHz: Int = 0,
     val bitDepth: Int = 0,
     val bitrateKbps: Int = 0,
+    val isBitrateEstimated: Boolean = false,
+    val hasHighResArt: Boolean = false,
     val channels: Int = 0,
     val extractionStatus: String? = null,
     val lastVerifiedMs: Long = 0L
@@ -141,7 +143,8 @@ data class MusicTrack(
             formatLabel = formatLabel,
             sampleRateHz = sampleRateHz,
             bitDepth = bitDepth,
-            bitrateKbps = bitrateKbps
+            bitrateKbps = bitrateKbps,
+            isEstimatedBitrate = isBitrateEstimated
         )
 
     val artistAndAlbumLabel: String
@@ -304,6 +307,8 @@ object MusicQueueEngine {
                 sampleRateHz = meta?.sampleRateHz ?: 0,
                 bitDepth = meta?.bitDepth ?: 0,
                 bitrateKbps = meta?.bitrateKbps ?: 0,
+                isBitrateEstimated = meta?.isBitrateEstimated ?: false,
+                hasHighResArt = meta?.hasHighResArt ?: false,
                 channels = meta?.channels ?: 0,
                 extractionStatus = meta?.extractionStatus,
                 lastVerifiedMs = meta?.lastVerifiedMs ?: 0L
@@ -360,6 +365,8 @@ object MusicQueueEngine {
                 sampleRateHz = meta?.sampleRateHz ?: 0,
                 bitDepth = meta?.bitDepth ?: 0,
                 bitrateKbps = meta?.bitrateKbps ?: 0,
+                isBitrateEstimated = meta?.isBitrateEstimated ?: false,
+                hasHighResArt = meta?.hasHighResArt ?: false,
                 channels = meta?.channels ?: 0,
                 extractionStatus = meta?.extractionStatus,
                 lastVerifiedMs = meta?.lastVerifiedMs ?: 0L

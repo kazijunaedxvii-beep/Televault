@@ -488,6 +488,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val freeSpaceSummary by viewModel.freeSpaceSummary.collectAsStateWithLifecycle()
                                 val duplicateScanState by viewModel.deviceDuplicateScanState.collectAsStateWithLifecycle()
                                 val profilePhotoPath by viewModel.profilePhotoPath.collectAsStateWithLifecycle()
+                                val peopleUiState by viewModel.peopleUiState.collectAsStateWithLifecycle()
+                                val selectedPersonPhotoKeys by viewModel.selectedPersonPhotoKeys.collectAsStateWithLifecycle()
 
                                 HomeScreen(
                                     allFiles = allFiles,
@@ -626,7 +628,15 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onRemoveBackupFolder = viewModel::removeBackupFolder,
                                     onFreeSpaceMediaStoreDeleted = viewModel::onMediaStoreFreeSpaceCompleted,
                                     onFreeSpaceSafDelete = viewModel::executeSafFreeSpaceCleanup,
-                                    onSetPhotoGridColumns = viewModel::setPhotoGridColumns
+                                    onSetPhotoGridColumns = viewModel::setPhotoGridColumns,
+                                    peopleUiState = peopleUiState,
+                                    selectedPersonPhotoKeys = selectedPersonPhotoKeys,
+                                    onSelectPerson = viewModel::selectPerson,
+                                    onRenamePerson = viewModel::renamePerson,
+                                    onMergePeople = viewModel::mergePeople,
+                                    onHidePerson = viewModel::hidePerson,
+                                    onRemovePhotoFromPerson = viewModel::removePhotoFromPerson,
+                                    onRequestPeopleScan = viewModel::requestPeopleScan
                                 )
                             }
 
@@ -650,6 +660,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val unifiedGalleryTimeline by viewModel.unifiedGalleryTimeline.collectAsStateWithLifecycle()
                                 val galleryBackupOverlays by viewModel.galleryBackupOverlays.collectAsStateWithLifecycle()
                                 val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
+                                val peopleUiState by viewModel.peopleUiState.collectAsStateWithLifecycle()
+                                val selectedPersonPhotoKeys by viewModel.selectedPersonPhotoKeys.collectAsStateWithLifecycle()
 
                                 PhotosScreen(
                                     photos = images,
@@ -729,7 +741,15 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onRollbackHiddenCloudFiles = viewModel::rollbackHiddenCloudFiles,
                                     onReportBrokenDeviceUri = viewModel::reportBrokenDeviceMediaUri,
                                     onNotifyUser = viewModel::emitGalleryMessage,
-                                    onBack = { navController.popBackStack() }
+                                    onBack = { navController.popBackStack() },
+                                    peopleUiState = peopleUiState,
+                                    selectedPersonPhotoKeys = selectedPersonPhotoKeys,
+                                    onSelectPerson = viewModel::selectPerson,
+                                    onRenamePerson = viewModel::renamePerson,
+                                    onMergePeople = viewModel::mergePeople,
+                                    onHidePerson = viewModel::hidePerson,
+                                    onRemovePhotoFromPerson = viewModel::removePhotoFromPerson,
+                                    onRequestPeopleScan = viewModel::requestPeopleScan
                                 )
                             }
 

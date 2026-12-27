@@ -47,7 +47,8 @@ object DatabaseModule {
                 CloudDatabase.MIGRATION_7_8,
                 CloudDatabase.MIGRATION_8_9,
                 CloudDatabase.MIGRATION_9_10,
-                CloudDatabase.MIGRATION_10_11
+                CloudDatabase.MIGRATION_10_11,
+                CloudDatabase.MIGRATION_11_12
             )
             .fallbackToDestructiveMigration()
             .build()
@@ -94,6 +95,9 @@ object DatabaseModule {
 
     @Provides
     fun provideCloudDuplicateDeleteLogDao(db: CloudDatabase): CloudDuplicateDeleteLogDao = db.cloudDuplicateDeleteLogDao()
+
+    @Provides
+    fun providePeopleDao(db: CloudDatabase): com.example.people.data.PeopleDao = db.peopleDao()
 }
 
 @Module

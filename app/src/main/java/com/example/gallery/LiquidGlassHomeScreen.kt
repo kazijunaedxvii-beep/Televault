@@ -311,7 +311,15 @@ fun HomeScreen(
     onRemoveBackupFolder: (String) -> Unit = {},
     onFreeSpaceMediaStoreDeleted: (Int, Long) -> Unit = { _, _ -> },
     onFreeSpaceSafDelete: (List<FreeSpaceCandidate.SafDocument>) -> Unit = {},
-    onSetPhotoGridColumns: (Int) -> Unit = {}
+    onSetPhotoGridColumns: (Int) -> Unit = {},
+    peopleUiState: com.example.people.data.PeopleUiState = com.example.people.data.PeopleUiState(),
+    selectedPersonPhotoKeys: Set<String> = emptySet(),
+    onSelectPerson: (String?) -> Unit = {},
+    onRenamePerson: (String, String?) -> Unit = { _, _ -> },
+    onMergePeople: (String, String) -> Unit = { _, _ -> },
+    onHidePerson: (String) -> Unit = {},
+    onRemovePhotoFromPerson: (String, String) -> Unit = { _, _ -> },
+    onRequestPeopleScan: () -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     var activeTab by rememberSaveable { mutableStateOf(LiquidHomeTab.GALLERY) }
@@ -531,6 +539,14 @@ fun HomeScreen(
                 profilePhotoPath = resolvedProfilePhotoPath,
                 onMenuClick = { showDrawerMenu = true },
                 onAvatarClick = { showProfileDialog = true },
+                peopleUiState = peopleUiState,
+                selectedPersonPhotoKeys = selectedPersonPhotoKeys,
+                onSelectPerson = onSelectPerson,
+                onRenamePerson = onRenamePerson,
+                onMergePeople = onMergePeople,
+                onHidePerson = onHidePerson,
+                onRemovePhotoFromPerson = onRemovePhotoFromPerson,
+                onRequestPeopleScan = onRequestPeopleScan,
                 modifier = Modifier.fillMaxSize()
             )
         } else if (tabState == LiquidHomeTab.OVERVIEW && !starredState && !selectionMode) {

@@ -33,3 +33,22 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 -keep class com.example.backup.** { *; }
+
+# Keep bundled ML Kit Face Detection & internal Firebase registrars
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-keep class com.google.android.gms.internal.mlkit_vision_face.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_face.**
+-keepclassmembers class * {
+    @com.google.mlkit.** <methods>;
+}
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+}
+
+# Keep LiteRT / TensorFlow Lite JNI Interpreter classes
+-keep class org.tensorflow.lite.** { *; }
+-keepclassmembers class org.tensorflow.lite.** { *; }
+-dontwarn org.tensorflow.lite.**
+-keep class com.example.people.data.** { *; }
+

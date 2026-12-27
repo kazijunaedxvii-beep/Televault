@@ -98,7 +98,8 @@ class AudioPlaybackController @Inject constructor(
     private val settingsRepository: AppSettingsRepository,
     private val transportBridge: MusicServiceTransportBridge,
     private val equalizerController: AudioEqualizerController,
-    private val onlineAiRecommender: OnlineMusicAiRecommender
+    private val onlineAiRecommender: OnlineMusicAiRecommender,
+    private val streamingAudioHeaderFetcher: StreamingAudioHeaderFetcher
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -118,6 +119,7 @@ class AudioPlaybackController @Inject constructor(
     private var prefetchJob: Job? = null
     private var nextTrackPrebufferJob: Job? = null
     private var recoveryJob: Job? = null
+    private var streamHeaderJob: Job? = null
     private var activeUnpinnedTrackRef: Pair<String, Int?>? = null
 
     private var latestCloudTracks: List<CloudFileEntity> = emptyList()
@@ -290,6 +292,37 @@ class AudioPlaybackController @Inject constructor(
                     savedEnabled = latestSession.equalizerEnabled,
                     savedPreset = latestSession.equalizerPreset
                 )
+            }
+        }
+        transportBridge.onMediaMetadataChanged = { mediaId, title, artist, album, albumArtist ->
+            scope.launch {
+                val activeTrack = _state.value.activeMusicTrack ?: return@launch
+                if (mediaId != null && mediaId != activeTrack.id) return@launch
+                val updated = audioMetadataReader.mergeLiveMedia3Metadata(
+                    track = activeTrack,
+                    mediaTitle = title,
+                    mediaArtist = artist,
+                    mediaAlbum = album,
+                    mediaAlbumArtist = albumArtist,
+                    durationMs = _state.value.durationMs
+                ) ?: return@launch
+                applyEnrichedTrackMeta(activeTrack.id, updated)
+            }
+        }
+        transportBridge.onAudioFormatChanged = { mediaId, bitrateBps, averageBitrateBps, sampleRateHz, channelCount, bitDepth ->
+            scope.launch {
+                val activeTrack = _state.value.activeMusicTrack ?: return@launch
+                if (mediaId != null && mediaId != activeTrack.id) return@launch
+                val updated = audioMetadataReader.mergeLiveMedia3Metadata(
+                    track = activeTrack,
+                    bitrateBps = bitrateBps,
+                    averageBitrateBps = averageBitrateBps,
+                    sampleRateHz = sampleRateHz,
+                    channels = channelCount,
+                    bitDepth = bitDepth,
+                    durationMs = _state.value.durationMs
+                ) ?: return@launch
+                applyEnrichedTrackMeta(activeTrack.id, updated)
             }
         }
         val activeSessionId = transportBridge.currentAudioSessionId
@@ -702,6 +735,8 @@ class AudioPlaybackController @Inject constructor(
         nextTrackPrebufferJob = null
         retryJob?.cancel()
         retryJob = null
+        streamHeaderJob?.cancel()
+        streamHeaderJob = null
         loadJob?.cancel()
         stopPositionTicker()
         val prevUnpinned = activeUnpinnedTrackRef?.takeIf { it.first != track.id }
@@ -858,6 +893,13 @@ class AudioPlaybackController @Inject constructor(
                         if (track.cloudFile == null && (meta.durationMs > 0L || meta.artworkPath != null)) {
                             updatePersistedLocalMeta(track.id, meta)
                         }
+                        if (isCloudStream && track.cloudFile != null) {
+                            launchStreamHeaderEnrichment(
+                                track = track,
+                                streamUri = resolvedSource.uri,
+                                generation = generation
+                            )
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -874,6 +916,81 @@ class AudioPlaybackController @Inject constructor(
                     )
                 }
             }
+        }
+    }
+
+    private fun launchStreamHeaderEnrichment(
+        track: MusicTrack,
+        streamUri: Uri,
+        generation: Long
+    ) {
+        val cloudFile = track.cloudFile ?: return
+        streamHeaderJob?.cancel()
+        streamHeaderJob = scope.launch(Dispatchers.IO) {
+            val enriched = streamingAudioHeaderFetcher.fetchAndCacheHeaderMetadata(
+                cloudFile = cloudFile,
+                streamUri = streamUri
+            ) ?: return@launch
+            if (!isActive || playRequestGeneration != generation) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (playRequestGeneration == generation) {
+                    applyEnrichedTrackMeta(track.id, enriched)
+                }
+            }
+        }
+    }
+
+    private fun applyEnrichedTrackMeta(trackId: String, updated: AudioTrackMeta) {
+        _state.update { current ->
+            val prevMeta = current.trackMetadataMap[trackId]
+            val mergedMeta = if (prevMeta != null && prevMeta.hasHighResArt && !updated.hasHighResArt) {
+                updated.copy(
+                    artworkPath = prevMeta.artworkPath ?: updated.artworkPath,
+                    hasHighResArt = true
+                )
+            } else {
+                updated
+            }
+            val nextMetaMap = current.trackMetadataMap + (trackId to mergedMeta)
+            val nextQueue = current.musicQueue.map { item ->
+                if (item.id == trackId) {
+                    item.copy(
+                        title = mergedMeta.title,
+                        artist = mergedMeta.artist,
+                        albumArtist = mergedMeta.albumArtist ?: item.albumArtist,
+                        album = mergedMeta.album ?: item.album,
+                        durationMs = mergedMeta.durationMs.takeIf { it > 0L } ?: item.durationMs,
+                        artworkPath = mergedMeta.artworkPath ?: item.artworkPath,
+                        sampleRateHz = mergedMeta.sampleRateHz.takeIf { it > 0 } ?: item.sampleRateHz,
+                        bitDepth = mergedMeta.bitDepth.takeIf { it > 0 } ?: item.bitDepth,
+                        bitrateKbps = mergedMeta.bitrateKbps.takeIf { it > 0 } ?: item.bitrateKbps,
+                        isBitrateEstimated = if (mergedMeta.bitrateKbps > 0) mergedMeta.isBitrateEstimated else item.isBitrateEstimated,
+                        hasHighResArt = mergedMeta.hasHighResArt || item.hasHighResArt,
+                        channels = mergedMeta.channels.takeIf { it > 0 } ?: item.channels,
+                        extractionStatus = mergedMeta.extractionStatus ?: item.extractionStatus,
+                        lastVerifiedMs = mergedMeta.lastVerifiedMs
+                    )
+                } else {
+                    item
+                }
+            }
+            val isActiveTrack = current.activeMusicTrack?.id == trackId
+            val nextActiveTrack = if (isActiveTrack) {
+                nextQueue.firstOrNull { it.id == trackId } ?: current.activeMusicTrack
+            } else {
+                current.activeMusicTrack
+            }
+            current.copy(
+                activeMeta = if (isActiveTrack) mergedMeta else current.activeMeta,
+                activeMusicTrack = nextActiveTrack,
+                durationMs = if (isActiveTrack && mergedMeta.durationMs > 0L && current.durationMs <= 0L) {
+                    mergedMeta.durationMs
+                } else {
+                    current.durationMs
+                },
+                trackMetadataMap = nextMetaMap,
+                musicQueue = nextQueue
+            )
         }
     }
 
