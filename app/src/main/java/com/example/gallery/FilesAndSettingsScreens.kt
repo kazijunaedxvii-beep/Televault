@@ -13,9 +13,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,6 +94,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
@@ -117,10 +120,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -166,6 +173,7 @@ import com.example.ui.theme.neuPressed
 import com.example.ui.theme.neuRaised
 import com.example.ui.theme.rememberEntranceSession
 import com.example.ui.theme.teleVaultEnter
+import com.example.ui.theme.vaultPaletteFor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.text.DateFormat
@@ -2112,6 +2120,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSetAiCloudEnabled: (Boolean) -> Unit = {},
     onSaveGeminiKey: (String) -> Unit = {},
+    onSetThemePreference: (ThemePreference) -> Unit = {},
     onSetMaxCacheMb: (Int) -> Unit,
     onSetMaxConcurrentTransfers: (Int) -> Unit = {},
     onClearCache: () -> Unit,
@@ -2254,6 +2263,22 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            // Appearance / Theme picker with visual previews
+            SettingsAppearanceCard(
+                selectedTheme = settings.themePreference,
+                onSelectTheme = onSetThemePreference,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .teleVaultEnter(
+                        entranceKey = "settings_card_theme",
+                        offsetY = TeleVaultMotion.HomeCardRiseDp,
+                        startScale = TeleVaultMotion.HomeCardStartScale,
+                        delayMs = TeleVaultMotion.staggerDelay(1, TeleVaultMotion.HomeCardStaggerMs, 40),
+                        sessionTracker = settingsSession
+                    )
+                    .testTag("settings_appearance_card")
+            )
 
             // Local Cache & Simultaneous Uploads
             NeuCard(
@@ -2827,6 +2852,324 @@ private fun SettingsBuildInfoRow(label: String, value: String) {
     }
 }
 
+@Composable
+private fun SettingsAppearanceCard(
+    selectedTheme: ThemePreference,
+    onSelectTheme: (ThemePreference) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val systemIsDark = isSystemInDarkTheme()
+    val themes = remember {
+        listOf(
+            ThemePreference.SYSTEM,
+            ThemePreference.LIGHT,
+            ThemePreference.SOFT_LIGHT,
+            ThemePreference.MIDNIGHT_DIM,
+            ThemePreference.PURE_BLACK
+        )
+    }
+
+    NeuCard(
+        cornerRadius = TeleVaultTheme.Radii.Card,
+        contentPadding = PaddingValues(16.dp),
+        modifier = modifier
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NeuIconWell(size = 40.dp) {
+                    Icon(
+                        imageVector = Icons.Default.Palette,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Appearance",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = colors.text
+                    )
+                    Text(
+                        text = selectedTheme.displayName,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = colors.mutedText
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                themes.chunked(2).forEach { rowItems ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        rowItems.forEach { pref ->
+                            ThemePreviewOptionCard(
+                                preference = pref,
+                                selected = selectedTheme == pref,
+                                systemIsDark = systemIsDark,
+                                onClick = { onSelectTheme(pref) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (rowItems.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemePreviewOptionCard(
+    preference: ThemePreference,
+    selected: Boolean,
+    systemIsDark: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeColors = TeleVaultTheme.colors
+    val previewPalette = remember(preference, systemIsDark) {
+        vaultPaletteFor(preference, systemIsDark)
+    }
+    val cardShape = RoundedCornerShape(16.dp)
+    val borderColor = if (selected) activeColors.accent else activeColors.mutedText.copy(alpha = 0.22f)
+    val borderWidth = if (selected) 2.dp else 1.dp
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .sizeIn(minHeight = 48.dp)
+            .clip(cardShape)
+            .background(if (selected) activeColors.accent.copy(alpha = 0.12f) else activeColors.surfaceMuted.copy(alpha = if (activeColors.isFlat) 0.55f else 0.45f))
+            .border(width = borderWidth, color = borderColor, shape = cardShape)
+            .clickable(role = Role.RadioButton, onClick = onClick)
+            .semantics {
+                contentDescription = "${preference.displayName} theme, ${if (selected) "selected" else "not selected"}"
+            }
+            .padding(10.dp)
+            .testTag("theme_option_${preference.name.lowercase()}")
+    ) {
+        // Miniature live UI preview strip
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(previewPalette.background)
+                .border(
+                    width = 1.dp,
+                    color = previewPalette.mutedText.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+        ) {
+            if (preference == ThemePreference.SYSTEM) {
+                val lightHalf = remember { vaultPaletteFor(ThemePreference.LIGHT, false) }
+                val darkHalf = remember { vaultPaletteFor(ThemePreference.MIDNIGHT_DIM, true) }
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .background(lightHalf.background)
+                            .padding(6.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(18.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(lightHalf.surface)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(6.dp)
+                                    .clip(CircleShape)
+                                    .background(lightHalf.accent)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .background(darkHalf.background)
+                            .padding(6.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(18.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(darkHalf.cardColor)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(6.dp)
+                                    .clip(CircleShape)
+                                    .background(darkHalf.accent)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(6.dp)
+                ) {
+                    // Mini header row
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(28.dp)
+                                .height(5.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.text)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (previewPalette.isFlat) Color.Black else previewPalette.accent
+                                )
+                                .then(
+                                    if (previewPalette.borderSubtle.alpha > 0f) {
+                                        Modifier.border(0.75.dp, previewPalette.borderSubtle, CircleShape)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        )
+                    }
+                    // Mini card row
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(previewPalette.cardColor)
+                            .padding(horizontal = 6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.photosColor)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.videosColor)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.mutedText.copy(alpha = 0.65f))
+                        )
+                    }
+                    // Mini bottom nav pill
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(12.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.bottomNavColor)
+                            .padding(horizontal = 6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(10.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.mutedText.copy(alpha = 0.45f))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.accent)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(10.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(previewPalette.activeNavColor)
+                        )
+                    }
+                }
+            }
+
+            if (selected) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(activeColors.accent)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = activeColors.onAccent,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = preference.displayName,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.5.sp,
+                color = activeColors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = preference.description,
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 10.5.sp,
+                lineHeight = 13.sp,
+                color = activeColors.mutedText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
 
 @Preview(showBackground = true)
 @Composable

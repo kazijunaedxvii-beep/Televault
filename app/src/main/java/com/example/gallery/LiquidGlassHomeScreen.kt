@@ -637,7 +637,7 @@ fun HomeScreen(
                             if (starredState) {
                                 NeuCircleButton(
                                     onClick = onToggleTheme,
-                                    contentDescription = if (isDarkTheme) "Switch to Light theme" else "Switch to Graphite Dark theme",
+                                    contentDescription = if (isDarkTheme) "Switch to Light Neumorphic" else "Switch to Midnight Dim",
                                     size = 48.dp,
                                     modifier = Modifier.testTag("theme_toggle_button")
                                 ) {
@@ -988,7 +988,7 @@ fun HomeScreen(
                         )
                         NeuMenuRow(
                             icon = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                            label = if (isDarkTheme) "Light theme" else "Dark theme",
+                            label = if (isDarkTheme) "Light Neumorphic" else "Midnight Dim",
                             testTag = "menu_toggle_theme",
                             onClick = {
                                 showDrawerMenu = false
@@ -2076,10 +2076,10 @@ fun TeleVaultHomeDayPreview() {
     }
 }
 
-@Preview(name = "TeleVault Home - Graphite Dark", showBackground = true, backgroundColor = 0xFF1B1F26)
+@Preview(name = "TeleVault Home - Midnight Dim", showBackground = true, backgroundColor = 0xFF1C1F26)
 @Composable
 fun TeleVaultHomeNightPreview() {
-    TeleVaultTheme(themePreference = ThemePreference.DARK) {
+    TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
         LiquidGlassBackdrop {
             HomeScreen(
                 allFiles = sampleLiquidPreviewFiles(),

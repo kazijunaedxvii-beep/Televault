@@ -17,15 +17,22 @@ import com.example.gallery.HomeScreen
 import com.example.gallery.SettingsScreen
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TelegramUserInfo
-import com.example.ui.theme.DarkNeumorphColors
 import com.example.ui.theme.DayVaultPalette
 import com.example.ui.theme.LightNeumorphColors
+import com.example.ui.theme.MidnightDimNeumorphColors
+import com.example.ui.theme.MidnightDimVaultPalette
 import com.example.ui.theme.MusicNeumorphicTokens
-import com.example.ui.theme.NightVaultPalette
+import com.example.ui.theme.PureBlackNeumorphColors
+import com.example.ui.theme.PureBlackVaultPalette
+import com.example.ui.theme.SoftLightNeumorphColors
+import com.example.ui.theme.SoftLightVaultPalette
+import com.example.ui.theme.SurfaceShadowStyle
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -71,29 +78,81 @@ class NeumorphicThemePolishTest {
         assertEquals(Color(0xFF475571), DayVaultPalette.mutedText)
         assertEquals(Color(0xFF1D5EAA), DayVaultPalette.accent)
 
-        // Dark Theme exact hexes and zero white/light-grey shadows or borders
-        assertEquals(Color(0xFF1B1F26), NightVaultPalette.background)
-        assertEquals(Color(0xFF20252D), NightVaultPalette.surface)
-        assertEquals(Color(0xFF12151A), NightVaultPalette.shadowDark)
-        assertEquals(Color(0xFF272D37), NightVaultPalette.shadowLight)
-        assertEquals(Color(0xFF272D37), NightVaultPalette.glassTopHighlight)
-        assertEquals(Color(0xFFF1F4F8), NightVaultPalette.text)
-        assertEquals(Color(0xFFAEB9CA), NightVaultPalette.mutedText)
-        assertEquals(Color(0xFF4C95E6), NightVaultPalette.accent)
-        assertEquals(Color.Transparent, NightVaultPalette.glassBorder)
-        assertEquals(Color.Transparent, NightVaultPalette.tileBorder)
-        assertNotEquals(Color.White, NightVaultPalette.shadowLight)
-        assertNotEquals(Color.White, NightVaultPalette.glassTopHighlight)
+        // Midnight Dim exact hexes (replaces removed Dark Neumorphic)
+        assertEquals(Color(0xFF1C1F26), MidnightDimVaultPalette.background)
+        assertEquals(Color(0xFF21252E), MidnightDimVaultPalette.cardColor)
+        assertEquals(Color(0xFF252934), MidnightDimVaultPalette.bottomNavColor)
+        assertEquals(Color(0xFFF2F3F7), MidnightDimVaultPalette.text)
+        assertEquals(Color(0xFFC9CCD4), MidnightDimVaultPalette.mutedText)
+        assertEquals(Color(0xFF6AA9F0), MidnightDimVaultPalette.activeNavColor)
+        assertEquals(Color(0xFF2C4765), MidnightDimVaultPalette.toggleTrackColor)
+        assertEquals(Color(0xFF4E95E7), MidnightDimVaultPalette.accent)
+        assertEquals(Color(0xFFBE3C5E), MidnightDimVaultPalette.photosColor)
+        assertEquals(Color(0xFF498CF5), MidnightDimVaultPalette.videosColor)
+        assertEquals(Color(0xFFF4D031), MidnightDimVaultPalette.docsColor)
+        assertEquals(Color(0xFFF59638), MidnightDimVaultPalette.othersColor)
+        assertEquals(SurfaceShadowStyle.SUBTLE, MidnightDimVaultPalette.shadowStyle)
+        assertTrue(MidnightDimVaultPalette.isFlat)
+        assertEquals(Color.Transparent, MidnightDimVaultPalette.glassBorder)
+        assertEquals(Color.Transparent, MidnightDimVaultPalette.tileBorder)
+        assertNotEquals(Color.White, MidnightDimVaultPalette.shadowLight)
+        assertNotEquals(Color.White, MidnightDimVaultPalette.glassTopHighlight)
+
+        // Soft Light exact hexes
+        assertEquals(Color(0xFFEEF1F6), SoftLightVaultPalette.background)
+        assertEquals(Color(0xFFFFFFFF), SoftLightVaultPalette.cardColor)
+        assertEquals(Color(0xFFFFFFFF), SoftLightVaultPalette.bottomNavColor)
+        assertEquals(Color(0xFF1A1C20), SoftLightVaultPalette.text)
+        assertEquals(Color(0xFF44474F), SoftLightVaultPalette.mutedText)
+        assertEquals(Color(0xFF1565C0), SoftLightVaultPalette.activeNavColor)
+        assertEquals(Color(0xFFBCD6F7), SoftLightVaultPalette.toggleTrackColor)
+        assertEquals(Color(0xFF4E95E7), SoftLightVaultPalette.accent)
+        assertEquals(Color(0xFFBE3C5E), SoftLightVaultPalette.photosColor)
+        assertEquals(Color(0xFF498CF5), SoftLightVaultPalette.videosColor)
+        assertEquals(Color(0xFFF4D031), SoftLightVaultPalette.docsColor)
+        assertEquals(Color(0xFFF59638), SoftLightVaultPalette.othersColor)
+        assertEquals(SurfaceShadowStyle.SOFT, SoftLightVaultPalette.shadowStyle)
+        assertTrue(SoftLightVaultPalette.isFlat)
+        assertFalse(SoftLightVaultPalette.isDark)
+
+        // Pure Black exact hexes (zero shadows)
+        assertEquals(Color(0xFF000000), PureBlackVaultPalette.background)
+        assertEquals(Color(0xFF111214), PureBlackVaultPalette.cardColor)
+        assertEquals(Color(0xFF141519), PureBlackVaultPalette.bottomNavColor)
+        assertEquals(Color(0xFFF2F3F7), PureBlackVaultPalette.text)
+        assertEquals(Color(0xFFC9CCD4), PureBlackVaultPalette.mutedText)
+        assertEquals(Color(0xFF6AA9F0), PureBlackVaultPalette.activeNavColor)
+        assertEquals(Color(0xFF2C4765), PureBlackVaultPalette.toggleTrackColor)
+        assertEquals(Color(0xFF4E95E7), PureBlackVaultPalette.accent)
+        assertEquals(Color(0xFFBE3C5E), PureBlackVaultPalette.photosColor)
+        assertEquals(Color(0xFF498CF5), PureBlackVaultPalette.videosColor)
+        assertEquals(Color(0xFFF4D031), PureBlackVaultPalette.docsColor)
+        assertEquals(Color(0xFFF59638), PureBlackVaultPalette.othersColor)
+        assertEquals(SurfaceShadowStyle.NONE, PureBlackVaultPalette.shadowStyle)
+        assertEquals(Color.Transparent, PureBlackVaultPalette.shadowDark)
+        assertEquals(Color.Transparent, PureBlackVaultPalette.shadowLight)
+        assertTrue(PureBlackVaultPalette.isFlat)
+        assertTrue(PureBlackVaultPalette.isDark)
+
+        // Legacy Dark Neumorphic stored values migrate cleanly to Midnight Dim
+        assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("DARK"))
+        assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("DARK_NEUMORPHIC"))
+        assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("GRAPHITE_DARK"))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("PURE_BLACK"))
+        assertEquals(ThemePreference.SOFT_LIGHT, ThemePreference.fromStoredValue("SOFT_LIGHT"))
+        assertEquals(ThemePreference.LIGHT, ThemePreference.fromStoredValue("LIGHT"))
 
         // Login & Music palettes stay aligned
         assertEquals(DayVaultPalette.background, LightNeumorphColors.bg)
         assertEquals(DayVaultPalette.surface, LightNeumorphColors.surface)
-        assertEquals(NightVaultPalette.background, DarkNeumorphColors.bg)
-        assertEquals(NightVaultPalette.surface, DarkNeumorphColors.surface)
-        assertEquals(NightVaultPalette.shadowLight, DarkNeumorphColors.shadowLight)
+        assertEquals(MidnightDimVaultPalette.background, MidnightDimNeumorphColors.bg)
+        assertEquals(MidnightDimVaultPalette.cardColor, MidnightDimNeumorphColors.surface)
+        assertEquals(MidnightDimVaultPalette.shadowLight, MidnightDimNeumorphColors.shadowLight)
+        assertEquals(SoftLightVaultPalette.background, SoftLightNeumorphColors.bg)
+        assertEquals(PureBlackVaultPalette.background, PureBlackNeumorphColors.bg)
         assertEquals(DayVaultPalette, MusicDayPalette)
-        assertEquals(NightVaultPalette, MusicNightPalette)
-        assertEquals(NightVaultPalette.shadowLight, MusicNeumorphicTokens.DarkShadowLight)
+        assertEquals(MidnightDimVaultPalette, MusicNightPalette)
+        assertEquals(MidnightDimVaultPalette.shadowLight, MusicNeumorphicTokens.DarkShadowLight)
     }
 
     @Test
@@ -122,7 +181,7 @@ class NeumorphicThemePolishTest {
     @Config(sdk = [36], qualifiers = "w412dp-h915dp")
     fun homeAndSettings_renderInDarkThemeWithFullTouchTargets() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.DARK) {
+            TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
                 HomeScreen(
                     allFiles = listOf(sampleTrack),
                     folders = emptyList(),
@@ -207,11 +266,11 @@ class NeumorphicThemePolishTest {
     @Test
     fun settingsScreen_rendersInDarkTheme() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.DARK) {
+            TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
                 SettingsScreen(
                     user = sampleUser,
                     connectionStatus = ConnectionStatus.READY,
-                    settings = AppSettings(themePreference = ThemePreference.DARK),
+                    settings = AppSettings(themePreference = ThemePreference.MIDNIGHT_DIM),
                     cacheSizeBytes = 1024L * 1024L,
                     onBack = {},
                     onSetMaxCacheMb = {},

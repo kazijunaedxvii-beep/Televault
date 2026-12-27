@@ -99,9 +99,7 @@ class AppSettingsRepository @Inject constructor(
             selectedMediaBucketIds = prefs[Keys.SELECTED_MEDIA_BUCKET_IDS] ?: emptySet(),
             lastBackupTimestamp = prefs[Keys.LAST_BACKUP_TIMESTAMP] ?: 0L,
             backupExcludePatterns = prefs[Keys.BACKUP_EXCLUDE_PATTERNS] ?: "",
-            themePreference = prefs[Keys.THEME_PREFERENCE]?.let {
-                runCatching { ThemePreference.valueOf(it) }.getOrNull()
-            } ?: ThemePreference.SYSTEM,
+            themePreference = ThemePreference.fromStoredValue(prefs[Keys.THEME_PREFERENCE]),
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             lastSyncTimestamp = prefs[Keys.LAST_SYNC_TIMESTAMP] ?: 0L,
             lastSyncedMessageId = prefs[Keys.LAST_SYNCED_MESSAGE_ID] ?: 0L,
@@ -197,6 +195,15 @@ class AppSettingsRepository @Inject constructor(
 
     suspend fun setThemePreference(preference: ThemePreference) {
         context.dataStore.edit { it[Keys.THEME_PREFERENCE] = preference.name }
+    }
+
+    suspend fun migrateLegacyThemeIfNeeded() {
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.THEME_PREFERENCE]
+            if (ThemePreference.isLegacyDarkValue(raw)) {
+                prefs[Keys.THEME_PREFERENCE] = ThemePreference.MIDNIGHT_DIM.name
+            }
+        }
     }
 
     suspend fun setDynamicColor(enabled: Boolean) {

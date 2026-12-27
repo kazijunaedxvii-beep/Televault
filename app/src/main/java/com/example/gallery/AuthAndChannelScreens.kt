@@ -844,10 +844,10 @@ fun TelegramAuthScreenLightPreview() {
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF1B1F26)
+@Preview(showBackground = true, backgroundColor = 0xFF1C1F26)
 @Composable
 fun TelegramAuthScreenDarkPreview() {
-    TeleVaultTheme(themePreference = ThemePreference.DARK) {
+    TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
         TelegramAuthScreen(
             authState = TelegramAuthState.WaitCode(phoneNumber = "+15551234567", codeLength = 5),
             isBusy = false,

@@ -130,10 +130,12 @@ import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.TeleVaultBrandColors
 import com.example.ui.theme.TeleVaultMotion
 import com.example.ui.theme.TeleVaultSplashScreen
+import androidx.compose.foundation.isSystemInDarkTheme
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
 import com.example.ui.theme.VaultBackdrop
 import com.example.ui.theme.isDarkResolved
+import com.example.ui.theme.vaultPaletteFor
 import androidx.compose.ui.platform.LocalContext
 import com.example.player.PlayerActivity
 import com.example.viewer.LocalTeleVaultPipController
@@ -161,20 +163,29 @@ class MainActivity : FragmentActivity() {
         setContent {
             val viewModel: VaultViewModel = vaultViewModel
             val settings by viewModel.settings.collectAsStateWithLifecycle()
-            val isDark = settings.themePreference.isDarkResolved()
+            val systemIsDark = isSystemInDarkTheme()
+            val resolvedPalette = vaultPaletteFor(settings.themePreference, systemIsDark)
+            val isDark = resolvedPalette.isDark
             var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
+
+            LaunchedEffect(Unit) {
+                viewModel.migrateLegacyThemeIfNeeded()
+            }
 
             DisposableEffect(Unit) {
                 val disposeRefreshRate = DisplayRefreshRateOptimizer.registerRefreshRateListener(this@MainActivity)
                 onDispose { disposeRefreshRate() }
             }
 
-            DisposableEffect(isDark, showLaunchSplash) {
-                val useDarkBars = isDark && !showLaunchSplash
+            DisposableEffect(resolvedPalette, showLaunchSplash) {
+                val useDarkBars = if (showLaunchSplash) {
+                    if (resolvedPalette.isFlat) resolvedPalette.isDark else false
+                } else {
+                    resolvedPalette.isDark
+                }
                 val bgArgb = when {
-                    showLaunchSplash -> TeleVaultBrandColors.Background.toArgb()
-                    isDark -> TeleVaultTheme.Dark.Background.toArgb()
-                    else -> TeleVaultTheme.Light.Background.toArgb()
+                    showLaunchSplash && !resolvedPalette.isFlat -> TeleVaultBrandColors.Background.toArgb()
+                    else -> resolvedPalette.background.toArgb()
                 }
                 this@MainActivity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -489,7 +500,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     isInitialSyncing = syncState.isSyncing,
                                     onToggleTheme = {
                                         viewModel.setThemePreference(
-                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
+                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.MIDNIGHT_DIM
                                         )
                                     },
                                     onOpenViewer = { id ->
@@ -877,6 +888,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     },
                                     onSetAiCloudEnabled = viewModel::setAiCloudEnrichmentEnabled,
                                     onSaveGeminiKey = viewModel::saveGeminiApiKey,
+                                    onSetThemePreference = viewModel::setThemePreference,
                                     onSetMaxCacheMb = viewModel::setMaxCacheSizeMb,
                                     onSetMaxConcurrentTransfers = viewModel::setMaxConcurrentTransfers,
                                     onClearCache = viewModel::clearNonPinnedCache,
@@ -1579,7 +1591,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onBack = { navController.popBackStack() },
                                     onToggleTheme = {
                                         viewModel.setThemePreference(
-                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
+                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.MIDNIGHT_DIM
                                         )
                                     },
                                     onPlayTrack = viewModel::playMusicTrack,

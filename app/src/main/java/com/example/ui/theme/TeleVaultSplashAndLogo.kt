@@ -470,12 +470,22 @@ fun TeleVaultSplashScreen(
     val textSlideY = lerpF(18f, 0f, textP)
 
     val density = LocalDensity.current
+    val themeColors = TeleVaultTheme.colors
+    val splashBg = if (themeColors.isFlat) themeColors.background else TeleVaultBrandColors.Background
+    val splashCircleFill = if (themeColors.isFlat) themeColors.cardColor else TeleVaultBrandColors.Background
+    val splashTitleColor = if (themeColors.isFlat) themeColors.text else TeleVaultBrandColors.Title
+    val splashTaglineColor = if (themeColors.isFlat) themeColors.mutedText else TeleVaultBrandColors.Tagline
+    val splashBarTrack = if (themeColors.isFlat) themeColors.toggleTrackColor else TeleVaultBrandColors.BarTrack
+    val splashBarFill = if (themeColors.isFlat) themeColors.accent else TeleVaultBrandColors.BarFill
+    val splashShadowStyle = themeColors.shadowStyle
+    val splashShadowDark = if (themeColors.isFlat) themeColors.shadowDark else TeleVaultBrandColors.ShadowDark
+    val splashShadowLight = if (themeColors.isFlat) Color.Transparent else TeleVaultBrandColors.ShadowLight
 
     BoxWithConstraints(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .fillMaxSize()
-            .background(TeleVaultBrandColors.Background)
+            .background(splashBg)
             .graphicsLayer { alpha = overallAlpha }
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -525,41 +535,60 @@ fun TeleVaultSplashScreen(
                         }
                         .testTag("televault_splash_circle")
                 ) {
-                    // Raised neumorphic circle background with soft white top-left & #BCC5D3 bottom-right shadows
+                    // Circle background respecting active theme shadow style (unclipped 64dp margin)
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val radius = circleSize.toPx() / 2f
                         val center = Offset(size.width / 2f, size.height / 2f)
-                        val sOff = 14.dp.toPx() * refScale
-                        val blurPx = (24.dp.toPx() * refScale).coerceAtLeast(1f)
-
                         val circleAndroidPath = Path().apply {
                             addOval(Rect(center.x - radius, center.y - radius, center.x + radius, center.y + radius))
                         }.asAndroidPath()
 
-                        val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                            color = TeleVaultBrandColors.ShadowDark.toArgb()
-                            style = AndroidPaint.Style.FILL
-                            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-                        }
-                        val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                            color = TeleVaultBrandColors.ShadowLight.toArgb()
-                            style = AndroidPaint.Style.FILL
-                            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-                        }
                         val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                            color = TeleVaultBrandColors.Background.toArgb()
+                            color = splashCircleFill.toArgb()
                             style = AndroidPaint.Style.FILL
                         }
                         drawIntoCanvas { canvas ->
                             val nc = canvas.nativeCanvas
-                            nc.save()
-                            nc.translate(sOff, sOff)
-                            nc.drawPath(circleAndroidPath, darkPaint)
-                            nc.restore()
-                            nc.save()
-                            nc.translate(-sOff, -sOff)
-                            nc.drawPath(circleAndroidPath, lightPaint)
-                            nc.restore()
+                            when (splashShadowStyle) {
+                                SurfaceShadowStyle.NEUMORPHIC -> {
+                                    val sOff = 14.dp.toPx() * refScale
+                                    val blurPx = (24.dp.toPx() * refScale).coerceAtLeast(1f)
+                                    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                        color = splashShadowDark.toArgb()
+                                        style = AndroidPaint.Style.FILL
+                                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                                    }
+                                    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                        color = splashShadowLight.toArgb()
+                                        style = AndroidPaint.Style.FILL
+                                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                                    }
+                                    nc.save()
+                                    nc.translate(sOff, sOff)
+                                    nc.drawPath(circleAndroidPath, darkPaint)
+                                    nc.restore()
+                                    nc.save()
+                                    nc.translate(-sOff, -sOff)
+                                    nc.drawPath(circleAndroidPath, lightPaint)
+                                    nc.restore()
+                                }
+                                SurfaceShadowStyle.SOFT, SurfaceShadowStyle.SUBTLE -> {
+                                    if (splashShadowDark.alpha > 0f) {
+                                        val dropY = (if (splashShadowStyle == SurfaceShadowStyle.SOFT) 10.dp else 6.dp).toPx() * refScale
+                                        val dropBlur = (if (splashShadowStyle == SurfaceShadowStyle.SOFT) 24.dp else 18.dp).toPx() * refScale
+                                        val dropPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                            color = splashShadowDark.toArgb()
+                                            style = AndroidPaint.Style.FILL
+                                            maskFilter = BlurMaskFilter(dropBlur.coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+                                        }
+                                        nc.save()
+                                        nc.translate(0f, dropY)
+                                        nc.drawPath(circleAndroidPath, dropPaint)
+                                        nc.restore()
+                                    }
+                                }
+                                SurfaceShadowStyle.NONE -> Unit
+                            }
                             nc.drawPath(circleAndroidPath, fillPaint)
                         }
                     }
@@ -701,7 +730,7 @@ fun TeleVaultSplashScreen(
                     fontWeight = FontWeight.Bold,
                     fontSize = titleSize,
                     letterSpacing = (-0.8).sp,
-                    color = TeleVaultBrandColors.Title,
+                    color = splashTitleColor,
                     maxLines = 1
                 )
                 Spacer(modifier = Modifier.height(10.dp * refScale))
@@ -709,26 +738,32 @@ fun TeleVaultSplashScreen(
                     text = "Your cloud, safely stored",
                     fontSize = taglineSize,
                     fontWeight = FontWeight.Normal,
-                    color = TeleVaultBrandColors.Tagline,
+                    color = splashTaglineColor,
                     maxLines = 1
                 )
             }
 
             Spacer(modifier = Modifier.height(32.dp * refScale))
 
-            // 4. 140x6 inset neumorphic loading bar, fill #2F86EB (0.8-3.4s)
+            // 4. 140x6 loading bar adapting smoothly to Light Neumorphic and flat themes (0.8-3.4s)
             Box(
                 modifier = Modifier
                     .size(width = barWidth, height = barHeight)
                     .clip(CircleShape)
-                    .background(TeleVaultBrandColors.BarTrack)
-                    .neuPressed(
-                        shape = CircleShape,
-                        fillColor = TeleVaultBrandColors.Background,
-                        shadowOffset = 1.5.dp * refScale,
-                        blurRadius = 3.dp * refScale,
-                        lightShadowColor = TeleVaultBrandColors.ShadowLight,
-                        darkShadowColor = TeleVaultBrandColors.ShadowDark
+                    .background(splashBarTrack)
+                    .then(
+                        if (!themeColors.isFlat) {
+                            Modifier.neuPressed(
+                                shape = CircleShape,
+                                fillColor = TeleVaultBrandColors.Background,
+                                shadowOffset = 1.5.dp * refScale,
+                                blurRadius = 3.dp * refScale,
+                                lightShadowColor = TeleVaultBrandColors.ShadowLight,
+                                darkShadowColor = TeleVaultBrandColors.ShadowDark
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
                     .testTag("televault_splash_progress")
             ) {
@@ -738,7 +773,7 @@ fun TeleVaultSplashScreen(
                             .width(barWidth * barProgress.coerceIn(0f, 1f))
                             .height(barHeight)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(TeleVaultBrandColors.BarFill)
+                            .background(splashBarFill)
                     )
                 }
             }

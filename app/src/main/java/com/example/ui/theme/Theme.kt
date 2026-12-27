@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalRippleConfiguration
@@ -39,7 +40,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -50,18 +50,93 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 
-enum class ThemePreference {
-    SYSTEM,
-    LIGHT,
-    DARK
+enum class ThemePreference(
+    val displayName: String,
+    val description: String
+) {
+    SYSTEM(
+        displayName = "System",
+        description = "Light Neumorphic or Midnight Dim"
+    ),
+    LIGHT(
+        displayName = "Light Neumorphic",
+        description = "Soft raised neumorphic look"
+    ),
+    SOFT_LIGHT(
+        displayName = "Soft Light",
+        description = "Clean flat white cards, soft shadow"
+    ),
+    MIDNIGHT_DIM(
+        displayName = "Midnight Dim",
+        description = "Dim slate cards, subtle shadow"
+    ),
+    PURE_BLACK(
+        displayName = "Pure Black",
+        description = "True black OLED, zero shadows"
+    );
+
+    fun resolve(systemIsDark: Boolean): ThemePreference = when (this) {
+        SYSTEM -> if (systemIsDark) MIDNIGHT_DIM else LIGHT
+        else -> this
+    }
+
+    fun isDarkResolvedNonCompose(systemIsDark: Boolean): Boolean = when (resolve(systemIsDark)) {
+        MIDNIGHT_DIM, PURE_BLACK -> true
+        LIGHT, SOFT_LIGHT, SYSTEM -> false
+    }
+
+    companion object {
+        /**
+         * Parses stored theme names and migrates legacy Dark Neumorphic ("DARK") users
+         * seamlessly to [MIDNIGHT_DIM] without crashing.
+         */
+        fun fromStoredValue(raw: String?): ThemePreference = when (raw?.trim()?.uppercase()) {
+            "DARK", "DARK_NEUMORPHIC", "GRAPHITE", "GRAPHITE_DARK", "MIDNIGHT_DIM" -> MIDNIGHT_DIM
+            "PURE_BLACK", "BLACK", "AMOLED" -> PURE_BLACK
+            "SOFT_LIGHT" -> SOFT_LIGHT
+            "LIGHT", "LIGHT_NEUMORPHIC" -> LIGHT
+            "SYSTEM", null, "" -> SYSTEM
+            else -> SYSTEM
+        }
+
+        fun isLegacyDarkValue(raw: String?): Boolean = when (raw?.trim()?.uppercase()) {
+            "DARK", "DARK_NEUMORPHIC", "GRAPHITE", "GRAPHITE_DARK" -> true
+            else -> false
+        }
+    }
 }
 
 @Composable
-fun ThemePreference.isDarkResolved(): Boolean = when (this) {
-    ThemePreference.SYSTEM -> isSystemInDarkTheme()
-    ThemePreference.LIGHT -> false
-    ThemePreference.DARK -> true
-}
+fun ThemePreference.isDarkResolved(): Boolean =
+    isDarkResolvedNonCompose(isSystemInDarkTheme())
+
+@Composable
+fun ThemePreference.resolveCurrent(): ThemePreference =
+    resolve(isSystemInDarkTheme())
+
+fun vaultPaletteFor(theme: ThemePreference, systemIsDark: Boolean): VaultGlassColors =
+    when (theme.resolve(systemIsDark)) {
+        ThemePreference.PURE_BLACK -> PureBlackVaultPalette
+        ThemePreference.SOFT_LIGHT -> SoftLightVaultPalette
+        ThemePreference.MIDNIGHT_DIM -> MidnightDimVaultPalette
+        ThemePreference.LIGHT, ThemePreference.SYSTEM -> DayVaultPalette
+    }
+
+fun neumorphPaletteFor(theme: ThemePreference, systemIsDark: Boolean): NeumorphColors =
+    when (theme.resolve(systemIsDark)) {
+        ThemePreference.PURE_BLACK -> PureBlackNeumorphColors
+        ThemePreference.SOFT_LIGHT -> SoftLightNeumorphColors
+        ThemePreference.MIDNIGHT_DIM -> MidnightDimNeumorphColors
+        ThemePreference.LIGHT, ThemePreference.SYSTEM -> LightNeumorphColors
+    }
+
+fun materialColorSchemeFor(theme: ThemePreference, systemIsDark: Boolean): ColorScheme =
+    when (theme.resolve(systemIsDark)) {
+        ThemePreference.PURE_BLACK -> PureBlackMaterialColorScheme
+        ThemePreference.SOFT_LIGHT -> SoftLightMaterialColorScheme
+        ThemePreference.MIDNIGHT_DIM -> MidnightDimMaterialColorScheme
+        ThemePreference.LIGHT, ThemePreference.SYSTEM -> DayMaterialColorScheme
+    }
 
 val RobotoBoldFontFamily = FontFamily(
     Font(
@@ -78,17 +153,35 @@ fun TeleVaultBrandLogo(
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
+    val useFlatBadge = colors.isFlat
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
     ) {
-        TeleVaultLogoMark(
-            size = badgeSize,
-            showShadow = !isDarkTheme,
-            tileColor = TeleVaultBrandColors.Background,
-            darkShadowColor = if (isDarkTheme) colors.shadowDark else TeleVaultBrandColors.ShadowDark,
-            lightShadowColor = if (isDarkTheme) colors.shadowLight else TeleVaultBrandColors.ShadowLight
-        )
+        if (useFlatBadge) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(badgeSize)
+                    .clip(RoundedCornerShape(badgeSize * 0.30f))
+                    .background(colors.accent)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ArrowUpward,
+                    contentDescription = "TeleVault logo",
+                    tint = colors.onAccent,
+                    modifier = Modifier.size(badgeSize * 0.56f)
+                )
+            }
+        } else {
+            TeleVaultLogoMark(
+                size = badgeSize,
+                showShadow = !isDarkTheme,
+                tileColor = TeleVaultBrandColors.Background,
+                darkShadowColor = TeleVaultBrandColors.ShadowDark,
+                lightShadowColor = TeleVaultBrandColors.ShadowLight
+            )
+        }
         if (showTitle) {
             Spacer(modifier = Modifier.width(10.dp))
             Text(
@@ -97,7 +190,7 @@ fun TeleVaultBrandLogo(
                 fontWeight = FontWeight.Bold,
                 fontSize = 22.sp,
                 letterSpacing = (-0.4).sp,
-                color = if (isDarkTheme) colors.text else TeleVaultBrandColors.Title,
+                color = if (useFlatBadge || isDarkTheme) colors.text else TeleVaultBrandColors.Title,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -203,7 +296,10 @@ val VaultShapes = Shapes(
 
 /**
  * Single source of truth for TeleVault design tokens:
- * - Soft Neumorphic Light (#E6EBF2 / #EBEFF5) and Dark (#1B1F26 / #20252D) tokens
+ * - Light Neumorphic (kept unchanged)
+ * - Soft Light (flat white cards, soft shadow)
+ * - Midnight Dim (flat dim slate cards, subtle shadow)
+ * - Pure Black (flat true black OLED, zero shadow)
  */
 object TeleVaultTheme {
     object Radii {
@@ -252,18 +348,37 @@ object TeleVaultTheme {
         val OthersColor: Color = NeumorphicColors.LightOthersColor
     }
 
-    object Dark {
-        val Background: Color = NeumorphicColors.GraphiteBackground
-        val Surface: Color = NeumorphicColors.GraphiteSurface
-        val Text: Color = NeumorphicColors.GraphiteText
-        val MutedText: Color = NeumorphicColors.GraphiteMutedText
-        val Accent: Color = NeumorphicColors.GraphiteAccent
-        val OnAccent: Color = NeumorphicColors.GraphiteOnAccent
-        val ShadowDark: Color = NeumorphicColors.GraphiteShadowDark
-        val ShadowLight: Color = NeumorphicColors.GraphiteShadowLight
-        val VideosColor: Color = NeumorphicColors.GraphiteVideosColor
-        val DocsColor: Color = NeumorphicColors.GraphiteDocsColor
-        val OthersColor: Color = NeumorphicColors.GraphiteOthersColor
+    object SoftLight {
+        val Background: Color = NeumorphicColors.SoftLightBackground
+        val Card: Color = NeumorphicColors.SoftLightCard
+        val BottomNav: Color = NeumorphicColors.SoftLightBottomNav
+        val Text: Color = NeumorphicColors.SoftLightText
+        val SecondaryText: Color = NeumorphicColors.SoftLightSecondaryText
+        val ActiveNav: Color = NeumorphicColors.SoftLightActiveNav
+        val ToggleTrack: Color = NeumorphicColors.SoftLightToggleTrack
+        val Accent: Color = NeumorphicColors.FlatAccent
+    }
+
+    object MidnightDim {
+        val Background: Color = NeumorphicColors.MidnightDimBackground
+        val Card: Color = NeumorphicColors.MidnightDimCard
+        val BottomNav: Color = NeumorphicColors.MidnightDimBottomNav
+        val Text: Color = NeumorphicColors.MidnightDimText
+        val SecondaryText: Color = NeumorphicColors.MidnightDimSecondaryText
+        val ActiveNav: Color = NeumorphicColors.MidnightDimActiveNav
+        val ToggleTrack: Color = NeumorphicColors.MidnightDimToggleTrack
+        val Accent: Color = NeumorphicColors.FlatAccent
+    }
+
+    object PureBlack {
+        val Background: Color = NeumorphicColors.PureBlackBackground
+        val Card: Color = NeumorphicColors.PureBlackCard
+        val BottomNav: Color = NeumorphicColors.PureBlackBottomNav
+        val Text: Color = NeumorphicColors.PureBlackText
+        val SecondaryText: Color = NeumorphicColors.PureBlackSecondaryText
+        val ActiveNav: Color = NeumorphicColors.PureBlackActiveNav
+        val ToggleTrack: Color = NeumorphicColors.PureBlackToggleTrack
+        val Accent: Color = NeumorphicColors.FlatAccent
     }
 
     // Viewer/Player chrome overlay tokens
@@ -313,11 +428,11 @@ object TeleVaultTheme {
         @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
         content: @Composable () -> Unit
     ) {
-        val isDark = themePreference.isDarkResolved()
+        val systemIsDark = isSystemInDarkTheme()
         val animationsEnabled = rememberSystemAnimationsEnabled()
-        val targetPalette = if (isDark) NightVaultPalette else DayVaultPalette
-        val targetNeumorph = if (isDark) DarkNeumorphColors else LightNeumorphColors
-        val colorScheme = if (isDark) NightMaterialColorScheme else DayMaterialColorScheme
+        val targetPalette = vaultPaletteFor(themePreference, systemIsDark)
+        val targetNeumorph = neumorphPaletteFor(themePreference, systemIsDark)
+        val colorScheme = materialColorSchemeFor(themePreference, systemIsDark)
 
         val colorSpec = remember(animationsEnabled) {
             tween<Color>(
@@ -327,21 +442,46 @@ object TeleVaultTheme {
         }
         val animatedBg by animateColorAsState(targetPalette.background, colorSpec, label = "tv_bg")
         val animatedSurface by animateColorAsState(targetPalette.surface, colorSpec, label = "tv_surface")
+        val animatedCard by animateColorAsState(targetPalette.cardColor, colorSpec, label = "tv_card")
+        val animatedBottomNav by animateColorAsState(targetPalette.bottomNavColor, colorSpec, label = "tv_nav")
         val animatedText by animateColorAsState(targetPalette.text, colorSpec, label = "tv_text")
         val animatedMuted by animateColorAsState(targetPalette.mutedText, colorSpec, label = "tv_muted")
         val animatedAccent by animateColorAsState(targetPalette.accent, colorSpec, label = "tv_accent")
+        val animatedOnAccent by animateColorAsState(targetPalette.onAccent, colorSpec, label = "tv_on_accent")
+        val animatedActiveNav by animateColorAsState(targetPalette.activeNavColor, colorSpec, label = "tv_active_nav")
+        val animatedToggleTrack by animateColorAsState(targetPalette.toggleTrackColor, colorSpec, label = "tv_toggle_track")
         val animatedShadowDark by animateColorAsState(targetPalette.shadowDark, colorSpec, label = "tv_sd")
         val animatedShadowLight by animateColorAsState(targetPalette.shadowLight, colorSpec, label = "tv_sl")
+        val animatedMutedSurface by animateColorAsState(targetPalette.surfaceMuted, colorSpec, label = "tv_muted_surf")
+        val animatedBorderSubtle by animateColorAsState(targetPalette.borderSubtle, colorSpec, label = "tv_border")
 
         val palette = if (animationsEnabled) {
             targetPalette.copy(
                 background = animatedBg,
                 surface = animatedSurface,
+                cardColor = animatedCard,
+                surfaceElevated = animatedCard,
+                bottomNavColor = animatedBottomNav,
                 text = animatedText,
+                textPrimary = animatedText,
                 mutedText = animatedMuted,
+                textSecondary = animatedMuted,
+                textTertiary = animatedMuted.copy(alpha = 0.80f),
                 accent = animatedAccent,
+                accentDim = animatedAccent,
+                onAccent = animatedOnAccent,
+                activeNavColor = animatedActiveNav,
+                toggleTrackColor = animatedToggleTrack,
                 shadowDark = animatedShadowDark,
-                shadowLight = animatedShadowLight
+                shadowLight = animatedShadowLight,
+                surfaceMuted = animatedMutedSurface,
+                borderSubtle = animatedBorderSubtle,
+                glassFill = animatedCard,
+                glassFillStrong = animatedCard,
+                glassFillFallback = animatedCard,
+                tileA = listOf(animatedCard, animatedCard),
+                tileB = listOf(animatedCard, animatedCard),
+                tileC = listOf(animatedCard, animatedCard)
             )
         } else {
             targetPalette
@@ -349,18 +489,21 @@ object TeleVaultTheme {
         val neumorphPalette = if (animationsEnabled) {
             targetNeumorph.copy(
                 bg = animatedBg,
-                surface = animatedSurface,
+                surface = animatedCard,
                 text = animatedText,
                 muted = animatedMuted,
                 accent = animatedAccent,
+                button = animatedAccent,
+                buttonText = animatedOnAccent,
                 shadowDark = animatedShadowDark,
-                shadowLight = animatedShadowLight
+                shadowLight = animatedShadowLight,
+                mutedSurface = animatedMutedSurface
             )
         } else {
             targetNeumorph
         }
-        val rippleConfig = remember {
-            RippleConfiguration(color = TeleVaultMotion.RippleBlue)
+        val rippleConfig = remember(targetPalette.accent) {
+            RippleConfiguration(color = targetPalette.accent)
         }
 
         CompositionLocalProvider(
@@ -384,7 +527,7 @@ object TeleVaultTheme {
 }
 
 /**
- * Compatibility modifier: renders borderless soft neumorphic raised container.
+ * Compatibility modifier: renders raised container respecting active theme shadow style.
  */
 @Composable
 fun Modifier.glass(
@@ -396,10 +539,10 @@ fun Modifier.glass(
     val colors = TeleVaultTheme.colors
     val resolvedFill = if (fillColor != null && fillColor.alpha >= 0.9f) {
         Color(fillColor.red, fillColor.green, fillColor.blue, 1f)
-    } else if (fillColor != null && fillColor != colors.surface && fillColor != colors.background) {
+    } else if (fillColor != null && fillColor != colors.surface && fillColor != colors.cardColor && fillColor != colors.background) {
         fillColor
     } else {
-        colors.surface
+        colors.cardColor
     }
     return this
         .neuRaised(
@@ -412,7 +555,7 @@ fun Modifier.glass(
 }
 
 /**
- * Compatibility modifier: renders borderless pressed-in neumorphic icon/thumbnail well.
+ * Compatibility modifier: renders inset/well container respecting active theme style.
  */
 @Composable
 fun Modifier.glassTile(
@@ -420,9 +563,10 @@ fun Modifier.glassTile(
     cornerRadius: Dp = VaultThemeTokens.TileRadius
 ): Modifier {
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val colors = TeleVaultTheme.colors
     return this.neuPressed(
         shape = shape,
-        fillColor = TeleVaultTheme.colors.surface,
+        fillColor = if (colors.isFlat) colors.surfaceMuted else colors.surface,
         shadowOffset = TeleVaultTheme.Shadows.PressedOffset,
         blurRadius = TeleVaultTheme.Shadows.PressedBlur
     )

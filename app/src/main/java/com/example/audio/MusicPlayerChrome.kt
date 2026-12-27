@@ -618,7 +618,7 @@ fun MusicSmallRaisedIconButton(
 }
 
 /**
- * Side navigation drawer matching mockup pages 6 (Light) & 12 (Graphite Dark):
+ * Side navigation drawer adapting smoothly to Light Neumorphic and flat themes:
  * Top: circular cover art + current song title & artist.
  * Items: Library (inset pill when selected), Folders, Playing queue, Equalizer, Scan media, Settings, About, Donate.
  * No TeleVault+ upgrade banner, no premium or locked features.

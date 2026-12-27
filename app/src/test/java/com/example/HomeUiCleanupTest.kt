@@ -61,7 +61,7 @@ class HomeUiCleanupTest {
     ) {
         composeRule.setContent {
             TeleVaultTheme(
-                themePreference = if (isDarkTheme) ThemePreference.DARK else ThemePreference.LIGHT
+                themePreference = if (isDarkTheme) ThemePreference.MIDNIGHT_DIM else ThemePreference.LIGHT
             ) {
                 HomeScreen(
                     allFiles = listOf(sampleAudioFile),

@@ -154,8 +154,9 @@ fun MusicPlayerScreen(
     onRemoveTrackFromPlaylist: (String, String) -> Unit = { _, _ -> },
     onScanMedia: () -> Unit = {}
 ) {
-    // Scoped exact mockup palette (#E6E9EF Light / #242629 Graphite Dark).
-    val playerPalette = if (isDarkTheme) MusicPlayerPalette.DarkVaultColors else MusicPlayerPalette.LightVaultColors
+    // Inherit the active central TeleVault theme so all 4 themes apply seamlessly.
+    val activeColors = TeleVaultTheme.colors
+    val playerPalette = activeColors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -283,7 +284,7 @@ fun MusicPlayerScreen(
 
     CompositionLocalProvider(LocalVaultColors provides playerPalette) {
         MaterialTheme(
-            colorScheme = MusicPlayerPalette.colorScheme(isDarkTheme),
+            colorScheme = androidx.compose.material3.MaterialTheme.colorScheme,
             typography = VaultTypography,
             shapes = VaultShapes
         ) {
@@ -1144,7 +1145,7 @@ internal fun NowPlayingContent(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    if (isDarkTheme) "Switch to Light Mode" else "Switch to Graphite Dark",
+                                    if (isDarkTheme) "Switch to Light Neumorphic" else "Switch to Midnight Dim",
                                     fontFamily = RobotoBoldFontFamily,
                                     color = colors.text
                                 )

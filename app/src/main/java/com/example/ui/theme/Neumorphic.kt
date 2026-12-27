@@ -14,6 +14,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -171,48 +172,87 @@ fun Modifier.neuShadow(
     val nestedInRaised = LocalInsideRaisedSurface.current && !allowWhenNested
     val resolvedFill = when {
         fillColor != null -> fillColor
+        colors.isFlat -> if (nestedInRaised) colors.surfaceMuted else colors.cardColor
         nestedInRaised -> colors.background
         else -> colors.surface
     }
+    val style = colors.shadowStyle
     val resolvedDark = darkShadowColor ?: colors.shadowDark
     val resolvedLight = lightShadowColor ?: colors.shadowLight
     this.drawWithCache {
         val outline = shape.createOutline(size, layoutDirection, this)
         val path = outline.toAndroidPath()
-        val offsetPx = shadowOffset.toPx()
-        val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
-
-        val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = resolvedDark.toArgb()
-            style = AndroidPaint.Style.FILL
-            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-        }
-        val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = resolvedLight.toArgb()
-            style = AndroidPaint.Style.FILL
-            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-        }
         val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             color = resolvedFill.toArgb()
             style = AndroidPaint.Style.FILL
         }
 
+        val darkPaint: AndroidPaint?
+        val lightPaint: AndroidPaint?
+        val darkOffsetX: Float
+        val darkOffsetY: Float
+        val lightOffsetPx: Float
+
+        when (style) {
+            SurfaceShadowStyle.NEUMORPHIC -> {
+                val offsetPx = shadowOffset.toPx()
+                val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
+                darkPaint = if (!nestedInRaised && resolvedDark.alpha > 0f) {
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                        color = resolvedDark.toArgb()
+                        style = AndroidPaint.Style.FILL
+                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    }
+                } else null
+                lightPaint = if (!nestedInRaised && resolvedLight.alpha > 0f) {
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                        color = resolvedLight.toArgb()
+                        style = AndroidPaint.Style.FILL
+                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    }
+                } else null
+                darkOffsetX = offsetPx
+                darkOffsetY = offsetPx
+                lightOffsetPx = offsetPx
+            }
+            SurfaceShadowStyle.SOFT, SurfaceShadowStyle.SUBTLE -> {
+                val dropY = (if (style == SurfaceShadowStyle.SOFT) 3.dp else 2.dp).toPx()
+                val dropBlur = (if (style == SurfaceShadowStyle.SOFT) 10.dp else 8.dp).toPx().coerceAtLeast(0.5f)
+                darkPaint = if (!nestedInRaised && resolvedDark.alpha > 0f) {
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                        color = resolvedDark.toArgb()
+                        style = AndroidPaint.Style.FILL
+                        maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
+                    }
+                } else null
+                lightPaint = null
+                darkOffsetX = 0f
+                darkOffsetY = dropY
+                lightOffsetPx = 0f
+            }
+            SurfaceShadowStyle.NONE -> {
+                darkPaint = null
+                lightPaint = null
+                darkOffsetX = 0f
+                darkOffsetY = 0f
+                lightOffsetPx = 0f
+            }
+        }
+
         onDrawWithContent {
             drawIntoCanvas { canvas ->
                 val nc = canvas.nativeCanvas
-                if (!nestedInRaised) {
-                    if (resolvedDark.alpha > 0f) {
-                        nc.save()
-                        nc.translate(offsetPx, offsetPx)
-                        nc.drawPath(path, darkPaint)
-                        nc.restore()
-                    }
-                    if (resolvedLight.alpha > 0f) {
-                        nc.save()
-                        nc.translate(-offsetPx, -offsetPx)
-                        nc.drawPath(path, lightPaint)
-                        nc.restore()
-                    }
+                if (darkPaint != null) {
+                    nc.save()
+                    nc.translate(darkOffsetX, darkOffsetY)
+                    nc.drawPath(path, darkPaint)
+                    nc.restore()
+                }
+                if (lightPaint != null) {
+                    nc.save()
+                    nc.translate(-lightOffsetPx, -lightOffsetPx)
+                    nc.drawPath(path, lightPaint)
+                    nc.restore()
                 }
                 if (resolvedFill.alpha > 0f) {
                     nc.drawPath(path, fillPaint)
@@ -257,6 +297,25 @@ fun Modifier.neuPressed(
     darkShadowColor: Color? = null
 ): Modifier = composed {
     val colors = TeleVaultTheme.colors
+    if (colors.isFlat) {
+        val flatFill = fillColor ?: colors.surfaceMuted
+        return@composed this.drawWithCache {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            val path = outline.toAndroidPath()
+            val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                color = flatFill.toArgb()
+                style = AndroidPaint.Style.FILL
+            }
+            onDrawWithContent {
+                if (flatFill.alpha > 0f) {
+                    drawIntoCanvas { canvas ->
+                        canvas.nativeCanvas.drawPath(path, fillPaint)
+                    }
+                }
+                drawContent()
+            }
+        }
+    }
     val resolvedFill = fillColor ?: colors.surface
     val resolvedDark = darkShadowColor ?: colors.shadowDark
     val resolvedLight = lightShadowColor ?: colors.shadowLight
@@ -429,17 +488,32 @@ fun NeuIconWell(
     fillColor: Color? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val colors = TeleVaultTheme.colors
+    val nestedInCard = LocalInsideRaisedSurface.current
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
+    val wellModifier = if (colors.isFlat) {
+        val flatBg = when {
+            fillColor != null -> fillColor
+            nestedInCard -> Color.Transparent
+            else -> colors.surfaceMuted
+        }
+        Modifier
+            .size(size)
+            .clip(shape)
+            .background(flatBg)
+    } else {
+        Modifier
             .size(size)
             .neuPressed(
                 shape = shape,
                 fillColor = fillColor,
                 shadowOffset = TeleVaultTheme.Shadows.TilePressedOffset,
                 blurRadius = TeleVaultTheme.Shadows.TilePressedBlur
-            ),
+            )
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.then(wellModifier),
         content = content
     )
 }
@@ -463,6 +537,8 @@ fun NeuCircleButton(
     val fill = when {
         isAccent && enabled -> colors.accent
         isAccent && !enabled -> colors.mutedText.copy(alpha = 0.35f)
+        colors.isFlat && isSelected -> colors.accent.copy(alpha = 0.16f)
+        colors.isFlat -> colors.cardColor
         else -> colors.surface
     }
     val darkInset = if (isAccent) colors.shadowDark.copy(alpha = if (colors.isDark) 0.72f else 0.45f) else colors.shadowDark
@@ -474,7 +550,7 @@ fun NeuCircleButton(
     val animationsEnabled = LocalAnimationsEnabled.current
     val blueRipple = rememberTeleVaultRipple(
         bounded = true,
-        color = if (isAccent) colors.onAccent.copy(alpha = 0.35f) else TeleVaultMotion.RippleBlue
+        color = if (isAccent) colors.onAccent.copy(alpha = 0.35f) else colors.accent
     )
     val scale by animateFloatAsState(
         targetValue = if (enabled && isTouched && animationsEnabled) 0.96f else 1f,
@@ -697,19 +773,27 @@ fun NeuSwitch(
         label = "neu_switch_thumb"
     )
     val trackFill by animateColorAsState(
-        targetValue = if (checked) colors.accent.copy(alpha = 0.22f) else colors.surface,
+        targetValue = when {
+            checked -> if (colors.isFlat) colors.toggleTrackColor else colors.accent.copy(alpha = 0.22f)
+            colors.isFlat -> colors.surfaceMuted
+            else -> colors.surface
+        },
         animationSpec = tween(durationMillis = toggleMs, easing = TeleVaultMotion.DefaultEasing),
         label = "neu_switch_track"
     )
     val thumbFill by animateColorAsState(
-        targetValue = if (checked) colors.accent else colors.surface,
+        targetValue = when {
+            checked -> colors.accent
+            colors.isFlat -> colors.mutedText
+            else -> colors.surface
+        },
         animationSpec = tween(durationMillis = toggleMs, easing = TeleVaultMotion.DefaultEasing),
         label = "neu_switch_thumb_color"
     )
     val trackWidth = 54.dp
     val trackHeight = 32.dp
     val thumbSize = 24.dp
-    val blueRipple = rememberTeleVaultRipple(bounded = false)
+    val blueRipple = rememberTeleVaultRipple(bounded = false, color = colors.accent)
 
     Box(
         contentAlignment = Alignment.Center,
@@ -732,11 +816,19 @@ fun NeuSwitch(
             contentAlignment = Alignment.CenterStart,
             modifier = Modifier
                 .size(width = trackWidth, height = trackHeight)
-                .neuPressed(
-                    shape = CircleShape,
-                    fillColor = trackFill,
-                    shadowOffset = TeleVaultTheme.Shadows.TilePressedOffset,
-                    blurRadius = TeleVaultTheme.Shadows.TilePressedBlur
+                .then(
+                    if (colors.isFlat) {
+                        Modifier
+                            .clip(CircleShape)
+                            .background(trackFill)
+                    } else {
+                        Modifier.neuPressed(
+                            shape = CircleShape,
+                            fillColor = trackFill,
+                            shadowOffset = TeleVaultTheme.Shadows.TilePressedOffset,
+                            blurRadius = TeleVaultTheme.Shadows.TilePressedBlur
+                        )
+                    }
                 )
                 .padding(4.dp)
         ) {
@@ -746,12 +838,20 @@ fun NeuSwitch(
                         translationX = travelPx * thumbBias
                     }
                     .size(thumbSize)
-                    .neuRaised(
-                        shape = CircleShape,
-                        fillColor = thumbFill,
-                        shadowOffset = TeleVaultTheme.Shadows.TileOffset,
-                        blurRadius = TeleVaultTheme.Shadows.TileBlur,
-                        allowWhenNested = true
+                    .then(
+                        if (colors.isFlat) {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(thumbFill)
+                        } else {
+                            Modifier.neuRaised(
+                                shape = CircleShape,
+                                fillColor = thumbFill,
+                                shadowOffset = TeleVaultTheme.Shadows.TileOffset,
+                                blurRadius = TeleVaultTheme.Shadows.TileBlur,
+                                allowWhenNested = true
+                            )
+                        }
                     )
             )
         }
@@ -925,12 +1025,21 @@ fun NeuProfileAvatar(
         mutableStateOf(false)
     }
 
+    val avatarBg = if (colors.isFlat) NeumorphicColors.PeaceAvatarBackground else colors.accent
+    val avatarFg = if (colors.isFlat) NeumorphicColors.PeaceAvatarText else colors.onAccent
+    val avatarBorder = if (colors.isFlat && colors.borderSubtle.alpha > 0f) {
+        Modifier.border(width = 1.dp, color = colors.borderSubtle, shape = CircleShape)
+    } else {
+        Modifier
+    }
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(colors.accent)
+            .background(avatarBg)
+            .then(avatarBorder)
     ) {
         if (resolvedFile != null && !photoFailed) {
             val request = remember(resolvedFile.absolutePath, resolvedFile.lastModified()) {
@@ -954,7 +1063,7 @@ fun NeuProfileAvatar(
                 fontFamily = RobotoBoldFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = fontSize,
-                color = colors.onAccent,
+                color = avatarFg,
                 maxLines = 1
             )
         }
@@ -1043,20 +1152,43 @@ fun NeuHeader(
             }
 
             if (onAvatarClick != null) {
-                NeuCircleButton(
-                    onClick = onAvatarClick,
-                    contentDescription = "Account",
-                    isAccent = true,
-                    size = 48.dp,
-                    modifier = Modifier.testTag("header_avatar_button")
-                ) {
-                    NeuProfileAvatar(
-                        photoPath = avatarPhotoPath,
-                        initials = avatarInitials,
+                if (colors.isFlat) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(
+                                role = Role.Button,
+                                onClick = onAvatarClick
+                            )
+                            .semantics { this.contentDescription = "Account" }
+                            .testTag("header_avatar_button")
+                    ) {
+                        NeuProfileAvatar(
+                            photoPath = avatarPhotoPath,
+                            initials = avatarInitials,
+                            size = 48.dp,
+                            fontSize = 14.sp,
+                            contentDescription = "Account profile photo"
+                        )
+                    }
+                } else {
+                    NeuCircleButton(
+                        onClick = onAvatarClick,
+                        contentDescription = "Account",
+                        isAccent = true,
                         size = 48.dp,
-                        fontSize = 14.sp,
-                        contentDescription = "Account profile photo"
-                    )
+                        modifier = Modifier.testTag("header_avatar_button")
+                    ) {
+                        NeuProfileAvatar(
+                            photoPath = avatarPhotoPath,
+                            initials = avatarInitials,
+                            size = 48.dp,
+                            fontSize = 14.sp,
+                            contentDescription = "Account profile photo"
+                        )
+                    }
                 }
             }
         }
@@ -1137,7 +1269,7 @@ fun NeuBottomNavBar(
                 .height(74.dp)
                 .neuRaised(
                     shape = barShape,
-                    fillColor = colors.surface,
+                    fillColor = colors.bottomNavColor,
                     shadowOffset = TeleVaultTheme.Shadows.RaisedOffset,
                     blurRadius = TeleVaultTheme.Shadows.RaisedBlur
                 )
@@ -1246,7 +1378,7 @@ fun FilesBottomNavBar(
                 .height(74.dp)
                 .neuRaised(
                     shape = barShape,
-                    fillColor = colors.surface,
+                    fillColor = colors.bottomNavColor,
                     shadowOffset = TeleVaultTheme.Shadows.RaisedOffset,
                     blurRadius = TeleVaultTheme.Shadows.RaisedBlur
                 )
@@ -1322,7 +1454,13 @@ private fun NeuBottomNavItem(
     val interactionSource = remember { MutableInteractionSource() }
     val blueRipple = rememberTeleVaultRipple(bounded = true)
     val tintColor by animateColorAsState(
-        targetValue = if (selected) colors.accent else colors.text.copy(alpha = 0.85f),
+        targetValue = if (selected) {
+            colors.activeNavColor
+        } else if (colors.isFlat) {
+            colors.mutedText
+        } else {
+            colors.text.copy(alpha = 0.85f)
+        },
         animationSpec = tween(
             durationMillis = if (animationsEnabled) TeleVaultMotion.BottomNavPillMs else 0,
             easing = TeleVaultMotion.DefaultEasing
@@ -1349,7 +1487,7 @@ private fun NeuBottomNavItem(
             modifier = Modifier
                 .size(wellSizeDp)
                 .then(
-                    if (selected) {
+                    if (selected && !colors.isFlat) {
                         Modifier.neuPressed(
                             shape = CircleShape,
                             fillColor = colors.surface,
@@ -1471,7 +1609,7 @@ fun NeuListRow(
                     DropdownMenu(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
-                        containerColor = colors.surface
+                        containerColor = colors.cardColor
                     ) {
                         menuActions.forEach { action ->
                             DropdownMenuItem(

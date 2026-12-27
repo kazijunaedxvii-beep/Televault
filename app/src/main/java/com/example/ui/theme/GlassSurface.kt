@@ -39,6 +39,7 @@ fun GlassSurface(
     val nestedInRaised = LocalInsideRaisedSurface.current
     val resolvedFill = when {
         fillColor != null && fillColor.alpha >= 0.85f -> fillColor.copy(alpha = 1f)
+        colors.isFlat -> if (nestedInRaised) colors.surfaceMuted else colors.cardColor
         nestedInRaised -> colors.background
         else -> colors.surface
     }

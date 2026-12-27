@@ -6,6 +6,13 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
+enum class SurfaceShadowStyle {
+    NEUMORPHIC,
+    SOFT,
+    SUBTLE,
+    NONE
+}
+
 @Immutable
 data class VaultGlassColors(
     val isDark: Boolean,
@@ -23,9 +30,17 @@ data class VaultGlassColors(
     val photosColor: Color,
     val viewerBlack: Color,
     val viewerContentLight: Color,
-    // Compatibility aliases so existing callers seamlessly map to Neumorphic tokens without hardcoded colors
-    val surfaceElevated: Color = surface,
-    val surfaceMuted: Color = if (isDark) Color(0xFF272D37) else Color(0xFFD5DCE7),
+    // Semantic flat/clean theme tokens (defaulted so Light Neumorphic remains identical)
+    val isFlat: Boolean = false,
+    val shadowStyle: SurfaceShadowStyle = SurfaceShadowStyle.NEUMORPHIC,
+    val cardColor: Color = surface,
+    val bottomNavColor: Color = surface,
+    val activeNavColor: Color = accent,
+    val toggleTrackColor: Color = accent.copy(alpha = if (isDark) 0.18f else 0.12f),
+    val borderSubtle: Color = Color.Transparent,
+    // Compatibility aliases so existing callers seamlessly map to active theme tokens
+    val surfaceElevated: Color = cardColor,
+    val surfaceMuted: Color = if (isDark) Color(0xFF282D38) else Color(0xFFD5DCE7),
     val accentDim: Color = accent,
     val accentFill: Color = accent.copy(alpha = if (isDark) 0.18f else 0.12f),
     val accentBorder: Color = Color.Transparent,
@@ -34,11 +49,11 @@ data class VaultGlassColors(
     val textPrimary: Color = text,
     val textSecondary: Color = mutedText,
     val textTertiary: Color = mutedText.copy(alpha = 0.80f),
-    val glassFill: Color = surface,
-    val glassFillStrong: Color = surface,
-    val glassFillFallback: Color = surface,
+    val glassFill: Color = cardColor,
+    val glassFillStrong: Color = cardColor,
+    val glassFillFallback: Color = cardColor,
     val glassBorder: Color = Color.Transparent,
-    val glassTopHighlight: Color = shadowLight,
+    val glassTopHighlight: Color = if (isFlat) Color.Transparent else shadowLight,
     val glassTopEdge: Color = Color.Transparent,
     val glassBottomEdge: Color = Color.Transparent,
     val tileBorder: Color = Color.Transparent,
@@ -46,20 +61,20 @@ data class VaultGlassColors(
     val circleSecondary: Color = shadowLight,
     val smokePrimary: Color = shadowDark,
     val smokeSecondary: Color = shadowLight,
-    val scrim60: Color = if (isDark) Color(0xCC12151A) else Color(0xB8C3CCD9),
+    val scrim60: Color = if (isDark) Color(0xCC0D0F14) else Color(0xB8C3CCD9),
     val successDot: Color = Color(0xFF2FA5A9),
     val shadowColor: Color = shadowDark,
     val errorTint: Color = if (isDark) Color(0xFFE86B6B) else Color(0xFFC93B3B),
     val errorContainer: Color = if (isDark) Color(0xFF2B1E22) else Color(0xFFF3DFE0),
-    val tileA: List<Color> = listOf(surface, surface),
-    val tileB: List<Color> = listOf(surface, surface),
-    val tileC: List<Color> = listOf(surface, surface)
+    val tileA: List<Color> = listOf(cardColor, cardColor),
+    val tileB: List<Color> = listOf(cardColor, cardColor),
+    val tileC: List<Color> = listOf(cardColor, cardColor)
 )
 
 typealias SmokyPalette = VaultGlassColors
 
 object NeumorphicColors {
-    // Light Mode
+    // Light Neumorphic (kept exact and unchanged)
     val LightBackground = Color(0xFFE6EAF2)
     val LightSurface = Color(0xFFECEFF5)
     val LightText = Color(0xFF14213D)
@@ -73,25 +88,56 @@ object NeumorphicColors {
     val LightDocsColor = Color(0xFFF5C400)
     val LightOthersColor = Color(0xFFF57C00)
 
-    // Dark Mode
-    val GraphiteBackground = Color(0xFF1B1F26)
-    val GraphiteSurface = Color(0xFF20252D)
-    val GraphiteText = Color(0xFFF1F4F8)
-    val GraphiteMutedText = Color(0xFFAEB9CA)
-    val GraphiteAccent = Color(0xFF4C95E6)
-    val GraphiteOnAccent = Color(0xFF14181F)
-    val GraphiteShadowDark = Color(0xFF12151A)
-    val GraphiteShadowLight = Color(0xFF272D37)
-    val GraphitePhotosColor = Color(0xFFC23B5A)
-    val GraphiteVideosColor = Color(0xFF4B8BF5)
-    val GraphiteDocsColor = Color(0xFFF7CE38)
-    val GraphiteOthersColor = Color(0xFFFB9638)
+    // Shared flat theme semantic accent & category colors
+    val FlatAccent = Color(0xFF4E95E7)
+    val FlatOnAccent = Color(0xFF0E141B)
+    val FlatPhotosColor = Color(0xFFBE3C5E)
+    val FlatVideosColor = Color(0xFF498CF5)
+    val FlatDocsColor = Color(0xFFF4D031)
+    val FlatOthersColor = Color(0xFFF59638)
+
+    // Pure Black (flat, no shadows)
+    val PureBlackBackground = Color(0xFF000000)
+    val PureBlackCard = Color(0xFF111214)
+    val PureBlackBottomNav = Color(0xFF141519)
+    val PureBlackText = Color(0xFFF2F3F7)
+    val PureBlackSecondaryText = Color(0xFFC9CCD4)
+    val PureBlackActiveNav = Color(0xFF6AA9F0)
+    val PureBlackToggleTrack = Color(0xFF2C4765)
+    val PureBlackMutedSurface = Color(0xFF1A1C21)
+    val PureBlackSubtleBorder = Color(0xFF2A2D34)
+
+    // Soft Light (flat, soft drop shadows)
+    val SoftLightBackground = Color(0xFFEEF1F6)
+    val SoftLightCard = Color(0xFFFFFFFF)
+    val SoftLightBottomNav = Color(0xFFFFFFFF)
+    val SoftLightText = Color(0xFF1A1C20)
+    val SoftLightSecondaryText = Color(0xFF44474F)
+    val SoftLightActiveNav = Color(0xFF1565C0)
+    val SoftLightToggleTrack = Color(0xFFBCD6F7)
+    val SoftLightMutedSurface = Color(0xFFE3E7EE)
+    val SoftLightShadow = Color(0x1C1A1C20)
+
+    // Midnight Dim (flat, subtle drop shadows)
+    val MidnightDimBackground = Color(0xFF1C1F26)
+    val MidnightDimCard = Color(0xFF21252E)
+    val MidnightDimBottomNav = Color(0xFF252934)
+    val MidnightDimText = Color(0xFFF2F3F7)
+    val MidnightDimSecondaryText = Color(0xFFC9CCD4)
+    val MidnightDimActiveNav = Color(0xFF6AA9F0)
+    val MidnightDimToggleTrack = Color(0xFF2C4765)
+    val MidnightDimMutedSurface = Color(0xFF2B303C)
+    val MidnightDimShadow = Color(0x3D090B0F)
+
+    // PEACE avatar fixed brand colors for the flat themes
+    val PeaceAvatarBackground = Color(0xFF000000)
+    val PeaceAvatarText = FlatOthersColor
 
     val ViewerFullScreenBlack = Color(0xFF000000)
 }
 
 /**
- * Compatibility overlay tokens aligned to unified Light and Dark neumorphic palettes.
+ * Compatibility overlay tokens aligned to Light Neumorphic and Midnight Dim palettes.
  */
 object LiquidGlassColors {
     val DayBackground = NeumorphicColors.LightBackground
@@ -103,13 +149,13 @@ object LiquidGlassColors {
     val DayGlassFillFallback = NeumorphicColors.LightSurface
     val DayGlassBorder = Color.Transparent
 
-    val NightBackground = NeumorphicColors.GraphiteBackground
-    val NightSurface = NeumorphicColors.GraphiteSurface
-    val NightTextPrimary = NeumorphicColors.GraphiteText
-    val NightTextSecondary = NeumorphicColors.GraphiteMutedText
-    val NightAccent = NeumorphicColors.GraphiteAccent
-    val NightGlassFill = NeumorphicColors.GraphiteSurface
-    val NightGlassFillFallback = NeumorphicColors.GraphiteSurface
+    val NightBackground = NeumorphicColors.MidnightDimBackground
+    val NightSurface = NeumorphicColors.MidnightDimCard
+    val NightTextPrimary = NeumorphicColors.MidnightDimText
+    val NightTextSecondary = NeumorphicColors.MidnightDimSecondaryText
+    val NightAccent = NeumorphicColors.FlatAccent
+    val NightGlassFill = NeumorphicColors.MidnightDimCard
+    val NightGlassFillFallback = NeumorphicColors.MidnightDimCard
     val NightGlassBorder = Color.Transparent
 }
 
@@ -128,25 +174,93 @@ val DayVaultPalette = VaultGlassColors(
     othersColor = NeumorphicColors.LightOthersColor,
     photosColor = NeumorphicColors.LightPhotosColor,
     viewerBlack = NeumorphicColors.ViewerFullScreenBlack,
-    viewerContentLight = NeumorphicColors.LightOnAccent
+    viewerContentLight = NeumorphicColors.LightOnAccent,
+    isFlat = false,
+    shadowStyle = SurfaceShadowStyle.NEUMORPHIC,
+    cardColor = NeumorphicColors.LightSurface,
+    bottomNavColor = NeumorphicColors.LightSurface,
+    activeNavColor = NeumorphicColors.LightAccent,
+    toggleTrackColor = NeumorphicColors.LightAccent.copy(alpha = 0.22f)
 )
 
-val NightVaultPalette = VaultGlassColors(
-    isDark = true,
-    background = NeumorphicColors.GraphiteBackground,
-    surface = NeumorphicColors.GraphiteSurface,
-    text = NeumorphicColors.GraphiteText,
-    mutedText = NeumorphicColors.GraphiteMutedText,
-    accent = NeumorphicColors.GraphiteAccent,
-    onAccent = NeumorphicColors.GraphiteOnAccent,
-    shadowDark = NeumorphicColors.GraphiteShadowDark,
-    shadowLight = NeumorphicColors.GraphiteShadowLight,
-    videosColor = NeumorphicColors.GraphiteVideosColor,
-    docsColor = NeumorphicColors.GraphiteDocsColor,
-    othersColor = NeumorphicColors.GraphiteOthersColor,
-    photosColor = NeumorphicColors.GraphitePhotosColor,
+val SoftLightVaultPalette = VaultGlassColors(
+    isDark = false,
+    background = NeumorphicColors.SoftLightBackground,
+    surface = NeumorphicColors.SoftLightCard,
+    text = NeumorphicColors.SoftLightText,
+    mutedText = NeumorphicColors.SoftLightSecondaryText,
+    accent = NeumorphicColors.FlatAccent,
+    onAccent = NeumorphicColors.FlatOnAccent,
+    shadowDark = NeumorphicColors.SoftLightShadow,
+    shadowLight = Color.Transparent,
+    videosColor = NeumorphicColors.FlatVideosColor,
+    docsColor = NeumorphicColors.FlatDocsColor,
+    othersColor = NeumorphicColors.FlatOthersColor,
+    photosColor = NeumorphicColors.FlatPhotosColor,
     viewerBlack = NeumorphicColors.ViewerFullScreenBlack,
-    viewerContentLight = NeumorphicColors.GraphiteText
+    viewerContentLight = Color(0xFFFFFFFF),
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.SOFT,
+    cardColor = NeumorphicColors.SoftLightCard,
+    bottomNavColor = NeumorphicColors.SoftLightBottomNav,
+    activeNavColor = NeumorphicColors.SoftLightActiveNav,
+    toggleTrackColor = NeumorphicColors.SoftLightToggleTrack,
+    borderSubtle = Color.Transparent,
+    surfaceMuted = NeumorphicColors.SoftLightMutedSurface
+)
+
+val MidnightDimVaultPalette = VaultGlassColors(
+    isDark = true,
+    background = NeumorphicColors.MidnightDimBackground,
+    surface = NeumorphicColors.MidnightDimCard,
+    text = NeumorphicColors.MidnightDimText,
+    mutedText = NeumorphicColors.MidnightDimSecondaryText,
+    accent = NeumorphicColors.FlatAccent,
+    onAccent = NeumorphicColors.FlatOnAccent,
+    shadowDark = NeumorphicColors.MidnightDimShadow,
+    shadowLight = Color.Transparent,
+    videosColor = NeumorphicColors.FlatVideosColor,
+    docsColor = NeumorphicColors.FlatDocsColor,
+    othersColor = NeumorphicColors.FlatOthersColor,
+    photosColor = NeumorphicColors.FlatPhotosColor,
+    viewerBlack = NeumorphicColors.ViewerFullScreenBlack,
+    viewerContentLight = NeumorphicColors.MidnightDimText,
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.SUBTLE,
+    cardColor = NeumorphicColors.MidnightDimCard,
+    bottomNavColor = NeumorphicColors.MidnightDimBottomNav,
+    activeNavColor = NeumorphicColors.MidnightDimActiveNav,
+    toggleTrackColor = NeumorphicColors.MidnightDimToggleTrack,
+    borderSubtle = Color.Transparent,
+    surfaceMuted = NeumorphicColors.MidnightDimMutedSurface,
+    scrim60 = Color(0xCC0D1016)
+)
+
+val PureBlackVaultPalette = VaultGlassColors(
+    isDark = true,
+    background = NeumorphicColors.PureBlackBackground,
+    surface = NeumorphicColors.PureBlackCard,
+    text = NeumorphicColors.PureBlackText,
+    mutedText = NeumorphicColors.PureBlackSecondaryText,
+    accent = NeumorphicColors.FlatAccent,
+    onAccent = NeumorphicColors.FlatOnAccent,
+    shadowDark = Color.Transparent,
+    shadowLight = Color.Transparent,
+    videosColor = NeumorphicColors.FlatVideosColor,
+    docsColor = NeumorphicColors.FlatDocsColor,
+    othersColor = NeumorphicColors.FlatOthersColor,
+    photosColor = NeumorphicColors.FlatPhotosColor,
+    viewerBlack = NeumorphicColors.ViewerFullScreenBlack,
+    viewerContentLight = NeumorphicColors.PureBlackText,
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.NONE,
+    cardColor = NeumorphicColors.PureBlackCard,
+    bottomNavColor = NeumorphicColors.PureBlackBottomNav,
+    activeNavColor = NeumorphicColors.PureBlackActiveNav,
+    toggleTrackColor = NeumorphicColors.PureBlackToggleTrack,
+    borderSubtle = NeumorphicColors.PureBlackSubtleBorder,
+    surfaceMuted = NeumorphicColors.PureBlackMutedSurface,
+    scrim60 = Color(0xCC000000)
 )
 
 val DayMaterialColorScheme = lightColorScheme(
@@ -181,36 +295,100 @@ val DayMaterialColorScheme = lightColorScheme(
     onErrorContainer = DayVaultPalette.errorTint
 )
 
-val NightMaterialColorScheme = darkColorScheme(
-    primary = NeumorphicColors.GraphiteAccent,
-    onPrimary = NeumorphicColors.GraphiteOnAccent,
-    primaryContainer = NeumorphicColors.GraphiteAccent.copy(alpha = 0.18f),
-    onPrimaryContainer = NeumorphicColors.GraphiteAccent,
-    secondary = NeumorphicColors.GraphiteVideosColor,
-    onSecondary = NeumorphicColors.GraphiteOnAccent,
-    secondaryContainer = NeumorphicColors.GraphiteSurface,
-    onSecondaryContainer = NeumorphicColors.GraphiteText,
-    tertiary = NeumorphicColors.GraphiteDocsColor,
-    onTertiary = NeumorphicColors.GraphiteOnAccent,
-    tertiaryContainer = NeumorphicColors.GraphiteSurface,
-    onTertiaryContainer = NeumorphicColors.GraphiteText,
-    background = NeumorphicColors.GraphiteBackground,
-    onBackground = NeumorphicColors.GraphiteText,
-    surface = NeumorphicColors.GraphiteSurface,
-    onSurface = NeumorphicColors.GraphiteText,
-    surfaceVariant = Color(0xFF272D37),
-    onSurfaceVariant = NeumorphicColors.GraphiteMutedText,
-    surfaceContainerLowest = NeumorphicColors.GraphiteBackground,
-    surfaceContainerLow = NeumorphicColors.GraphiteSurface,
-    surfaceContainer = NeumorphicColors.GraphiteSurface,
-    surfaceContainerHigh = NeumorphicColors.GraphiteSurface,
-    surfaceContainerHighest = Color(0xFF272D37),
+val SoftLightMaterialColorScheme = lightColorScheme(
+    primary = NeumorphicColors.FlatAccent,
+    onPrimary = NeumorphicColors.FlatOnAccent,
+    primaryContainer = NeumorphicColors.SoftLightToggleTrack,
+    onPrimaryContainer = NeumorphicColors.SoftLightActiveNav,
+    secondary = NeumorphicColors.FlatVideosColor,
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = NeumorphicColors.SoftLightCard,
+    onSecondaryContainer = NeumorphicColors.SoftLightText,
+    tertiary = NeumorphicColors.FlatDocsColor,
+    onTertiary = NeumorphicColors.SoftLightText,
+    tertiaryContainer = NeumorphicColors.SoftLightCard,
+    onTertiaryContainer = NeumorphicColors.SoftLightText,
+    background = NeumorphicColors.SoftLightBackground,
+    onBackground = NeumorphicColors.SoftLightText,
+    surface = NeumorphicColors.SoftLightCard,
+    onSurface = NeumorphicColors.SoftLightText,
+    surfaceVariant = NeumorphicColors.SoftLightMutedSurface,
+    onSurfaceVariant = NeumorphicColors.SoftLightSecondaryText,
+    surfaceContainerLowest = NeumorphicColors.SoftLightBackground,
+    surfaceContainerLow = NeumorphicColors.SoftLightCard,
+    surfaceContainer = NeumorphicColors.SoftLightCard,
+    surfaceContainerHigh = NeumorphicColors.SoftLightBottomNav,
+    surfaceContainerHighest = NeumorphicColors.SoftLightMutedSurface,
     outline = Color.Transparent,
-    outlineVariant = Color.Transparent,
-    error = NightVaultPalette.errorTint,
-    onError = NightVaultPalette.onAccent,
-    errorContainer = NightVaultPalette.errorContainer,
-    onErrorContainer = NightVaultPalette.errorTint
+    outlineVariant = Color(0xFFE0E5EE),
+    error = SoftLightVaultPalette.errorTint,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = SoftLightVaultPalette.errorContainer,
+    onErrorContainer = SoftLightVaultPalette.errorTint
+)
+
+val MidnightDimMaterialColorScheme = darkColorScheme(
+    primary = NeumorphicColors.FlatAccent,
+    onPrimary = NeumorphicColors.FlatOnAccent,
+    primaryContainer = NeumorphicColors.MidnightDimToggleTrack,
+    onPrimaryContainer = NeumorphicColors.MidnightDimActiveNav,
+    secondary = NeumorphicColors.FlatVideosColor,
+    onSecondary = NeumorphicColors.FlatOnAccent,
+    secondaryContainer = NeumorphicColors.MidnightDimCard,
+    onSecondaryContainer = NeumorphicColors.MidnightDimText,
+    tertiary = NeumorphicColors.FlatDocsColor,
+    onTertiary = NeumorphicColors.FlatOnAccent,
+    tertiaryContainer = NeumorphicColors.MidnightDimCard,
+    onTertiaryContainer = NeumorphicColors.MidnightDimText,
+    background = NeumorphicColors.MidnightDimBackground,
+    onBackground = NeumorphicColors.MidnightDimText,
+    surface = NeumorphicColors.MidnightDimCard,
+    onSurface = NeumorphicColors.MidnightDimText,
+    surfaceVariant = NeumorphicColors.MidnightDimMutedSurface,
+    onSurfaceVariant = NeumorphicColors.MidnightDimSecondaryText,
+    surfaceContainerLowest = NeumorphicColors.MidnightDimBackground,
+    surfaceContainerLow = NeumorphicColors.MidnightDimCard,
+    surfaceContainer = NeumorphicColors.MidnightDimCard,
+    surfaceContainerHigh = NeumorphicColors.MidnightDimBottomNav,
+    surfaceContainerHighest = NeumorphicColors.MidnightDimMutedSurface,
+    outline = Color.Transparent,
+    outlineVariant = Color(0xFF2D3340),
+    error = MidnightDimVaultPalette.errorTint,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = MidnightDimVaultPalette.errorContainer,
+    onErrorContainer = MidnightDimVaultPalette.errorTint
+)
+
+val PureBlackMaterialColorScheme = darkColorScheme(
+    primary = NeumorphicColors.FlatAccent,
+    onPrimary = NeumorphicColors.FlatOnAccent,
+    primaryContainer = NeumorphicColors.PureBlackToggleTrack,
+    onPrimaryContainer = NeumorphicColors.PureBlackActiveNav,
+    secondary = NeumorphicColors.FlatVideosColor,
+    onSecondary = NeumorphicColors.FlatOnAccent,
+    secondaryContainer = NeumorphicColors.PureBlackCard,
+    onSecondaryContainer = NeumorphicColors.PureBlackText,
+    tertiary = NeumorphicColors.FlatDocsColor,
+    onTertiary = NeumorphicColors.FlatOnAccent,
+    tertiaryContainer = NeumorphicColors.PureBlackCard,
+    onTertiaryContainer = NeumorphicColors.PureBlackText,
+    background = NeumorphicColors.PureBlackBackground,
+    onBackground = NeumorphicColors.PureBlackText,
+    surface = NeumorphicColors.PureBlackCard,
+    onSurface = NeumorphicColors.PureBlackText,
+    surfaceVariant = NeumorphicColors.PureBlackMutedSurface,
+    onSurfaceVariant = NeumorphicColors.PureBlackSecondaryText,
+    surfaceContainerLowest = NeumorphicColors.PureBlackBackground,
+    surfaceContainerLow = NeumorphicColors.PureBlackCard,
+    surfaceContainer = NeumorphicColors.PureBlackCard,
+    surfaceContainerHigh = NeumorphicColors.PureBlackBottomNav,
+    surfaceContainerHighest = NeumorphicColors.PureBlackMutedSurface,
+    outline = Color.Transparent,
+    outlineVariant = NeumorphicColors.PureBlackSubtleBorder,
+    error = PureBlackVaultPalette.errorTint,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = PureBlackVaultPalette.errorContainer,
+    onErrorContainer = PureBlackVaultPalette.errorTint
 )
 
 val LocalVaultColors = staticCompositionLocalOf { DayVaultPalette }

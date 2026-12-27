@@ -89,6 +89,9 @@ import com.example.database.TransferDirection
 import com.example.database.TransferRecordEntity
 import com.example.database.TransferStatus
 import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.SurfaceShadowStyle
+import com.example.ui.theme.TeleVaultTheme
+import com.example.ui.theme.VaultGlassColors
 import com.example.ui.theme.neuPressed
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -97,18 +100,18 @@ import kotlin.math.roundToInt
  * Exact colors and shadow specs matching the TeleVault Transfers mockups.
  */
 object TransfersPalette {
-    // Dark theme
-    val DarkBackground = Color(0xFF1E2127)
-    val DarkText = Color(0xFFECEFF5)
-    val DarkSecondary = Color(0xFFA3ABBB)
-    val DarkAccent = Color(0xFF7AAEFF)
+    // Midnight Dim dark tokens (replaces removed Dark Neumorphic)
+    val DarkBackground = Color(0xFF1C1F26)
+    val DarkText = Color(0xFFF2F3F7)
+    val DarkSecondary = Color(0xFFC9CCD4)
+    val DarkAccent = Color(0xFF4E95E7)
     val DarkError = Color(0xFFFF8A80)
-    val DarkShadowDark = Color(0xFF14161A)
-    val DarkShadowLight = Color(0xFF252930)
-    val DarkTrack = Color(0xFF15181D)
+    val DarkShadowDark = Color(0x3D090B0F)
+    val DarkShadowLight = Color.Transparent
+    val DarkTrack = Color(0xFF2B303C)
     val DarkPausedProgress = Color(0xFF6B7382)
 
-    // Light theme
+    // Light Neumorphic theme (kept unchanged)
     val LightBackground = Color(0xFFE6EAF2)
     val LightText = Color(0xFF14213D)
     val LightSecondary = Color(0xFF475571)
@@ -124,6 +127,7 @@ object TransfersPalette {
 private data class ResolvedTransfersTheme(
     val isDark: Boolean,
     val background: Color,
+    val cardColor: Color,
     val text: Color,
     val secondary: Color,
     val accent: Color,
@@ -135,44 +139,53 @@ private data class ResolvedTransfersTheme(
     val darkOffset: Dp,
     val darkBlur: Dp,
     val lightOffset: Dp,
-    val lightBlur: Dp
+    val lightBlur: Dp,
+    val isFlat: Boolean,
+    val shadowStyle: SurfaceShadowStyle
 )
 
-private fun transfersTheme(isDark: Boolean): ResolvedTransfersTheme = if (isDark) {
-    ResolvedTransfersTheme(
-        isDark = true,
-        background = TransfersPalette.DarkBackground,
-        text = TransfersPalette.DarkText,
-        secondary = TransfersPalette.DarkSecondary,
-        accent = TransfersPalette.DarkAccent,
-        error = TransfersPalette.DarkError,
-        shadowDark = TransfersPalette.DarkShadowDark,
-        shadowLight = TransfersPalette.DarkShadowLight,
-        track = TransfersPalette.DarkTrack,
-        pausedProgress = TransfersPalette.DarkPausedProgress,
-        darkOffset = 4.dp,
-        darkBlur = 10.dp,
-        lightOffset = 2.dp,
-        lightBlur = 6.dp
-    )
-} else {
-    ResolvedTransfersTheme(
-        isDark = false,
-        background = TransfersPalette.LightBackground,
-        text = TransfersPalette.LightText,
-        secondary = TransfersPalette.LightSecondary,
-        accent = TransfersPalette.LightAccent,
-        error = TransfersPalette.LightError,
-        shadowDark = TransfersPalette.LightShadowDark,
-        shadowLight = TransfersPalette.LightShadowLight,
-        track = TransfersPalette.LightTrack,
-        pausedProgress = TransfersPalette.LightPausedProgress,
-        darkOffset = 5.dp,
-        darkBlur = 12.dp,
-        lightOffset = 5.dp,
-        lightBlur = 12.dp
-    )
-}
+private fun transfersThemeFromPalette(colors: VaultGlassColors): ResolvedTransfersTheme =
+    if (!colors.isFlat) {
+        ResolvedTransfersTheme(
+            isDark = false,
+            background = TransfersPalette.LightBackground,
+            cardColor = TransfersPalette.LightBackground,
+            text = TransfersPalette.LightText,
+            secondary = TransfersPalette.LightSecondary,
+            accent = TransfersPalette.LightAccent,
+            error = TransfersPalette.LightError,
+            shadowDark = TransfersPalette.LightShadowDark,
+            shadowLight = TransfersPalette.LightShadowLight,
+            track = TransfersPalette.LightTrack,
+            pausedProgress = TransfersPalette.LightPausedProgress,
+            darkOffset = 5.dp,
+            darkBlur = 12.dp,
+            lightOffset = 5.dp,
+            lightBlur = 12.dp,
+            isFlat = false,
+            shadowStyle = SurfaceShadowStyle.NEUMORPHIC
+        )
+    } else {
+        ResolvedTransfersTheme(
+            isDark = colors.isDark,
+            background = colors.background,
+            cardColor = colors.cardColor,
+            text = colors.text,
+            secondary = colors.mutedText,
+            accent = colors.accent,
+            error = colors.errorTint,
+            shadowDark = colors.shadowDark,
+            shadowLight = Color.Transparent,
+            track = colors.surfaceMuted,
+            pausedProgress = colors.mutedText.copy(alpha = 0.65f),
+            darkOffset = if (colors.shadowStyle == SurfaceShadowStyle.SOFT) 3.dp else 2.dp,
+            darkBlur = if (colors.shadowStyle == SurfaceShadowStyle.SOFT) 10.dp else 8.dp,
+            lightOffset = 0.dp,
+            lightBlur = 0.dp,
+            isFlat = true,
+            shadowStyle = colors.shadowStyle
+        )
+    }
 
 enum class TransfersTab(val label: String) {
     ALL("All"),
@@ -517,33 +530,68 @@ private fun Modifier.transferNeuRaised(
 ): Modifier = this.drawWithCache {
     val outline = shape.createOutline(size, layoutDirection, this)
     val path = androidx.compose.ui.graphics.Path().apply { addOutline(outline) }.asAndroidPath()
-    val darkOffsetPx = theme.darkOffset.toPx()
-    val darkBlurPx = theme.darkBlur.toPx().coerceAtLeast(0.5f)
-    val lightOffsetPx = theme.lightOffset.toPx()
-    val lightBlurPx = theme.lightBlur.toPx().coerceAtLeast(0.5f)
-
-    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = theme.shadowDark.toArgb()
-        style = AndroidPaint.Style.FILL
-        maskFilter = BlurMaskFilter(darkBlurPx, BlurMaskFilter.Blur.NORMAL)
-    }
-    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = theme.shadowLight.toArgb()
-        style = AndroidPaint.Style.FILL
-        maskFilter = BlurMaskFilter(lightBlurPx, BlurMaskFilter.Blur.NORMAL)
-    }
     val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = theme.background.toArgb()
+        color = theme.cardColor.toArgb()
         style = AndroidPaint.Style.FILL
     }
-    val darkPath = AndroidPath(path).apply { offset(darkOffsetPx, darkOffsetPx) }
-    val lightPath = AndroidPath(path).apply { offset(-lightOffsetPx, -lightOffsetPx) }
+    val darkPaint: AndroidPaint?
+    val lightPaint: AndroidPaint?
+    val darkPath: AndroidPath?
+    val lightPath: AndroidPath?
+
+    when (theme.shadowStyle) {
+        SurfaceShadowStyle.NEUMORPHIC -> {
+            val darkOffsetPx = theme.darkOffset.toPx()
+            val darkBlurPx = theme.darkBlur.toPx().coerceAtLeast(0.5f)
+            val lightOffsetPx = theme.lightOffset.toPx()
+            val lightBlurPx = theme.lightBlur.toPx().coerceAtLeast(0.5f)
+            darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                color = theme.shadowDark.toArgb()
+                style = AndroidPaint.Style.FILL
+                maskFilter = BlurMaskFilter(darkBlurPx, BlurMaskFilter.Blur.NORMAL)
+            }
+            lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                color = theme.shadowLight.toArgb()
+                style = AndroidPaint.Style.FILL
+                maskFilter = BlurMaskFilter(lightBlurPx, BlurMaskFilter.Blur.NORMAL)
+            }
+            darkPath = AndroidPath(path).apply { offset(darkOffsetPx, darkOffsetPx) }
+            lightPath = AndroidPath(path).apply { offset(-lightOffsetPx, -lightOffsetPx) }
+        }
+        SurfaceShadowStyle.SOFT, SurfaceShadowStyle.SUBTLE -> {
+            if (theme.shadowDark.alpha > 0f) {
+                val dropY = theme.darkOffset.toPx()
+                val dropBlur = theme.darkBlur.toPx().coerceAtLeast(0.5f)
+                darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = theme.shadowDark.toArgb()
+                    style = AndroidPaint.Style.FILL
+                    maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
+                }
+                darkPath = AndroidPath(path).apply { offset(0f, dropY) }
+            } else {
+                darkPaint = null
+                darkPath = null
+            }
+            lightPaint = null
+            lightPath = null
+        }
+        SurfaceShadowStyle.NONE -> {
+            darkPaint = null
+            lightPaint = null
+            darkPath = null
+            lightPath = null
+        }
+    }
 
     onDrawWithContent {
         drawIntoCanvas { canvas ->
             val nc = canvas.nativeCanvas
-            nc.drawPath(lightPath, lightPaint)
-            nc.drawPath(darkPath, darkPaint)
+            if (lightPath != null && lightPaint != null) {
+                nc.drawPath(lightPath, lightPaint)
+            }
+            if (darkPath != null && darkPaint != null) {
+                nc.drawPath(darkPath, darkPaint)
+            }
             nc.drawPath(path, fillPaint)
         }
         drawContent()
@@ -566,7 +614,8 @@ fun TransfersQueueScreen(
     onRedownloadSelected: (List<String>) -> Unit = {},
     onClearCompleted: () -> Unit = {}
 ) {
-    val theme = remember(isDarkTheme) { transfersTheme(isDarkTheme) }
+    val palette = TeleVaultTheme.colors
+    val theme = remember(palette) { transfersThemeFromPalette(palette) }
     var selectedTab by rememberSaveable { mutableStateOf(TransfersTab.ALL) }
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }

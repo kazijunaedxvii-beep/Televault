@@ -54,10 +54,10 @@ class TeleVaultViewerAndPlayerTest {
 
     @Test
     fun themeTokens_matchDayAndNightSpecification() {
-        assertEquals(Color(0xFF1B1F26), TeleVaultTheme.Night.Canvas)
-        assertEquals(Color(0xFFF1F4F8), TeleVaultTheme.Night.Content)
-        assertEquals(Color(0xFF4C95E6), TeleVaultTheme.Night.Accent)
-        assertEquals(Color(0xFF20252D), TeleVaultTheme.Night.GlassFill)
+        assertEquals(Color(0xFF1C1F26), TeleVaultTheme.Night.Canvas)
+        assertEquals(Color(0xFFF2F3F7), TeleVaultTheme.Night.Content)
+        assertEquals(Color(0xFF4E95E7), TeleVaultTheme.Night.Accent)
+        assertEquals(Color(0xFF21252E), TeleVaultTheme.Night.GlassFill)
         assertEquals(Color.Transparent, TeleVaultTheme.Night.GlassBorder)
 
         assertEquals(Color(0xFFE6EAF2), TeleVaultTheme.Day.Canvas)

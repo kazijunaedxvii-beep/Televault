@@ -3102,6 +3102,10 @@ class VaultViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setThemePreference(pref) }
     }
 
+    fun migrateLegacyThemeIfNeeded() {
+        viewModelScope.launch { settingsRepository.migrateLegacyThemeIfNeeded() }
+    }
+
     fun setDynamicColor(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setDynamicColor(enabled) }
     }

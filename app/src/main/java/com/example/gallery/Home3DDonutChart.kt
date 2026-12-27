@@ -370,28 +370,47 @@ fun HomeNeumorphicPieChart(
     ) {
         Spacer(modifier = Modifier.height(4.dp))
 
-        // 212dp raised outer neumorphic ring matching Main@2x.png
+        // 212dp outer ring container (neumorphic in Light Neu, clean flat ring in flat themes)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(212.dp)
-                .neuRaised(
-                    shape = CircleShape,
-                    fillColor = colors.surface,
-                    shadowOffset = TeleVaultTheme.Shadows.PieOuterOffset,
-                    blurRadius = TeleVaultTheme.Shadows.PieOuterBlur
+                .then(
+                    if (colors.isFlat) {
+                        Modifier.neuRaised(
+                            shape = CircleShape,
+                            fillColor = colors.cardColor,
+                            shadowOffset = TeleVaultTheme.Shadows.PieOuterOffset,
+                            blurRadius = TeleVaultTheme.Shadows.PieOuterBlur
+                        )
+                    } else {
+                        Modifier.neuRaised(
+                            shape = CircleShape,
+                            fillColor = colors.surface,
+                            shadowOffset = TeleVaultTheme.Shadows.PieOuterOffset,
+                            blurRadius = TeleVaultTheme.Shadows.PieOuterBlur
+                        )
+                    }
                 )
         ) {
-            // Pressed-in annular track
+            // Annular track (pressed-in in Light Neu, clean flat background in flat themes)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(196.dp)
-                    .neuPressed(
-                        shape = CircleShape,
-                        fillColor = colors.surface,
-                        shadowOffset = TeleVaultTheme.Shadows.PieTrackOffset,
-                        blurRadius = TeleVaultTheme.Shadows.PieTrackBlur
+                    .then(
+                        if (colors.isFlat) {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(colors.background)
+                        } else {
+                            Modifier.neuPressed(
+                                shape = CircleShape,
+                                fillColor = colors.surface,
+                                shadowOffset = TeleVaultTheme.Shadows.PieTrackOffset,
+                                blurRadius = TeleVaultTheme.Shadows.PieTrackBlur
+                            )
+                        }
                     )
             ) {
                 // Reusable Canvas drawing objects cached across frames to prevent GC jank
@@ -509,7 +528,9 @@ fun HomeNeumorphicPieChart(
                             val baseColor = segmentColors[category] ?: colors.accent
                             drawScratch.fillPaint.color = baseColor.toArgb()
                             nc.drawPath(drawScratch.segPath, drawScratch.fillPaint)
-                            nc.drawPath(drawScratch.segPath, drawScratch.depthPaint)
+                            if (!colors.isFlat) {
+                                nc.drawPath(drawScratch.segPath, drawScratch.depthPaint)
+                            }
 
                             cursorDeg += sweep + gapDeg
                         }
@@ -521,17 +542,25 @@ fun HomeNeumorphicPieChart(
                 }
             }
 
-            // Raised 126dp center circle showing total size and file count
+            // 126dp center circle showing total size and file count
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .size(126.dp)
-                    .neuRaised(
-                        shape = CircleShape,
-                        fillColor = colors.surface,
-                        shadowOffset = TeleVaultTheme.Shadows.PieCentreOffset,
-                        blurRadius = TeleVaultTheme.Shadows.PieCentreBlur
+                    .then(
+                        if (colors.isFlat) {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(colors.background)
+                        } else {
+                            Modifier.neuRaised(
+                                shape = CircleShape,
+                                fillColor = colors.surface,
+                                shadowOffset = TeleVaultTheme.Shadows.PieCentreOffset,
+                                blurRadius = TeleVaultTheme.Shadows.PieCentreBlur
+                            )
+                        }
                     )
                     .padding(horizontal = 10.dp)
             ) {
@@ -660,7 +689,7 @@ private fun HomeLegendItem(
             .heightIn(min = 56.dp)
             .neuRaised(
                 shape = pillShape,
-                fillColor = colors.surface,
+                fillColor = if (colors.isFlat) colors.cardColor else colors.surface,
                 shadowOffset = TeleVaultTheme.Shadows.RaisedOffset,
                 blurRadius = TeleVaultTheme.Shadows.RaisedBlur
             )

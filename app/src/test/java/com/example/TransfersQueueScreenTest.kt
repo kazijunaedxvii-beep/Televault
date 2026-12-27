@@ -135,13 +135,13 @@ class TransfersQueueScreenTest {
 
     @Test
     fun paletteTokens_matchExactDarkAndLightSpecs() {
-        assertEquals(Color(0xFF1E2127), TransfersPalette.DarkBackground)
-        assertEquals(Color(0xFFECEFF5), TransfersPalette.DarkText)
-        assertEquals(Color(0xFFA3ABBB), TransfersPalette.DarkSecondary)
-        assertEquals(Color(0xFF7AAEFF), TransfersPalette.DarkAccent)
+        assertEquals(Color(0xFF1C1F26), TransfersPalette.DarkBackground)
+        assertEquals(Color(0xFFF2F3F7), TransfersPalette.DarkText)
+        assertEquals(Color(0xFFC9CCD4), TransfersPalette.DarkSecondary)
+        assertEquals(Color(0xFF4E95E7), TransfersPalette.DarkAccent)
         assertEquals(Color(0xFFFF8A80), TransfersPalette.DarkError)
-        assertEquals(Color(0xFF14161A), TransfersPalette.DarkShadowDark)
-        assertEquals(Color(0xFF252930), TransfersPalette.DarkShadowLight)
+        assertEquals(Color(0x3D090B0F), TransfersPalette.DarkShadowDark)
+        assertEquals(Color.Transparent, TransfersPalette.DarkShadowLight)
 
         assertEquals(Color(0xFFE6EAF2), TransfersPalette.LightBackground)
         assertEquals(Color(0xFF14213D), TransfersPalette.LightText)
@@ -256,7 +256,7 @@ class TransfersQueueScreenTest {
     fun threeBarMenu_showsTransfersAboveStarredAndNowhereElseOnHome() {
         var openedTransfers = 0
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.DARK) {
+            TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
                 HomeScreen(
                     allFiles = emptyList(),
                     folders = emptyList(),

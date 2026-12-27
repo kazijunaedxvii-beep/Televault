@@ -76,7 +76,7 @@ class MusicPlayerRedesignTest {
     )
 
     @Test
-    fun exactLightAndGraphiteDarkPalettes_matchMockups() {
+    fun exactLightAndMidnightDimPalettes_matchMockups() {
         assertEquals(Color(0xFFE6E9EF), MusicPlayerPalette.LightBackground)
         assertEquals(Color(0xFF2B303B), MusicPlayerPalette.LightText)
         assertEquals(Color(0xFF545B69), MusicPlayerPalette.LightSecondary)
@@ -84,12 +84,12 @@ class MusicPlayerRedesignTest {
         assertEquals(Color(0xFFC3C8D2), MusicPlayerPalette.LightShadowDark)
         assertEquals(Color(0xFFFFFFFF), MusicPlayerPalette.LightShadowLight)
 
-        assertEquals(Color(0xFF242629), MusicPlayerPalette.DarkBackground)
-        assertEquals(Color(0xFFECEEF2), MusicPlayerPalette.DarkText)
-        assertEquals(Color(0xFFA6ACB7), MusicPlayerPalette.DarkSecondary)
-        assertEquals(Color(0xFF8AB4F8), MusicPlayerPalette.DarkAccent)
-        assertEquals(Color(0xFF17181A), MusicPlayerPalette.DarkShadowDark)
-        assertEquals(Color(0xFF2E3135), MusicPlayerPalette.DarkShadowLight)
+        assertEquals(Color(0xFF1C1F26), MusicPlayerPalette.DarkBackground)
+        assertEquals(Color(0xFFF2F3F7), MusicPlayerPalette.DarkText)
+        assertEquals(Color(0xFFC9CCD4), MusicPlayerPalette.DarkSecondary)
+        assertEquals(Color(0xFF4E95E7), MusicPlayerPalette.DarkAccent)
+        assertEquals(Color(0x3D090B0F), MusicPlayerPalette.DarkShadowDark)
+        assertEquals(Color.Transparent, MusicPlayerPalette.DarkShadowLight)
         assertNotEquals(Color.White, MusicPlayerPalette.DarkShadowLight)
         assertEquals(Color.Transparent, MusicPlayerPalette.DarkVaultColors.glassBorder)
         assertEquals(Color.Transparent, MusicPlayerPalette.DarkVaultColors.glassTopHighlight)

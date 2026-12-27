@@ -57,20 +57,10 @@ data class NeumorphColors(
     val button: Color,
     val buttonText: Color = Color(0xFFFFFFFF),
     val error: Color = Color(0xFFC93B3B),
-    val surface: Color = bg
-)
-
-val DarkNeumorphColors = NeumorphColors(
-    bg = NeumorphicColors.GraphiteBackground,
-    surface = NeumorphicColors.GraphiteSurface,
-    text = NeumorphicColors.GraphiteText,
-    muted = NeumorphicColors.GraphiteMutedText,
-    shadowLight = NeumorphicColors.GraphiteShadowLight,
-    shadowDark = NeumorphicColors.GraphiteShadowDark,
-    accent = NeumorphicColors.GraphiteAccent,
-    button = NeumorphicColors.GraphiteAccent,
-    buttonText = NeumorphicColors.GraphiteOnAccent,
-    error = Color(0xFFE86B6B)
+    val surface: Color = bg,
+    val isFlat: Boolean = false,
+    val shadowStyle: SurfaceShadowStyle = SurfaceShadowStyle.NEUMORPHIC,
+    val mutedSurface: Color = if (isFlat) surface else bg
 )
 
 val LightNeumorphColors = NeumorphColors(
@@ -83,7 +73,57 @@ val LightNeumorphColors = NeumorphColors(
     accent = NeumorphicColors.LightAccent,
     button = NeumorphicColors.LightAccent,
     buttonText = NeumorphicColors.LightOnAccent,
-    error = Color(0xFFC93B3B)
+    error = Color(0xFFC93B3B),
+    isFlat = false,
+    shadowStyle = SurfaceShadowStyle.NEUMORPHIC
+)
+
+val SoftLightNeumorphColors = NeumorphColors(
+    bg = NeumorphicColors.SoftLightBackground,
+    surface = NeumorphicColors.SoftLightCard,
+    text = NeumorphicColors.SoftLightText,
+    muted = NeumorphicColors.SoftLightSecondaryText,
+    shadowLight = Color.Transparent,
+    shadowDark = NeumorphicColors.SoftLightShadow,
+    accent = NeumorphicColors.FlatAccent,
+    button = NeumorphicColors.FlatAccent,
+    buttonText = NeumorphicColors.FlatOnAccent,
+    error = Color(0xFFC93B3B),
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.SOFT,
+    mutedSurface = NeumorphicColors.SoftLightMutedSurface
+)
+
+val MidnightDimNeumorphColors = NeumorphColors(
+    bg = NeumorphicColors.MidnightDimBackground,
+    surface = NeumorphicColors.MidnightDimCard,
+    text = NeumorphicColors.MidnightDimText,
+    muted = NeumorphicColors.MidnightDimSecondaryText,
+    shadowLight = Color.Transparent,
+    shadowDark = NeumorphicColors.MidnightDimShadow,
+    accent = NeumorphicColors.FlatAccent,
+    button = NeumorphicColors.FlatAccent,
+    buttonText = NeumorphicColors.FlatOnAccent,
+    error = Color(0xFFE86B6B),
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.SUBTLE,
+    mutedSurface = NeumorphicColors.MidnightDimMutedSurface
+)
+
+val PureBlackNeumorphColors = NeumorphColors(
+    bg = NeumorphicColors.PureBlackBackground,
+    surface = NeumorphicColors.PureBlackCard,
+    text = NeumorphicColors.PureBlackText,
+    muted = NeumorphicColors.PureBlackSecondaryText,
+    shadowLight = Color.Transparent,
+    shadowDark = Color.Transparent,
+    accent = NeumorphicColors.FlatAccent,
+    button = NeumorphicColors.FlatAccent,
+    buttonText = NeumorphicColors.FlatOnAccent,
+    error = Color(0xFFE86B6B),
+    isFlat = true,
+    shadowStyle = SurfaceShadowStyle.NONE,
+    mutedSurface = NeumorphicColors.PureBlackMutedSurface
 )
 
 val LocalNeumorphColors = staticCompositionLocalOf { LightNeumorphColors }
@@ -93,13 +133,15 @@ fun TeleVaultNeumorphTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkTheme) DarkNeumorphColors else LightNeumorphColors
+    val palette = if (darkTheme) MidnightDimNeumorphColors else LightNeumorphColors
     CompositionLocalProvider(LocalNeumorphColors provides palette, content = content)
 }
 
 /**
- * Raised soft neumorphic shadow rendered via drawBehind + BlurMaskFilter (no Material elevation).
- * Dark shadow offset (+offset, +offset), light shadow offset (-offset, -offset), followed by fill.
+ * Raised container surface:
+ * - Light Neumorphic: dual soft neumorphic shadow (unchanged).
+ * - Soft Light / Midnight Dim: flat clean card with single soft/subtle bottom drop shadow.
+ * - Pure Black: flat clean card with zero shadow.
  */
 fun Modifier.neumorphRaised(
     cornerRadius: Dp = 20.dp,
@@ -113,25 +155,13 @@ fun Modifier.neumorphRaised(
     val darkColor = colors.shadowDark.toArgb()
     val lightColor = colors.shadowLight.toArgb()
     val fillArgb = resolvedFill.toArgb()
+    val style = colors.shadowStyle
 
     this.drawBehind {
-        val offsetPx = shadowOffset.toPx()
-        val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
         val radiusPx = if (isCircle) {
             minOf(size.width, size.height) / 2f
         } else {
             cornerRadius.toPx()
-        }
-
-        val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = darkColor
-            style = AndroidPaint.Style.FILL
-            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-        }
-        val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = lightColor
-            style = AndroidPaint.Style.FILL
-            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
         }
         val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             color = fillArgb
@@ -140,15 +170,47 @@ fun Modifier.neumorphRaised(
 
         drawIntoCanvas { canvas ->
             val nc = canvas.nativeCanvas
-            nc.save()
-            nc.translate(offsetPx, offsetPx)
-            nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, darkPaint)
-            nc.restore()
+            when (style) {
+                SurfaceShadowStyle.NEUMORPHIC -> {
+                    val offsetPx = shadowOffset.toPx()
+                    val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
+                    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                        color = darkColor
+                        style = AndroidPaint.Style.FILL
+                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    }
+                    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                        color = lightColor
+                        style = AndroidPaint.Style.FILL
+                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    }
+                    nc.save()
+                    nc.translate(offsetPx, offsetPx)
+                    nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, darkPaint)
+                    nc.restore()
 
-            nc.save()
-            nc.translate(-offsetPx, -offsetPx)
-            nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, lightPaint)
-            nc.restore()
+                    nc.save()
+                    nc.translate(-offsetPx, -offsetPx)
+                    nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, lightPaint)
+                    nc.restore()
+                }
+                SurfaceShadowStyle.SOFT, SurfaceShadowStyle.SUBTLE -> {
+                    if (colors.shadowDark.alpha > 0f) {
+                        val dropY = (if (style == SurfaceShadowStyle.SOFT) 3.dp else 2.dp).toPx()
+                        val dropBlur = (if (style == SurfaceShadowStyle.SOFT) 10.dp else 8.dp).toPx()
+                        val dropPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                            color = darkColor
+                            style = AndroidPaint.Style.FILL
+                            maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
+                        }
+                        nc.save()
+                        nc.translate(0f, dropY)
+                        nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, dropPaint)
+                        nc.restore()
+                    }
+                }
+                SurfaceShadowStyle.NONE -> Unit
+            }
 
             if (resolvedFill.alpha > 0f) {
                 nc.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, fillPaint)
@@ -158,8 +220,9 @@ fun Modifier.neumorphRaised(
 }
 
 /**
- * Inset soft neumorphic surface using clipped inner shadows (default 5dp offset, 10dp blur).
- * Drawn with a difference frame-hole path and BlurMaskFilter inside the clipped rounded rect.
+ * Inset surface:
+ * - Light Neumorphic: clipped inner dual shadows (unchanged).
+ * - Flat themes (Soft Light / Midnight Dim / Pure Black): clean flat muted surface fill.
  */
 fun Modifier.neumorphInset(
     cornerRadius: Dp = 20.dp,
@@ -169,6 +232,35 @@ fun Modifier.neumorphInset(
     isCircle: Boolean = false
 ): Modifier = composed {
     val colors = LocalNeumorphColors.current
+    if (colors.isFlat) {
+        val resolvedFill = when {
+            fillColor != null && fillColor != colors.bg -> fillColor
+            else -> colors.surface
+        }
+        val fillArgb = resolvedFill.toArgb()
+        return@composed this.drawWithCache {
+            val radiusPx = if (isCircle) {
+                minOf(size.width, size.height) / 2f
+            } else {
+                cornerRadius.toPx()
+            }
+            val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                color = fillArgb
+                style = AndroidPaint.Style.FILL
+            }
+            onDrawWithContent {
+                if (resolvedFill.alpha > 0f) {
+                    drawIntoCanvas { canvas ->
+                        canvas.nativeCanvas.drawRoundRect(
+                            0f, 0f, size.width, size.height, radiusPx, radiusPx, fillPaint
+                        )
+                    }
+                }
+                drawContent()
+            }
+        }
+    }
+
     val resolvedFill = fillColor ?: colors.surface
     val darkColor = colors.shadowDark.toArgb()
     val lightColor = colors.shadowLight.toArgb()

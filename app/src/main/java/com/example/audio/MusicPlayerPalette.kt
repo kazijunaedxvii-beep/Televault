@@ -1,7 +1,6 @@
 package com.example.audio
 
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
@@ -23,14 +22,14 @@ object MusicPlayerPalette {
     val LightShadowDark = Color(0xFFC3C8D2)
     val LightShadowLight = Color(0xFFFFFFFF)
 
-    // Graphite dark theme tokens (no white glow)
-    val DarkBackground = Color(0xFF242629)
-    val DarkSurface = Color(0xFF242629)
-    val DarkText = Color(0xFFECEEF2)
-    val DarkSecondary = Color(0xFFA6ACB7)
-    val DarkAccent = Color(0xFF8AB4F8)
-    val DarkShadowDark = Color(0xFF17181A)
-    val DarkShadowLight = Color(0xFF2E3135)
+    // Midnight Dim dark tokens (replaces removed Graphite Dark)
+    val DarkBackground = Color(0xFF1C1F26)
+    val DarkSurface = Color(0xFF21252E)
+    val DarkText = Color(0xFFF2F3F7)
+    val DarkSecondary = Color(0xFFC9CCD4)
+    val DarkAccent = Color(0xFF4E95E7)
+    val DarkShadowDark = Color(0x3D090B0F)
+    val DarkShadowLight = Color.Transparent
 
     // Quick-action icon accents matching the mockup pages
     val HistoryTintLight = Color(0xFF2F5FC4)
@@ -98,47 +97,10 @@ object MusicPlayerPalette {
         errorContainer = Color(0xFFF3DFE6)
     )
 
-    val DarkVaultColors = VaultGlassColors(
-        isDark = true,
-        background = DarkBackground,
-        surface = DarkSurface,
-        text = DarkText,
-        mutedText = DarkSecondary,
-        accent = DarkAccent,
-        onAccent = Color(0xFF17181A),
-        shadowDark = DarkShadowDark,
-        shadowLight = DarkShadowLight,
-        videosColor = Color(0xFF9EA8FF),
-        docsColor = Color(0xFF52C47E),
-        othersColor = Color(0xFF1A1C1F),
-        photosColor = Color(0xFF8AB4F8),
-        viewerBlack = Color(0xFF0E0F11),
-        viewerContentLight = Color(0xFFECEEF2),
-        surfaceMuted = Color(0xFF2C2F34),
-        glassFill = DarkSurface,
-        glassFillStrong = DarkSurface,
-        glassFillFallback = DarkSurface,
-        glassBorder = Color.Transparent,
-        glassTopHighlight = Color.Transparent,
-        tileBorder = Color.Transparent,
-        scrim60 = Color(0xCC17181A),
-        errorTint = Color(0xFFF06292),
-        errorContainer = Color(0xFF2F2329)
-    )
+    val DarkVaultColors = com.example.ui.theme.MidnightDimVaultPalette
 
     fun colorScheme(isDark: Boolean): ColorScheme = if (isDark) {
-        darkColorScheme(
-            primary = DarkAccent,
-            onPrimary = Color(0xFF17181A),
-            background = DarkBackground,
-            onBackground = DarkText,
-            surface = DarkSurface,
-            onSurface = DarkText,
-            surfaceVariant = Color(0xFF2C2F34),
-            onSurfaceVariant = DarkSecondary,
-            error = Color(0xFFF06292),
-            onError = Color(0xFF17181A)
-        )
+        com.example.ui.theme.MidnightDimMaterialColorScheme
     } else {
         lightColorScheme(
             primary = LightAccent,
