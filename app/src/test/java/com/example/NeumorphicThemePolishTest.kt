@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import com.example.audio.AudioPlaybackState
 import com.example.audio.MusicDayPalette
@@ -281,6 +282,8 @@ class NeumorphicThemePolishTest {
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("settings_local_cache_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_local_cache_card")
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 }

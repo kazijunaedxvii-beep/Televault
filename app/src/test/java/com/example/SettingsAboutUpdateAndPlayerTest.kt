@@ -96,7 +96,6 @@ class SettingsAboutUpdateAndPlayerTest {
             "Automatic Backup",
             "Enable Auto-Backup",
             "Authorize Folder",
-            "Appearance",
             "Photo Grid Columns"
         )
         for (label in removedLabels) {
@@ -105,6 +104,9 @@ class SettingsAboutUpdateAndPlayerTest {
                 composeRule.onAllNodesWithText(label, substring = true).fetchSemanticsNodes().isEmpty()
             )
         }
+
+        // Intentional theme picker added with the Soft Light / Midnight Dim / Pure Black themes
+        composeRule.onNodeWithTag("settings_appearance_card").performScrollTo().assertIsDisplayed()
 
         // Kept sections must be visible (both account card + About TeleVault Developer field)
         assertEquals(2, composeRule.onAllNodesWithText("Kazi Junaed").fetchSemanticsNodes().size)
