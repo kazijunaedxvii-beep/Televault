@@ -182,9 +182,9 @@ fun Modifier.neuShadow(
     this.drawWithCache {
         val outline = shape.createOutline(size, layoutDirection, this)
         val path = outline.toAndroidPath()
-        val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = resolvedFill.toArgb()
-            style = AndroidPaint.Style.FILL
+        val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+            paint.color = resolvedFill.toArgb()
+            paint.style = AndroidPaint.Style.FILL
         }
 
         val darkPaint: AndroidPaint?
@@ -198,17 +198,17 @@ fun Modifier.neuShadow(
                 val offsetPx = shadowOffset.toPx()
                 val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
                 darkPaint = if (!nestedInRaised && resolvedDark.alpha > 0f) {
-                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = resolvedDark.toArgb()
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                        paint.color = resolvedDark.toArgb()
+                        paint.style = AndroidPaint.Style.FILL
+                        paint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
                     }
                 } else null
                 lightPaint = if (!nestedInRaised && resolvedLight.alpha > 0f) {
-                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = resolvedLight.toArgb()
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                        paint.color = resolvedLight.toArgb()
+                        paint.style = AndroidPaint.Style.FILL
+                        paint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
                     }
                 } else null
                 darkOffsetX = offsetPx
@@ -219,10 +219,10 @@ fun Modifier.neuShadow(
                 val dropY = (if (style == SurfaceShadowStyle.SOFT) 3.dp else 2.dp).toPx()
                 val dropBlur = (if (style == SurfaceShadowStyle.SOFT) 10.dp else 8.dp).toPx().coerceAtLeast(0.5f)
                 darkPaint = if (!nestedInRaised && resolvedDark.alpha > 0f) {
-                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = resolvedDark.toArgb()
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
+                    AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                        paint.color = resolvedDark.toArgb()
+                        paint.style = AndroidPaint.Style.FILL
+                        paint.maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
                     }
                 } else null
                 lightPaint = null

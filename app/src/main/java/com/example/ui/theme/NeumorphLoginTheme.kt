@@ -163,9 +163,9 @@ fun Modifier.neumorphRaised(
         } else {
             cornerRadius.toPx()
         }
-        val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = fillArgb
-            style = AndroidPaint.Style.FILL
+        val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+            paint.color = fillArgb
+            paint.style = AndroidPaint.Style.FILL
         }
 
         drawIntoCanvas { canvas ->
@@ -174,15 +174,15 @@ fun Modifier.neumorphRaised(
                 SurfaceShadowStyle.NEUMORPHIC -> {
                     val offsetPx = shadowOffset.toPx()
                     val blurPx = blurRadius.toPx().coerceAtLeast(0.5f)
-                    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = darkColor
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                        paint.color = darkColor
+                        paint.style = AndroidPaint.Style.FILL
+                        paint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
                     }
-                    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = lightColor
-                        style = AndroidPaint.Style.FILL
-                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    val lightPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                        paint.color = lightColor
+                        paint.style = AndroidPaint.Style.FILL
+                        paint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
                     }
                     nc.save()
                     nc.translate(offsetPx, offsetPx)
@@ -198,10 +198,10 @@ fun Modifier.neumorphRaised(
                     if (colors.shadowDark.alpha > 0f) {
                         val dropY = (if (style == SurfaceShadowStyle.SOFT) 3.dp else 2.dp).toPx()
                         val dropBlur = (if (style == SurfaceShadowStyle.SOFT) 10.dp else 8.dp).toPx()
-                        val dropPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                            color = darkColor
-                            style = AndroidPaint.Style.FILL
-                            maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
+                        val dropPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).also { paint ->
+                            paint.color = darkColor
+                            paint.style = AndroidPaint.Style.FILL
+                            paint.maskFilter = BlurMaskFilter(dropBlur, BlurMaskFilter.Blur.NORMAL)
                         }
                         nc.save()
                         nc.translate(0f, dropY)
