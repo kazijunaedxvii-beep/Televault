@@ -81,13 +81,17 @@ object GalleryFastScrollMath {
         totalEntries: Int,
         visibleCount: Int
     ): Int {
-        if (totalEntries <= 1) return 0
-        val clamped = if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f
+        if (totalEntries <= 1 || fraction.isNaN()) return 0
+        val clamped = when {
+            fraction == Float.POSITIVE_INFINITY || fraction >= 1f -> 1f
+            fraction == Float.NEGATIVE_INFINITY || fraction <= 0f -> 0f
+            else -> fraction
+        }
         if (clamped <= 0.002f) return 0
         val effectiveVisible = visibleCount.coerceAtLeast(1)
         val maxStartIndex = (totalEntries - effectiveVisible).coerceAtLeast(0).coerceAtMost(totalEntries - 1)
         if (clamped >= 0.995f) return maxStartIndex
-        return (clamped * maxStartIndex.toFloat()).roundToInt().coerceIn(0, totalEntries - 1)
+        return (clamped * maxStartIndex.toFloat()).roundToInt().coerceIn(0, maxStartIndex)
     }
 
     fun resolveDateLabel(
