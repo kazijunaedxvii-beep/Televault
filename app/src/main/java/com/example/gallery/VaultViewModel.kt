@@ -640,6 +640,8 @@ class VaultViewModel @Inject constructor(
     private var lastForegroundCloudSyncMs: Long = 0L
 
     init {
+        storageRepository.attachedAudioMetadataReader = audioMetadataReader
+        channelSyncEngine.attachedAudioMetadataReader = audioMetadataReader
         viewModelScope.launch(Dispatchers.IO) {
             _hasVaultPin.value = cryptoManager.hasVaultPin()
             _hasGeminiApiKey.value = !cryptoManager.readEncryptedString(KeystoreCryptoManager.KEY_GEMINI_API_KEY).isNullOrBlank()

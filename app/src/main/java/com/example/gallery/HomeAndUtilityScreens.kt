@@ -97,6 +97,10 @@ import com.example.core.util.FastDateFormatter
 import com.example.core.util.HashUtils
 import com.example.core.util.pressScale
 import com.example.core.util.rememberVerifiedMediaFile
+import com.example.audio.AudioBitrateEstimator
+import com.example.audio.AudioMetadataNormalizer
+import com.example.audio.AudioTrackMeta
+import com.example.audio.MusicQueueEngine
 import com.example.database.CloudFileEntity
 import com.example.database.PendingUploadEntity
 import com.example.database.SyncStatus
@@ -157,7 +161,8 @@ fun SmartSearchScreen(
     onDownloadFile: (String) -> Unit = {},
     onShareMultiple: (List<String>) -> Unit = {},
     onDeleteFiles: (List<String>) -> Unit = {},
-    onRequestThumb: (CloudFileEntity) -> Unit = {}
+    onRequestThumb: (CloudFileEntity) -> Unit = {},
+    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap()
 ) {
     val palette = LocalVaultColors.current
     var queryText by remember { mutableStateOf("") }
@@ -374,13 +379,15 @@ fun SmartSearchScreen(
                     contentType = { _, _ -> "search_file" }
                 ) { idx, file ->
                     val rowContext = LocalContext.current
+                    val audioMeta = if (file.isAudio) audioTrackMetaMap[file.internalId] else null
                     val thumbFile = rememberVerifiedMediaFile(
-                        identityKey = "${file.internalId}|${file.telegramChannelId}|${file.telegramMessageId}|${file.versionNumber}|${file.fileSize}|${file.isClientEncrypted}",
+                        identityKey = "${file.internalId}|${file.telegramChannelId}|${file.telegramMessageId}|${file.versionNumber}|${file.fileSize}|${file.isClientEncrypted}|${audioMeta?.artworkPath.orEmpty()}",
+                        audioMeta?.artworkPath,
                         file.thumbnailLocalPath,
                         if (!file.isClientEncrypted && (file.isImage || file.isVideo)) file.localCachedPath else null
                     )
                     LaunchedEffect(file.internalId, file.telegramMessageId, file.versionNumber, thumbFile?.absolutePath) {
-                        if (thumbFile == null && (file.isImage || file.isVideo) && !file.isClientEncrypted) {
+                        if (thumbFile == null && (file.isImage || file.isVideo || file.isAudio) && !file.isClientEncrypted) {
                             onRequestThumb(file)
                         }
                     }
@@ -492,9 +499,23 @@ fun SmartSearchScreen(
                                 }
                             }
                             Spacer(Modifier.width(12.dp))
+                            val displayTitle = if (file.isAudio) {
+                                AudioMetadataNormalizer.cleanDisplayTitle(audioMeta?.title, file.originalFilename)
+                            } else {
+                                file.originalFilename
+                            }
+                            val displayAudioArtist = if (file.isAudio) {
+                                AudioMetadataNormalizer.displayArtistOrNull(
+                                    AudioMetadataNormalizer.cleanDisplayArtist(
+                                        audioMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                                            ?: audioMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
+                                        file.originalFilename
+                                    )
+                                )
+                            } else null
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = file.originalFilename,
+                                    text = displayTitle,
                                     fontFamily = RobotoBoldFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
@@ -502,12 +523,40 @@ fun SmartSearchScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                val detail = listOfNotNull(
-                                    HashUtils.formatBytes(file.fileSize),
-                                    file.exifSummary,
-                                    file.aiLabels,
-                                    file.ocrText?.take(48)
-                                ).joinToString(" • ")
+                                if (!displayAudioArtist.isNullOrBlank()) {
+                                    Text(
+                                        text = displayAudioArtist,
+                                        fontFamily = RobotoBoldFontFamily,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        color = palette.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                val detail = if (file.isAudio) {
+                                    val formatLabel = MusicQueueEngine.inferAudioFormatLabel(
+                                        file.originalFilename,
+                                        file.mimeType
+                                    )
+                                    val durSec = ((audioMeta?.durationMs ?: (file.durationSeconds * 1000L)) / 1000L).toInt()
+                                    val bitrateText = audioMeta?.bitrateKbps?.takeIf { it > 0 }?.let { kbps ->
+                                        AudioBitrateEstimator.formatKbps(kbps, audioMeta.isBitrateEstimated)
+                                    }
+                                    listOfNotNull(
+                                        formatLabel.takeIf { it.isNotBlank() },
+                                        bitrateText,
+                                        if (durSec > 0) HashUtils.formatDuration(durSec) else null,
+                                        HashUtils.formatBytes(file.fileSize)
+                                    ).joinToString(" • ")
+                                } else {
+                                    listOfNotNull(
+                                        HashUtils.formatBytes(file.fileSize),
+                                        file.exifSummary,
+                                        file.aiLabels,
+                                        file.ocrText?.take(48)
+                                    ).joinToString(" • ")
+                                }
                                 Text(
                                     text = detail,
                                     fontFamily = RobotoBoldFontFamily,

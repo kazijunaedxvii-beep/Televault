@@ -3,11 +3,18 @@ package com.example
 import com.example.audio.AudioBitrateEstimator
 import com.example.audio.AudioMetadataNormalizer
 import com.example.audio.AudioMetadataPriorityResolver
+import com.example.audio.AudioMetadataReader
 import com.example.audio.AudioMetadataSource
 import com.example.audio.AudioTagParser
+import com.example.audio.AudioTrackMeta
+import com.example.audio.MusicQueueEngine
 import com.example.audio.StreamingHeaderProbe
+import com.example.database.AudioMetadataEntity
+import com.example.database.AudioMetadataExtractionStatus
+import com.example.database.CloudFileEntity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -251,6 +258,288 @@ class CloudStreamingMusicMetadataTest {
         assertEquals("image/png", parsed.artworkMimeType)
         assertTrue(parsed.embeddedArtworkBytes >= minimalPng.size.toLong())
     }
+
+    @Test
+    fun mergeAndOrderTracks_replacesStaleRawFilenamesAndSuppressesBlankArtist() {
+        val cloudTrack1 = CloudFileEntity(
+            internalId = "track_rahman",
+            telegramChannelId = -1001L,
+            telegramMessageId = 101L,
+            originalFilename = "A.R. Rahman & Javed Ali - Guzarish.mp3",
+            mimeType = "audio/mpeg",
+            fileSize = 8_400_000L,
+            sha256Hash = "hash1",
+            uploadTimestamp = 1_700_000_000L
+        )
+        val cloudTrack2 = CloudFileEntity(
+            internalId = "track_wav",
+            telegramChannelId = -1001L,
+            telegramMessageId = 102L,
+            originalFilename = "Ocean_Waves_01.wav",
+            mimeType = "audio/wav",
+            fileSize = 18_000_000L,
+            sha256Hash = "hash2",
+            uploadTimestamp = 1_700_000_100L
+        )
+        val cachedMeta = mapOf(
+            "track_rahman" to AudioTrackMeta(
+                internalId = "track_rahman",
+                title = "Guzarish (HD)",
+                artist = "A.R. Rahman, Javed Ali",
+                album = "Ghajini",
+                bitrateKbps = 320,
+                extractionStatus = AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+            )
+        )
+
+        val merged = MusicQueueEngine.mergeAndOrderTracks(
+            cloudTracks = listOf(cloudTrack1, cloudTrack2),
+            localTracks = emptyList(),
+            excludedCloudIds = emptySet(),
+            queueOrder = emptyList(),
+            metadataMap = cachedMeta
+        )
+
+        assertEquals(2, merged.size)
+        val first = merged.first { it.id == "track_rahman" }
+        assertEquals("Guzarish (HD)", first.displayTitle)
+        assertEquals("A.R. Rahman, Javed Ali", AudioMetadataNormalizer.displayArtistOrNull(first.artist))
+        assertEquals(320, first.bitrateKbps)
+
+        val second = merged.first { it.id == "track_wav" }
+        assertEquals("Ocean Waves 01", second.displayTitle)
+        assertNull(AudioMetadataNormalizer.displayArtistOrNull(second.artist))
+    }
+
+    @Test
+    fun normalizer_cleansWavFilenamesWithoutAudioTrackPlaceholderWhilePreservingOpaqueIds() {
+        assertEquals("Ocean Waves 01", AudioMetadataNormalizer.cleanDisplayTitle(null, "Ocean_Waves_01.wav"))
+        assertEquals("Recording_001", AudioMetadataNormalizer.cleanDisplayTitle(null, "Recording_001.m4a"))
+        assertEquals(
+            AudioMetadataNormalizer.DEFAULT_TRACK_TITLE,
+            AudioMetadataNormalizer.cleanDisplayTitle(null, "1000065900.wav")
+        )
+        assertEquals(
+            AudioMetadataNormalizer.DEFAULT_TRACK_TITLE,
+            AudioMetadataNormalizer.cleanDisplayTitle(null, "AUD-20260101-WA0002.m4a")
+        )
+    }
+
+    @Test
+    fun parseFromBytes_extractsWavListInfoAndEmbeddedId3WithOddPaddingAndCorruptBoundsGuard() {
+        // Odd-length INAM ("Midnight\u0000" = 9 bytes -> requires 1 pad byte) + IART + IPRD + ITRK + ICRD + IGNR
+        val infoChunk = ByteArrayOutputStream().apply {
+            write("INFO".toByteArray(StandardCharsets.ISO_8859_1))
+            writeRiffSubChunk("INAM", "Midnight\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("IART", "Studio Ensemble\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("IPRD", "Acoustic Sessions\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("ITRK", "4\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("ICRD", "2024\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("IGNR", "Ambient\u0000".toByteArray(StandardCharsets.UTF_8))
+        }.toByteArray()
+
+        // fmt chunk: PCM stereo 48kHz 24-bit (byteRate = 48000 * 2 * 3 = 288000)
+        val fmtChunk = ByteArrayOutputStream().apply {
+            write(shortLe(1)) // PCM
+            write(shortLe(2)) // channels
+            write(intLe(48_000)) // sampleRate
+            write(intLe(288_000)) // byteRate
+            write(shortLe(6)) // blockAlign
+            write(shortLe(24)) // bitDepth
+        }.toByteArray()
+
+        val id3Body = ByteArrayOutputStream().apply {
+            writeId3TextFrame("TIT2", "Overriding ID3 Title")
+            writeId3TextFrame("TALB", "High-Res WAV Album")
+            writeId3ApicFrame("image/png", minimalPng)
+        }.toByteArray()
+        val id3Tag = ByteArrayOutputStream().apply {
+            write("ID3".toByteArray(StandardCharsets.ISO_8859_1))
+            write(byteArrayOf(0x03, 0x00, 0x00))
+            write(synchsafeBe(id3Body.size))
+            write(id3Body)
+        }.toByteArray()
+
+        val wavBytes = ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(1024))
+            write("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
+            writeRiffSubChunk("fmt ", fmtChunk)
+            writeRiffSubChunk("LIST", infoChunk)
+            writeRiffSubChunk("id3 ", id3Tag)
+            // Corrupt truncated trailing chunk should not throw or loop
+            write("JUNK".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(0x7F00_0000))
+        }.toByteArray()
+
+        val parsed = AudioTagParser.parseFromBytes(wavBytes)
+        assertEquals("Overriding ID3 Title", parsed.title)
+        assertEquals("Studio Ensemble", parsed.artist)
+        assertEquals("High-Res WAV Album", parsed.album)
+        assertEquals(4, parsed.trackNumber)
+        assertEquals(2024, parsed.year)
+        assertEquals("Ambient", parsed.genre)
+        assertEquals(48_000, parsed.sampleRateHz)
+        assertEquals(24, parsed.bitDepth)
+        assertEquals(2, parsed.channels)
+        assertArrayEquals(minimalPng, parsed.artworkBytes)
+    }
+
+    @Test
+    fun parseWavTrailingChunks_andStreamingHeaderProbe_handlePostDataMetadataSafely() {
+        val tailInfo = ByteArrayOutputStream().apply {
+            write("INFO".toByteArray(StandardCharsets.ISO_8859_1))
+            writeRiffSubChunk("INAM", "After Data Title\u0000".toByteArray(StandardCharsets.UTF_8))
+            writeRiffSubChunk("IART", "After Data Artist\u0000".toByteArray(StandardCharsets.UTF_8))
+        }.toByteArray()
+        val tailSlice = ByteArrayOutputStream().apply {
+            write(ByteArray(32) { 0x55 }) // simulated tail of PCM `data` payload
+            writeRiffSubChunk("LIST", tailInfo)
+        }.toByteArray()
+
+        val trailingParsed = AudioTagParser.parseWavTrailingChunks(tailSlice)
+        assertEquals("After Data Title", trailingParsed.title)
+        assertEquals("After Data Artist", trailingParsed.artist)
+
+        // Streaming WAV with large `data` chunk stops immediately instead of downloading audio payload
+        val largeDataWavPrefix = ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(40_000_044))
+            write("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
+            writeRiffSubChunk("fmt ", ByteArray(16))
+            write("data".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(40_000_000))
+            write(ByteArray(64))
+        }.toByteArray()
+        assertNull(
+            StreamingHeaderProbe.nextRequiredPrefixBytes(
+                loaded = largeDataWavPrefix,
+                loadedLength = largeDataWavPrefix.size
+            )
+        )
+
+        // Streaming WAV with a small `data` chunk followed by a post-data LIST chunk expanding past 64KB
+        val smallDataPostListHeader = ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(80_000))
+            write("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
+            writeRiffSubChunk("fmt ", ByteArray(16))
+            writeRiffSubChunk("data", ByteArray(2048))
+            write("LIST".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(70_000))
+        }.toByteArray()
+        val expanded = StreamingHeaderProbe.nextRequiredPrefixBytes(
+            loaded = smallDataPostListHeader,
+            loadedLength = 65_536
+        )
+        assertNotNull(expanded)
+        assertTrue(expanded!! > 65_536)
+    }
+
+    @Test
+    fun shouldBackfillCloudStream_respectsVerifiedStatusAndTtl() {
+        val now = 1_750_000_000_000L
+        val verifiedEntity = AudioMetadataEntity(
+            fileId = "f1",
+            stableFileKey = "key1",
+            uriOrRef = "stream_probed://-100/1",
+            extractionStatus = AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name,
+            lastVerifiedMs = now,
+            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION
+        )
+        assertFalse(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = verifiedEntity,
+                hasCachedEmbeddedArt = true,
+                stableKey = "key1",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+
+        val recentFallback = verifiedEntity.copy(
+            extractionStatus = AudioMetadataExtractionStatus.FALLBACK_FILENAME.name,
+            lastVerifiedMs = now - 10_000L
+        )
+        assertFalse(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = recentFallback,
+                hasCachedEmbeddedArt = false,
+                stableKey = "key1",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+        assertTrue(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = recentFallback,
+                hasCachedEmbeddedArt = false,
+                stableKey = "key1",
+                isStreamableAudio = true,
+                forceRefresh = true,
+                nowMs = now
+            )
+        )
+
+        val expiredFallback = recentFallback.copy(
+            lastVerifiedMs = now - AudioMetadataReader.FALLBACK_RETRY_TTL_MS - 1_000L
+        )
+        assertTrue(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = expiredFallback,
+                hasCachedEmbeddedArt = false,
+                stableKey = "key1",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+    }
+
+    private fun ByteArrayOutputStream.writeRiffSubChunk(id: String, payload: ByteArray) {
+        write(id.toByteArray(StandardCharsets.ISO_8859_1))
+        write(intLe(payload.size))
+        write(payload)
+        if ((payload.size and 1) != 0) write(0)
+    }
+
+    private fun ByteArrayOutputStream.writeId3TextFrame(frameId: String, text: String) {
+        val textBytes = text.toByteArray(StandardCharsets.UTF_8)
+        val frameSize = 1 + textBytes.size
+        write(frameId.toByteArray(StandardCharsets.ISO_8859_1))
+        write(intBe(frameSize))
+        write(byteArrayOf(0, 0))
+        write(3) // UTF-8
+        write(textBytes)
+    }
+
+    private fun ByteArrayOutputStream.writeId3ApicFrame(mime: String, imageBytes: ByteArray) {
+        val mimeBytes = mime.toByteArray(StandardCharsets.ISO_8859_1)
+        val frameSize = 1 + mimeBytes.size + 1 + 1 + 1 + imageBytes.size
+        write("APIC".toByteArray(StandardCharsets.ISO_8859_1))
+        write(intBe(frameSize))
+        write(byteArrayOf(0, 0))
+        write(0) // ISO-8859-1
+        write(mimeBytes)
+        write(0)
+        write(3) // Front cover
+        write(0) // Empty description
+        write(imageBytes)
+    }
+
+    private fun synchsafeBe(value: Int): ByteArray = byteArrayOf(
+        ((value shr 21) and 0x7F).toByte(),
+        ((value shr 14) and 0x7F).toByte(),
+        ((value shr 7) and 0x7F).toByte(),
+        (value and 0x7F).toByte()
+    )
+
+    private fun shortLe(value: Int): ByteArray = byteArrayOf(
+        (value and 0xFF).toByte(),
+        ((value ushr 8) and 0xFF).toByte()
+    )
 
     private fun intBe(value: Int): ByteArray = byteArrayOf(
         ((value ushr 24) and 0xFF).toByte(),

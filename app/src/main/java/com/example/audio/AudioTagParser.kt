@@ -76,6 +76,70 @@ object AudioTagParser {
         }.getOrDefault(ParsedAudioTags())
     }
 
+    /**
+     * Scans a bounded tail slice of a large WAV file for trailing RIFF metadata chunks
+     * (`LIST`/`INFO`, `id3 `/`ID3 `) that sit after a large `data` chunk.
+     */
+    fun parseWavTrailingChunks(tailBytes: ByteArray): ParsedAudioTags {
+        if (tailBytes.size < 16) return ParsedAudioTags()
+        var merged = ParsedAudioTags()
+        val limit = tailBytes.size - 12
+        var i = 0
+        while (i <= limit) {
+            val isId3Chunk = (tailBytes[i] == 'i'.code.toByte() || tailBytes[i] == 'I'.code.toByte()) &&
+                (tailBytes[i + 1] == 'd'.code.toByte() || tailBytes[i + 1] == 'D'.code.toByte()) &&
+                tailBytes[i + 2] == '3'.code.toByte() &&
+                tailBytes[i + 3] == ' '.code.toByte()
+            val isListChunk = tailBytes[i] == 'L'.code.toByte() &&
+                tailBytes[i + 1] == 'I'.code.toByte() &&
+                tailBytes[i + 2] == 'S'.code.toByte() &&
+                tailBytes[i + 3] == 'T'.code.toByte()
+
+            if (isId3Chunk) {
+                val chunkSize = decodeLittleEndianInt(tailBytes, i + 4).toLong() and 0xFFFFFFFFL
+                val remaining = tailBytes.size - (i + 8)
+                val hasValidId3Magic = i + 11 <= tailBytes.size &&
+                    tailBytes[i + 8] == 'I'.code.toByte() &&
+                    tailBytes[i + 9] == 'D'.code.toByte() &&
+                    tailBytes[i + 10] == '3'.code.toByte() &&
+                    (tailBytes[i + 11].toInt() and 0xFF) in 2..4
+                if (hasValidId3Magic && chunkSize in 10L..remaining.toLong()) {
+                    val sub = runCatching {
+                        parseWavChunks(java.io.ByteArrayInputStream(tailBytes, i, tailBytes.size - i))
+                    }.getOrNull()
+                    if (sub != null) {
+                        merged = mergeTags(sub, merged)
+                        val advance = 8 + chunkSize.toInt() + (if ((chunkSize and 1L) != 0L) 1 else 0)
+                        if (advance > 8) {
+                            i += advance
+                            continue
+                        }
+                    }
+                }
+            } else if (isListChunk) {
+                val chunkSize = decodeLittleEndianInt(tailBytes, i + 4).toLong() and 0xFFFFFFFFL
+                val remaining = tailBytes.size - (i + 8)
+                val hasInfoType = i + 12 <= tailBytes.size &&
+                    String(tailBytes, i + 8, 4, StandardCharsets.ISO_8859_1).equals("INFO", ignoreCase = true)
+                if (hasInfoType && chunkSize in 4L..remaining.toLong()) {
+                    val sub = runCatching {
+                        parseWavChunks(java.io.ByteArrayInputStream(tailBytes, i, tailBytes.size - i))
+                    }.getOrNull()
+                    if (sub != null) {
+                        merged = mergeTags(sub, merged)
+                        val advance = 8 + chunkSize.toInt() + (if ((chunkSize and 1L) != 0L) 1 else 0)
+                        if (advance > 8) {
+                            i += advance
+                            continue
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return merged
+    }
+
     fun parseFromStream(rawStream: InputStream): ParsedAudioTags {
         val stream = if (rawStream.markSupported()) rawStream else BufferedInputStream(rawStream, 16 * 1024)
         stream.mark(24)
@@ -943,6 +1007,7 @@ object AudioTagParser {
             val chunkHeader = readExact(stream, 8) ?: break
             val chunkId = String(chunkHeader, 0, 4, StandardCharsets.ISO_8859_1)
             val chunkSize = decodeLittleEndianInt(chunkHeader, 4).toLong() and 0xFFFFFFFFL
+            if (chunkSize > Int.MAX_VALUE.toLong()) break
             val padByte = if ((chunkSize and 1L) != 0L) 1L else 0L
 
             when {
@@ -952,16 +1017,21 @@ object AudioTagParser {
                     sampleRateHz = decodeLittleEndianInt(fmt, 4)
                     byteRate = decodeLittleEndianInt(fmt, 8).toLong() and 0xFFFFFFFFL
                     bitDepth = (fmt[14].toInt() and 0xFF) or ((fmt[15].toInt() and 0xFF) shl 8)
+                    // WAVE_FORMAT_EXTENSIBLE carries validBitsPerSample at bytes 18..19
+                    if (fmt.size >= 20 && bitDepth == 0) {
+                        val validBits = (fmt[18].toInt() and 0xFF) or ((fmt[19].toInt() and 0xFF) shl 8)
+                        if (validBits in 8..64) bitDepth = validBits
+                    }
                     if (padByte > 0L && !skipFully(stream, padByte)) break
                 }
                 chunkId.equals("data", ignoreCase = true) -> {
                     dataSize = chunkSize
-                    if (!skipFully(stream, chunkSize + padByte)) break
+                    if (chunkSize + padByte > 0L && !skipFully(stream, chunkSize + padByte)) break
                 }
                 chunkId.equals("id3 ", ignoreCase = true) || chunkId.equals("ID3 ", ignoreCase = true) -> {
                     if (chunkSize in 10L..MAX_ID3_TAG_BYTES.toLong()) {
                         val id3Header = readExact(stream, 10) ?: break
-                        val remainingChunk = (chunkSize - 10L).toInt()
+                        val remainingChunk = (chunkSize - 10L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                         if (id3Header[0] == 'I'.code.toByte() &&
                             id3Header[1] == 'D'.code.toByte() &&
                             id3Header[2] == '3'.code.toByte()
@@ -976,37 +1046,45 @@ object AudioTagParser {
                         if (!skipFully(stream, chunkSize + padByte)) break
                     }
                 }
-                chunkId == "LIST" && chunkSize in 4L..(MAX_TEXT_FRAME_BYTES * 4L) -> {
+                chunkId.equals("LIST", ignoreCase = true) && chunkSize in 4L..(MAX_TEXT_FRAME_BYTES * 8L) -> {
                     val listBytes = readExact(stream, chunkSize.toInt()) ?: break
                     val listType = String(listBytes, 0, 4, StandardCharsets.ISO_8859_1)
-                    if (listType == "INFO") {
+                    if (listType.equals("INFO", ignoreCase = true)) {
                         var pos = 4
-                        while (pos + 8 <= listBytes.size) {
+                        var subChunks = 0
+                        while (pos + 8 <= listBytes.size && subChunks < 128) {
+                            subChunks++
                             val subId = String(listBytes, pos, 4, StandardCharsets.ISO_8859_1)
-                            val subSize = decodeLittleEndianInt(listBytes, pos + 4)
+                            val subSizeLong = decodeLittleEndianInt(listBytes, pos + 4).toLong() and 0xFFFFFFFFL
                             pos += 8
-                            if (subSize < 0 || pos + subSize > listBytes.size) break
-                            val value = String(listBytes, pos, subSize, StandardCharsets.UTF_8)
-                                .trimEnd('\u0000')
-                                .trim()
-                                .ifBlank { null }
-                            if (value != null) {
-                                when (subId) {
-                                    "INAM" -> if (infoTitle == null) infoTitle = value
-                                    "IART" -> if (infoArtist == null) infoArtist = value
-                                    "IPRD" -> if (infoAlbum == null) infoAlbum = value
-                                    "ITRK" -> if (infoTrack == null) infoTrack = parseLeadingPositiveInt(value)
-                                    "ICRD" -> if (infoYear == null) infoYear = parseYear(value)
-                                    "IGNR" -> if (infoGenre == null) infoGenre = value
+                            val remainingList = (listBytes.size - pos).toLong()
+                            if (subSizeLong < 0L || subSizeLong > remainingList) break
+                            val subSize = subSizeLong.toInt()
+                            if (subSize > 0) {
+                                val value = decodeInfoText(listBytes, pos, subSize)
+                                if (value != null) {
+                                    when (subId.uppercase()) {
+                                        "INAM" -> if (infoTitle == null) infoTitle = value
+                                        "IART" -> if (infoArtist == null) infoArtist = value
+                                        "IPRD" -> if (infoAlbum == null) infoAlbum = value
+                                        "ITRK" -> if (infoTrack == null) infoTrack = parseLeadingPositiveInt(value)
+                                        "ICRD" -> if (infoYear == null) infoYear = parseYear(value)
+                                        "IGNR" -> if (infoGenre == null) infoGenre = value
+                                    }
                                 }
                             }
-                            pos += subSize + (if ((subSize and 1) != 0) 1 else 0)
+                            val step = subSize + (if ((subSize and 1) != 0) 1 else 0)
+                            if (step <= 0 && subSize == 0) {
+                                // Advance safely when an empty zero-length INFO subchunk appears
+                                continue
+                            }
+                            pos += step
                         }
                     }
                     if (padByte > 0L && !skipFully(stream, padByte)) break
                 }
                 else -> {
-                    if (!skipFully(stream, chunkSize + padByte)) break
+                    if (chunkSize + padByte > 0L && !skipFully(stream, chunkSize + padByte)) break
                 }
             }
         }
@@ -1033,6 +1111,20 @@ object AudioTagParser {
             artworkMimeType = id3Tags.artworkMimeType,
             embeddedArtworkBytes = id3Tags.embeddedArtworkBytes
         )
+    }
+
+    private fun decodeInfoText(bytes: ByteArray, offset: Int, length: Int): String? {
+        if (length <= 0 || offset < 0 || offset + length > bytes.size) return null
+        val utf8 = String(bytes, offset, length, StandardCharsets.UTF_8)
+        val raw = if (utf8.contains('\uFFFD')) {
+            String(bytes, offset, length, StandardCharsets.ISO_8859_1)
+        } else {
+            utf8
+        }
+        return raw.substringBefore('\u0000')
+            .replace("\uFEFF", "")
+            .trim()
+            .ifBlank { null }
     }
 
     private fun parseId3v1FromFile(file: File): ParsedAudioTags? {
@@ -1317,10 +1409,10 @@ object AudioMetadataNormalizer {
         val withoutExt = stripAudioExtension(withoutPath)
         val withoutTrackNum = withoutExt.replace(LEADING_TRACK_NUMBER_REGEX, "")
         val normalized = if (withoutTrackNum.contains('_') && !withoutTrackNum.contains(' ')) {
-            // Preserve short numbered names like "Recording_001" while turning "My_Favorite_Song" into spaces.
+            // Preserve short numbered names like "Recording_001" while turning "Song_Name_01" or "My_Favorite_Song" into spaces.
             val lettersOnly = withoutTrackNum.count { it.isLetter() }
             val parts = withoutTrackNum.split('_').filter { it.isNotBlank() }
-            if (parts.size >= 2 && lettersOnly > 4 && parts.all { p -> p.any { it.isLetter() } }) {
+            if (parts.size >= 2 && lettersOnly > 4 && parts.count { p -> p.any { it.isLetter() } } >= 2) {
                 parts.joinToString(" ")
             } else {
                 withoutTrackNum

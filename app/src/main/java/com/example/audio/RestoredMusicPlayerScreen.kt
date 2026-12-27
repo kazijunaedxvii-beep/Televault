@@ -79,7 +79,8 @@ fun RestoredMusicPlayerScreen(
     initialShowNowPlaying: Boolean = false,
     onDownloadTrack: (String) -> Unit = {},
     onDownloadTracks: (List<String>) -> Unit = {},
-    onDeleteTracks: (List<String>) -> Unit = {}
+    onDeleteTracks: (List<String>) -> Unit = {},
+    onRescanMetadata: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val colors = TeleVaultTheme.colors
@@ -163,7 +164,8 @@ fun RestoredMusicPlayerScreen(
                     onToggleFavoritesOnly = onToggleFavoritesOnly,
                     onAddSongs = { audioPickerLauncher.launch(arrayOf("audio/*")) },
                     onDownloadSelected = onDownloadTracks,
-                    onDeleteSelected = onDeleteTracks
+                    onDeleteSelected = onDeleteTracks,
+                    onRescanMetadata = onRescanMetadata
                 )
             } else {
                 BackHandler {

@@ -116,13 +116,15 @@ fun FloatingMusicMiniPlayerBar(
         AudioMetadataNormalizer.cleanDisplayTitle(rawTitle, filename)
     }
 
-    val displayArtist = remember(trackId, liveMeta?.artist, activeTrack?.artist, liveMeta?.albumArtist) {
+    val displayArtist = remember(trackId, liveMeta?.artist, activeTrack?.artist, liveMeta?.albumArtist, activeTrack?.albumArtist) {
         val filename = activeTrack?.filename ?: activeCloud?.originalFilename ?: ""
-        val artist = AudioMetadataNormalizer.cleanDisplayArtist(
-            liveMeta?.artist ?: activeTrack?.artist ?: liveMeta?.albumArtist ?: activeTrack?.albumArtist,
+        AudioMetadataNormalizer.cleanDisplayArtist(
+            liveMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: activeTrack?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: liveMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: activeTrack?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
             filename
         )
-        artist?.takeIf { it.isNotBlank() } ?: "TeleVault Music"
     }
 
     val artworkFile = remember(liveMeta?.artworkPath, activeTrack?.artworkPath, activeCloud?.thumbnailLocalPath) {
@@ -236,16 +238,18 @@ fun FloatingMusicMiniPlayerBar(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.testTag("mini_player_title")
                             )
-                            Text(
-                                text = displayArtist,
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                color = colors.mutedText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("mini_player_artist")
-                            )
+                            if (!displayArtist.isNullOrBlank()) {
+                                Text(
+                                    text = displayArtist,
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = colors.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("mini_player_artist")
+                                )
+                            }
                         }
 
                         IconButton(

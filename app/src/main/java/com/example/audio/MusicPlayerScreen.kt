@@ -556,9 +556,14 @@ fun MusicPlayerScreen(
 
                     // Full-screen drill-down overlays (Album / Artist / Playlist / Collection / Folder / Queue)
                     selectedAlbum?.let { album ->
+                        val albumArtistLabel = AudioMetadataNormalizer.displayArtistOrNull(album.artist)
+                        val albumSubtitle = listOfNotNull(
+                            albumArtistLabel,
+                            "${album.tracks.size} song${if (album.tracks.size == 1) "" else "s"}"
+                        ).joinToString(" • ")
                         MusicTrackListDetailOverlay(
                             title = album.name,
-                            subtitle = "${album.artist} • ${album.tracks.size} song${if (album.tracks.size == 1) "" else "s"}",
+                            subtitle = albumSubtitle,
                             tracks = album.tracks,
                             liveMetaMap = liveMetaMap,
                             activeTrackId = activeTrack?.id,

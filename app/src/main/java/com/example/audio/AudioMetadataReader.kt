@@ -16,6 +16,9 @@ import com.example.database.AudioMetadataExtractionStatus
 import com.example.database.CloudFileEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -86,6 +89,179 @@ class AudioMetadataReader @Inject constructor(
         }
         roomCacheLoaded = true
         map
+    }
+
+    /**
+     * Reactive stream backed by Room (`audio_metadata_cache`) so Library, Mini Player, Home,
+     * and Search surfaces automatically reflect newly resolved tags and artwork without restart.
+     */
+    fun observeAllCachedMetadata(): Flow<Map<String, AudioTrackMeta>> {
+        return audioMetadataDao.observeAll()
+            .map { rows ->
+                val map = LinkedHashMap<String, AudioTrackMeta>(rows.size)
+                for (row in rows) {
+                    roomByFileId[row.fileId] = row
+                    val roomMeta = row.toAudioTrackMeta()
+                    val cacheKey = buildVersionedKey(row.stableFileKey)
+                    val mem = memoryCache[cacheKey]
+                    val chosen = if (mem != null && mem.lastVerifiedMs > roomMeta.lastVerifiedMs) mem else roomMeta
+                    memoryCache[cacheKey] = chosen
+                    map[row.fileId] = chosen
+                }
+                roomCacheLoaded = true
+                map
+            }
+            .flowOn(Dispatchers.Default)
+    }
+
+    /**
+     * Stores explicit Telegram `MessageAudio` title/performer metadata during channel sync without
+     * overwriting already-verified embedded file header tags (`VERIFIED_EMBEDDED`).
+     */
+    suspend fun cacheTelegramExplicitMetadata(
+        file: CloudFileEntity,
+        telegramTitle: String?,
+        telegramPerformer: String?
+    ) = withContext(Dispatchers.IO) {
+        if (!file.isAudio || file.isDeleted) return@withContext
+        val cleanTgTitle = telegramTitle?.replace("\uFEFF", "")?.trim()?.takeUnless {
+            it.isBlank() ||
+                AudioMetadataNormalizer.isInternalOrTechnicalCode(it) ||
+                it.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true)
+        }
+        val cleanTgPerformer = telegramPerformer?.replace("\uFEFF", "")?.trim()?.takeUnless {
+            it.isBlank() || AudioMetadataNormalizer.isInternalOrTechnicalCode(it)
+        }
+        if (cleanTgTitle == null && cleanTgPerformer == null) return@withContext
+
+        val stableKey = MediaIdentityUtils.buildAudioMetaKey(file)
+        val cacheKey = buildVersionedKey(stableKey)
+        val existingRoom = roomByFileId[file.internalId]
+            ?: runCatching { audioMetadataDao.getByFileId(file.internalId) }.getOrNull()?.also {
+                roomByFileId[file.internalId] = it
+            }
+        if (existingRoom != null &&
+            existingRoom.stableFileKey == stableKey &&
+            existingRoom.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+        ) {
+            return@withContext
+        }
+
+        val resolved = AudioMetadataPriorityResolver.resolve(
+            telegramTitle = cleanTgTitle,
+            telegramPerformer = cleanTgPerformer,
+            filename = file.originalFilename
+        )
+        val priorMeta = existingRoom?.takeIf { it.stableFileKey == stableKey }?.toAudioTrackMeta()
+        val thumb = priorMeta?.artworkPath?.takeIf { isValidArtPath(it) }
+            ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+        val durationMs = listOf(
+            priorMeta?.durationMs ?: 0L,
+            (file.durationSeconds * 1000L).coerceAtLeast(0L)
+        ).firstOrNull { it > 0L } ?: 0L
+
+        val meta = AudioTrackMeta(
+            internalId = file.internalId,
+            title = resolved.title,
+            artist = resolved.artist ?: priorMeta?.artist,
+            albumArtist = priorMeta?.albumArtist,
+            album = priorMeta?.album,
+            trackNumber = priorMeta?.trackNumber,
+            discNumber = priorMeta?.discNumber,
+            year = priorMeta?.year,
+            genre = priorMeta?.genre,
+            durationMs = durationMs,
+            artworkPath = thumb,
+            sampleRateHz = priorMeta?.sampleRateHz ?: 0,
+            bitDepth = priorMeta?.bitDepth ?: 0,
+            channels = priorMeta?.channels ?: 0,
+            bitrateKbps = priorMeta?.bitrateKbps ?: 0,
+            isBitrateEstimated = priorMeta?.isBitrateEstimated ?: false,
+            embeddedArtworkBytes = priorMeta?.embeddedArtworkBytes ?: 0L,
+            hasHighResArt = priorMeta?.hasHighResArt ?: false,
+            extractionStatus = AudioMetadataExtractionStatus.VERIFIED_CACHED.name,
+            lastVerifiedMs = System.currentTimeMillis()
+        )
+        memoryCache[cacheKey] = meta
+        persistToRoom(
+            fileId = file.internalId,
+            stableKey = stableKey,
+            uriOrRef = existingRoom?.uriOrRef?.takeIf { it.startsWith("stream_probed://") }
+                ?: file.localCachedPath?.takeIf { it.isNotBlank() }
+                ?: "cloud://${file.telegramChannelId}/${file.telegramMessageId}",
+            fileName = file.originalFilename,
+            fileSize = file.fileSize.coerceAtLeast(0L),
+            lastModifiedMs = file.uploadTimestamp,
+            format = MusicQueueEngine.inferAudioFormatLabel(file.originalFilename, file.mimeType),
+            meta = meta
+        )
+    }
+
+    suspend fun isStreamHeaderBackfillNeededAsync(
+        file: CloudFileEntity,
+        forceRefresh: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!file.isAudio || file.isClientEncrypted || file.isDeleted) return@withContext false
+        val isStreamable = (file.telegramFileId != null || !file.telegramRemoteFileId.isNullOrBlank()) &&
+            file.localCachedPath.isNullOrBlank()
+        if (!isStreamable) return@withContext false
+        val stableKey = MediaIdentityUtils.buildAudioMetaKey(file)
+        val existingRoom = roomByFileId[file.internalId]
+            ?: runCatching { audioMetadataDao.getByFileId(file.internalId) }.getOrNull()?.also {
+                roomByFileId[file.internalId] = it
+            }
+        shouldBackfillCloudStream(
+            existing = existingRoom,
+            hasCachedEmbeddedArt = hasVerifiedEmbeddedArt(file),
+            stableKey = stableKey,
+            isStreamableAudio = true,
+            forceRefresh = forceRefresh,
+            nowMs = nowMs
+        )
+    }
+
+    suspend fun markStreamHeaderAttempted(
+        file: CloudFileEntity,
+        isTransientError: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        if (!file.isAudio || file.isDeleted) return@withContext
+        val stableKey = MediaIdentityUtils.buildAudioMetaKey(file)
+        val cacheKey = buildVersionedKey(stableKey)
+        val existingRoom = roomByFileId[file.internalId]
+            ?: runCatching { audioMetadataDao.getByFileId(file.internalId) }.getOrNull()?.also {
+                roomByFileId[file.internalId] = it
+            }
+        if (existingRoom != null &&
+            existingRoom.stableFileKey == stableKey &&
+            existingRoom.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+        ) {
+            return@withContext
+        }
+        val base = existingRoom?.takeIf { it.stableFileKey == stableKey }?.toAudioTrackMeta()
+            ?: buildFallbackMeta(file)
+        val nextStatus = when {
+            existingRoom?.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_CACHED.name ->
+                AudioMetadataExtractionStatus.VERIFIED_CACHED.name
+            isTransientError -> AudioMetadataExtractionStatus.ERROR.name
+            else -> AudioMetadataExtractionStatus.FALLBACK_FILENAME.name
+        }
+        val updated = base.copy(
+            extractionStatus = nextStatus,
+            lastVerifiedMs = System.currentTimeMillis()
+        )
+        memoryCache[cacheKey] = updated
+        persistToRoom(
+            fileId = file.internalId,
+            stableKey = stableKey,
+            uriOrRef = file.localCachedPath?.takeIf { it.isNotBlank() }
+                ?: "stream_probed://${file.telegramChannelId}/${file.telegramMessageId}",
+            fileName = file.originalFilename,
+            fileSize = file.fileSize.coerceAtLeast(0L),
+            lastModifiedMs = file.uploadTimestamp,
+            format = MusicQueueEngine.inferAudioFormatLabel(file.originalFilename, file.mimeType),
+            meta = updated
+        )
     }
 
     fun getCachedOrFallback(file: CloudFileEntity): AudioTrackMeta {
@@ -173,14 +349,15 @@ class AudioMetadataReader @Inject constructor(
             durationMs = durationMs
         )
 
-        val hasEmbeddedData = !parsed.title.isNullOrBlank() ||
+        val hasEmbeddedTags = !parsed.title.isNullOrBlank() ||
             !parsed.artist.isNullOrBlank() ||
-            validArtBytes != null ||
-            parsed.sampleRateHz > 0 ||
-            parsed.durationMs > 0L
+            !parsed.albumArtist.isNullOrBlank() ||
+            !parsed.album.isNullOrBlank() ||
+            !parsed.genre.isNullOrBlank() ||
+            validArtBytes != null
 
         val status = when {
-            hasEmbeddedData -> AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+            hasEmbeddedTags -> AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
             priorMeta != null && priorMeta.extractionStatus in VERIFIED_STATUSES ->
                 priorMeta.extractionStatus ?: AudioMetadataExtractionStatus.VERIFIED_CACHED.name
             else -> AudioMetadataExtractionStatus.FALLBACK_FILENAME.name
@@ -225,7 +402,7 @@ class AudioMetadataReader @Inject constructor(
             fileId = file.internalId,
             stableKey = stableKey,
             uriOrRef = file.localCachedPath?.takeIf { it.isNotBlank() }
-                ?: "cloud://${file.telegramChannelId}/${file.telegramMessageId}",
+                ?: "stream_probed://${file.telegramChannelId}/${file.telegramMessageId}",
             fileName = file.originalFilename,
             fileSize = file.fileSize.coerceAtLeast(0L),
             lastModifiedMs = file.uploadTimestamp,
@@ -255,31 +432,39 @@ class AudioMetadataReader @Inject constructor(
         durationMs: Long = 0L
     ): AudioTrackMeta? = withContext(Dispatchers.IO) {
         val cloud = track.cloudFile
+        val existingRoom = roomByFileId[track.id]
+            ?: runCatching { audioMetadataDao.getByFileId(track.id) }.getOrNull()?.also {
+                roomByFileId[track.id] = it
+            }
         val stableKey = if (cloud != null) {
             MediaIdentityUtils.buildAudioMetaKey(cloud)
         } else {
-            val existing = roomByFileId[track.id] ?: return@withContext null
-            existing.stableFileKey
+            existingRoom?.stableFileKey ?: return@withContext null
         }
         val cacheKey = buildVersionedKey(stableKey)
         val prior = memoryCache[cacheKey]
-            ?: roomByFileId[track.id]?.toAudioTrackMeta()
+            ?: existingRoom?.toAudioTrackMeta()
             ?: cloud?.let { buildFallbackMeta(it) }
             ?: return@withContext null
 
         val isPriorVerifiedEmbedded = prior.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+        val cleanMediaTitle = firstValidTag(mediaTitle)
+        val cleanMediaArtist = firstValidTag(mediaArtist)
+        val cleanMediaAlbum = firstValidTag(mediaAlbum)
+        val cleanMediaAlbumArtist = firstValidTag(mediaAlbumArtist)
+
         val resolvedTitle = firstValidTag(
-            if (isPriorVerifiedEmbedded) prior.title else mediaTitle,
+            if (isPriorVerifiedEmbedded) prior.title else cleanMediaTitle,
             prior.title,
-            mediaTitle
+            cleanMediaTitle
         ) ?: prior.title
         val resolvedArtist = firstValidTag(
-            if (isPriorVerifiedEmbedded) prior.artist else mediaArtist,
+            if (isPriorVerifiedEmbedded) prior.artist else cleanMediaArtist,
             prior.artist,
-            mediaArtist
+            cleanMediaArtist
         )
-        val resolvedAlbum = firstValidTag(prior.album, mediaAlbum)
-        val resolvedAlbumArtist = firstValidTag(prior.albumArtist, mediaAlbumArtist)
+        val resolvedAlbum = firstValidTag(prior.album, cleanMediaAlbum)
+        val resolvedAlbumArtist = firstValidTag(prior.albumArtist, cleanMediaAlbumArtist)
         val effectiveDurationMs = listOf(durationMs, prior.durationMs, track.durationMs).firstOrNull { it > 0L } ?: 0L
         val effectiveFileSize = track.fileSizeBytes.takeIf { it > 0L } ?: cloud?.fileSize?.takeIf { it > 0L }
 
@@ -321,7 +506,7 @@ class AudioMetadataReader @Inject constructor(
             bitDepth = nextBitDepth,
             bitrateKbps = nextBitrateKbps,
             isBitrateEstimated = nextBitrateEst,
-            extractionStatus = if (!mediaTitle.isNullOrBlank() || !mediaArtist.isNullOrBlank()) {
+            extractionStatus = if (isPriorVerifiedEmbedded || cleanMediaTitle != null || cleanMediaArtist != null || cleanMediaAlbum != null) {
                 AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
             } else {
                 prior.extractionStatus
@@ -1412,11 +1597,57 @@ class AudioMetadataReader @Inject constructor(
         private const val MAX_VERBATIM_ARTWORK_BYTES = 12 * 1024 * 1024
         private const val MAX_ARTWORK_DIMENSION_PX = 4096
 
+        const val FALLBACK_RETRY_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+        const val ERROR_RETRY_TTL_MS = 6L * 60L * 60L * 1000L
+
         val VERIFIED_STATUSES = setOf(
             AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name,
             AudioMetadataExtractionStatus.VERIFIED_MEDIASTORE.name,
             AudioMetadataExtractionStatus.VERIFIED_CACHED.name
         )
+
+        private fun normalizeCloudRef(ref: String): String {
+            return if (ref.startsWith("stream_probed://")) {
+                "cloud://" + ref.removePrefix("stream_probed://")
+            } else {
+                ref
+            }
+        }
+
+        /**
+         * Determines whether a cloud streaming track still needs a bounded Range header probe.
+         * Skips tracks already verified with embedded tags/art and respects TTL on tagless tracks
+         * unless [forceRefresh] is explicitly triggered.
+         */
+        fun shouldBackfillCloudStream(
+            existing: AudioMetadataEntity?,
+            hasCachedEmbeddedArt: Boolean,
+            stableKey: String,
+            isStreamableAudio: Boolean,
+            forceRefresh: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!isStreamableAudio) return false
+            if (existing == null || existing.stableFileKey != stableKey) return true
+            if (existing.schemaVersion != META_SCHEMA_VERSION) return true
+            if (forceRefresh) {
+                return existing.extractionStatus != AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name ||
+                    !hasCachedEmbeddedArt
+            }
+            val alreadyStreamProbed = existing.uriOrRef.startsWith("stream_probed://") ||
+                existing.extractionStatus == AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name
+            return when (existing.extractionStatus) {
+                AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name -> false
+                AudioMetadataExtractionStatus.MISSING_SOURCE.name -> true
+                AudioMetadataExtractionStatus.ERROR.name ->
+                    (nowMs - existing.lastVerifiedMs) > ERROR_RETRY_TTL_MS
+                AudioMetadataExtractionStatus.FALLBACK_FILENAME.name ->
+                    !alreadyStreamProbed || (nowMs - existing.lastVerifiedMs) > FALLBACK_RETRY_TTL_MS
+                AudioMetadataExtractionStatus.VERIFIED_CACHED.name ->
+                    !alreadyStreamProbed
+                else -> true
+            }
+        }
 
         /**
          * Determines whether a cached Room metadata entry must be re-extracted.
@@ -1444,7 +1675,7 @@ class AudioMetadataReader @Inject constructor(
             }
             if (fileSize > 0L && existing.fileSize != fileSize) return true
             if (lastModifiedMs > 0L && existing.lastModifiedMs != lastModifiedMs) return true
-            if (uriOrRef.isNotBlank() && existing.uriOrRef != uriOrRef) return true
+            if (uriOrRef.isNotBlank() && normalizeCloudRef(existing.uriOrRef) != normalizeCloudRef(uriOrRef)) return true
             return false
         }
 

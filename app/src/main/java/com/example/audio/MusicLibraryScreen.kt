@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Icon
@@ -100,6 +101,7 @@ fun MusicLibraryScreen(
     onAddSongs: () -> Unit,
     onDownloadSelected: (List<String>) -> Unit = {},
     onDeleteSelected: (List<String>) -> Unit = {},
+    onRescanMetadata: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
@@ -236,6 +238,18 @@ fun MusicLibraryScreen(
                     }
                 } else {
                     if (visibleTracks.isNotEmpty()) {
+                        MusicNeuCircleButton(
+                            onClick = onRescanMetadata,
+                            contentDescription = "Rescan metadata",
+                            modifier = Modifier.testTag("library_rescan_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = colors.text,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         MusicNeuCircleButton(
                             onClick = { selectionMode = true },
                             contentDescription = "Select songs",
@@ -457,7 +471,7 @@ fun MusicLibraryScreen(
         if (activeTrack != null) {
             MusicLibraryMiniPlayer(
                 title = AudioMetadataNormalizer.cleanDisplayTitle(activeMeta?.title ?: activeTrack.title, activeTrack.filename),
-                artist = AudioMetadataNormalizer.displayArtistOrDefault(
+                artist = AudioMetadataNormalizer.displayArtistOrNull(
                     activeMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
                         ?: activeTrack.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
                         ?: activeMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
@@ -626,9 +640,15 @@ private fun MusicLibrarySongCard(
         ?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) || it.equals("<unknown>", ignoreCase = true) }
     val resolvedArtistAlbumLine = listOfNotNull(resolvedArtist, resolvedAlbum)
         .joinToString(" • ")
-        .ifBlank { "Unknown Artist" }
+        .takeIf { it.isNotBlank() }
     val resolvedArtwork = liveMeta?.artworkPath?.takeIf { it.isNotBlank() } ?: track.artworkPath
     val resolvedDurationMs = liveMeta?.durationMs?.takeIf { it > 0L } ?: track.durationMs
+    val resolvedBitrateKbps = liveMeta?.bitrateKbps?.takeIf { it > 0 } ?: track.bitrateKbps
+    val isEstimatedBitrate = if (liveMeta != null && liveMeta.bitrateKbps > 0) {
+        liveMeta.isBitrateEstimated
+    } else {
+        track.isBitrateEstimated
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -687,7 +707,7 @@ private fun MusicLibrarySongCard(
 
         Spacer(Modifier.width(12.dp))
 
-        // Strict order: 1) Title (top, bold, larger), 2) Artist (below), 3) Format + duration/plays
+        // Strict order: 1) Title (top, bold, larger), 2) Artist/Album when present, 3) Format + bitrate + duration/plays
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = resolvedTitle,
@@ -697,15 +717,17 @@ private fun MusicLibrarySongCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = resolvedArtistAlbumLine,
-                fontFamily = RobotoBoldFontFamily,
-                fontSize = 13.sp,
-                color = colors.mutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (!resolvedArtistAlbumLine.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = resolvedArtistAlbumLine,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontSize = 13.sp,
+                    color = colors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(Modifier.height(2.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -713,6 +735,7 @@ private fun MusicLibrarySongCard(
             ) {
                 val metaLine = listOfNotNull(
                     track.formatLabel.takeIf { it.isNotBlank() },
+                    if (resolvedBitrateKbps > 0) AudioBitrateEstimator.formatKbps(resolvedBitrateKbps, isEstimatedBitrate) else null,
                     if (resolvedDurationMs > 0L) HashUtils.formatDuration((resolvedDurationMs / 1000L).toInt()) else null,
                     if (track.playCount > 0) "${track.playCount} plays" else null
                 ).joinToString(" • ")
@@ -778,7 +801,7 @@ private fun MusicLibrarySongCard(
 @Composable
 private fun MusicLibraryMiniPlayer(
     title: String,
-    artist: String,
+    artist: String?,
     formatLabel: String,
     trackId: String,
     artworkPath: String?,
@@ -827,14 +850,16 @@ private fun MusicLibraryMiniPlayer(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = artist,
-                fontFamily = RobotoBoldFontFamily,
-                fontSize = 12.sp,
-                color = colors.onAccent.copy(alpha = 0.85f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (!artist.isNullOrBlank()) {
+                Text(
+                    text = artist,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontSize = 12.sp,
+                    color = colors.onAccent.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (formatLabel.isNotBlank()) {
                 Text(
                     text = formatLabel.uppercase(),

@@ -20,6 +20,7 @@ import androidx.media3.session.SessionToken
 import com.example.core.prefs.AppSettingsRepository
 import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.HashUtils
+import com.example.database.AudioMetadataExtractionStatus
 import com.example.database.CloudFileEntity
 import com.example.storage.CloudOperationsRepository
 import com.example.storage.StorageRepository
@@ -32,16 +33,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -120,6 +126,7 @@ class AudioPlaybackController @Inject constructor(
     private var nextTrackPrebufferJob: Job? = null
     private var recoveryJob: Job? = null
     private var streamHeaderJob: Job? = null
+    private var streamBackfillJob: Job? = null
     private var activeUnpinnedTrackRef: Pair<String, Int?>? = null
 
     private var latestCloudTracks: List<CloudFileEntity> = emptyList()
@@ -350,20 +357,31 @@ class AudioPlaybackController @Inject constructor(
         }
 
         scope.launch {
-            val cachedRoomMap = audioMetadataReader.loadAllCachedFromRoom()
-            if (cachedRoomMap.isNotEmpty()) {
-                _state.update { current ->
-                    val merged = cachedRoomMap.toMutableMap()
-                    current.trackMetadataMap.forEach { (id, live) ->
-                        val prev = merged[id]
-                        if (prev == null || (live.lastVerifiedMs >= prev.lastVerifiedMs)) {
-                            merged[id] = live
+            audioMetadataReader.observeAllCachedMetadata()
+                .distinctUntilChanged()
+                .collect { cachedRoomMap ->
+                    var mapChanged = false
+                    _state.update { current ->
+                        val merged = current.trackMetadataMap.toMutableMap()
+                        for ((id, incoming) in cachedRoomMap) {
+                            val existing = merged[id]
+                            val next = mergeAudioTrackMeta(existing, incoming)
+                            if (existing != next) {
+                                merged[id] = next
+                                mapChanged = true
+                            }
                         }
+                        if (!mapChanged) return@update current
+                        val updatedActiveMeta = current.activeMusicTrack?.id?.let { merged[it] } ?: current.activeMeta
+                        current.copy(
+                            trackMetadataMap = merged,
+                            activeMeta = updatedActiveMeta
+                        )
                     }
-                    current.copy(trackMetadataMap = merged)
+                    if (mapChanged) {
+                        rebuildLibraryAndState(applyColdStartRestore = false)
+                    }
                 }
-                rebuildLibraryAndState(applyColdStartRestore = false)
-            }
         }
 
         scope.launch {
@@ -585,7 +603,7 @@ class AudioPlaybackController @Inject constructor(
         }
     }
 
-    fun prefetchMetadataForTracks(tracks: List<CloudFileEntity>) {
+    fun prefetchMetadataForTracks(tracks: List<CloudFileEntity>, forceRefresh: Boolean = false) {
         if (tracks.isEmpty()) return
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.IO) {
@@ -596,13 +614,9 @@ class AudioPlaybackController @Inject constructor(
                 val merged = current.trackMetadataMap.toMutableMap()
                 for ((id, candidate) in initialMap) {
                     val existing = merged[id]
-                    if (existing == null ||
-                        (existing.artworkPath == null && candidate.artworkPath != null) ||
-                        (existing.durationMs <= 0L && candidate.durationMs > 0L) ||
-                        (existing.extractionStatus !in AudioMetadataReader.VERIFIED_STATUSES &&
-                            candidate.extractionStatus in AudioMetadataReader.VERIFIED_STATUSES)
-                    ) {
-                        merged[id] = candidate
+                    val next = mergeAudioTrackMeta(existing, candidate)
+                    if (existing != next) {
+                        merged[id] = next
                     }
                 }
                 current.copy(trackMetadataMap = merged)
@@ -636,7 +650,7 @@ class AudioPlaybackController @Inject constructor(
 
             for (track in tracks) {
                 if (!isActive) break
-                val meta = audioMetadataReader.readMetadata(track)
+                val meta = audioMetadataReader.readMetadata(track, forceVerify = forceRefresh)
                 pendingBatch[track.internalId] = meta
                 val now = System.currentTimeMillis()
                 if (pendingBatch.size >= 8 || now - lastFlushMs >= 120L) {
@@ -648,28 +662,158 @@ class AudioPlaybackController @Inject constructor(
                 rebuildLibraryAndState(applyColdStartRestore = false)
             }
         }
+        launchBackgroundStreamMetadataBackfill(tracks = tracks, forceRefresh = forceRefresh)
+    }
+
+    private fun launchBackgroundStreamMetadataBackfill(
+        tracks: List<CloudFileEntity>,
+        forceRefresh: Boolean
+    ) {
+        if (tracks.isEmpty()) return
+        streamBackfillJob?.cancel()
+        streamBackfillJob = scope.launch(Dispatchers.IO) {
+            if (!forceRefresh) {
+                delay(150L)
+            }
+            val candidates = tracks.filter { track ->
+                !track.isDeleted &&
+                    track.isAudio &&
+                    !track.isClientEncrypted &&
+                    track.localCachedPath.isNullOrBlank() &&
+                    (track.telegramFileId != null || !track.telegramRemoteFileId.isNullOrBlank() || track.telegramMessageId > 0L) &&
+                    audioMetadataReader.isStreamHeaderBackfillNeededAsync(track, forceRefresh = forceRefresh)
+            }.sortedBy { track ->
+                val meta = _state.value.trackMetadataMap[track.internalId]
+                val unresolvedTitleOrArtist = meta == null ||
+                    meta.title.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true) ||
+                    AudioMetadataNormalizer.isInternalOrTechnicalCode(meta.title) ||
+                    meta.artist.isNullOrBlank()
+                val fmt = MusicQueueEngine.inferAudioFormatLabel(track.originalFilename, track.mimeType)
+                when {
+                    unresolvedTitleOrArtist && fmt == "WAV" -> 0
+                    unresolvedTitleOrArtist -> 1
+                    fmt in setOf("WAV", "FLAC", "M4A", "MP3") -> 2
+                    else -> 3
+                }
+            }
+            if (candidates.isEmpty()) return@launch
+
+            val semaphore = Semaphore(2)
+            coroutineScope {
+                candidates.map { track ->
+                    async {
+                        semaphore.withPermit {
+                            if (!isActive) return@withPermit
+                            try {
+                                val fileId = track.telegramFileId
+                                    ?: storageRepository.refreshLiveTdLibFileId(track.internalId)?.first
+                                    ?: return@withPermit
+                                val streamUri = TdLibVideoDataSource.buildCloudStreamUri(
+                                    fileId = fileId,
+                                    internalId = track.internalId,
+                                    fileSize = track.fileSize
+                                )
+                                streamingAudioHeaderFetcher.fetchAndCacheHeaderMetadata(
+                                    cloudFile = track,
+                                    streamUri = streamUri,
+                                    forceRefresh = forceRefresh
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // Best-effort background enrichment; never crash library sync.
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    private fun extractionStatusRank(status: String?): Int = when (status) {
+        AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name -> 5
+        AudioMetadataExtractionStatus.VERIFIED_MEDIASTORE.name -> 4
+        AudioMetadataExtractionStatus.VERIFIED_CACHED.name -> 3
+        AudioMetadataExtractionStatus.FALLBACK_FILENAME.name -> 2
+        AudioMetadataExtractionStatus.ERROR.name -> 1
+        else -> 0
     }
 
     private fun mergeAudioTrackMeta(existing: AudioTrackMeta?, incoming: AudioTrackMeta): AudioTrackMeta {
         if (existing == null) return incoming
-        return incoming.copy(
-            title = incoming.title.takeUnless {
+        val incomingRank = extractionStatusRank(incoming.extractionStatus)
+        val existingRank = extractionStatusRank(existing.extractionStatus)
+        val preferIncomingText = incomingRank > existingRank ||
+            (incomingRank == existingRank && incoming.lastVerifiedMs >= existing.lastVerifiedMs)
+
+        val incomingCleanTitle = incoming.title.takeUnless {
+            it.isBlank() ||
                 AudioMetadataNormalizer.isInternalOrTechnicalCode(it) ||
-                    it.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true)
-            } ?: existing.title,
-            artist = incoming.artist ?: existing.artist,
-            albumArtist = incoming.albumArtist ?: existing.albumArtist,
-            album = incoming.album ?: existing.album,
+                it.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true)
+        }
+        val existingCleanTitle = existing.title.takeUnless {
+            it.isBlank() ||
+                AudioMetadataNormalizer.isInternalOrTechnicalCode(it) ||
+                it.equals(AudioMetadataNormalizer.DEFAULT_TRACK_TITLE, ignoreCase = true)
+        }
+        val mergedTitle = if (preferIncomingText) {
+            incomingCleanTitle ?: existingCleanTitle ?: incoming.title
+        } else {
+            existingCleanTitle ?: incomingCleanTitle ?: existing.title
+        }
+
+        val mergedArtist = if (preferIncomingText) {
+            incoming.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: existing.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+        } else {
+            existing.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: incoming.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+        }
+        val mergedAlbumArtist = if (preferIncomingText) {
+            incoming.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: existing.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+        } else {
+            existing.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                ?: incoming.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+        }
+        val mergedAlbum = if (preferIncomingText) {
+            incoming.album?.takeIf { it.isNotBlank() } ?: existing.album
+        } else {
+            existing.album?.takeIf { it.isNotBlank() } ?: incoming.album
+        }
+        val mergedArtPath = when {
+            incoming.hasHighResArt && !incoming.artworkPath.isNullOrBlank() -> incoming.artworkPath
+            existing.hasHighResArt && !existing.artworkPath.isNullOrBlank() -> existing.artworkPath
+            !incoming.artworkPath.isNullOrBlank() -> incoming.artworkPath
+            else -> existing.artworkPath
+        }
+        val mergedBitrate = when {
+            incoming.bitrateKbps > 0 && !incoming.isBitrateEstimated -> incoming.bitrateKbps to false
+            existing.bitrateKbps > 0 && !existing.isBitrateEstimated -> existing.bitrateKbps to false
+            incoming.bitrateKbps > 0 -> incoming.bitrateKbps to incoming.isBitrateEstimated
+            else -> existing.bitrateKbps to existing.isBitrateEstimated
+        }
+        val chosenStatus = if (incomingRank >= existingRank) incoming.extractionStatus else existing.extractionStatus
+
+        return incoming.copy(
+            title = mergedTitle,
+            artist = mergedArtist,
+            albumArtist = mergedAlbumArtist,
+            album = mergedAlbum,
             trackNumber = incoming.trackNumber ?: existing.trackNumber,
             discNumber = incoming.discNumber ?: existing.discNumber,
             year = incoming.year ?: existing.year,
             genre = incoming.genre ?: existing.genre,
             durationMs = if (incoming.durationMs > 0L) incoming.durationMs else existing.durationMs,
-            artworkPath = incoming.artworkPath ?: existing.artworkPath,
+            artworkPath = mergedArtPath,
             sampleRateHz = if (incoming.sampleRateHz > 0) incoming.sampleRateHz else existing.sampleRateHz,
             bitDepth = if (incoming.bitDepth > 0) incoming.bitDepth else existing.bitDepth,
             channels = if (incoming.channels > 0) incoming.channels else existing.channels,
-            bitrateKbps = if (incoming.bitrateKbps > 0) incoming.bitrateKbps else existing.bitrateKbps
+            bitrateKbps = mergedBitrate.first,
+            isBitrateEstimated = mergedBitrate.second,
+            hasHighResArt = incoming.hasHighResArt || existing.hasHighResArt,
+            extractionStatus = chosenStatus,
+            lastVerifiedMs = maxOf(incoming.lastVerifiedMs, existing.lastVerifiedMs)
         )
     }
 
@@ -874,7 +1018,10 @@ class AudioPlaybackController @Inject constructor(
                             if (current.activeMusicTrack?.id != track.id) return@update current
                             val normalizedMeta = meta.copy(
                                 title = cleanTitle,
-                                artist = AudioMetadataNormalizer.cleanDisplayArtist(meta.artist, track.filename)
+                                artist = AudioMetadataNormalizer.cleanDisplayArtist(
+                                    meta.artist ?: meta.albumArtist,
+                                    track.filename
+                                )
                             )
                             val updatedMetaMap = current.trackMetadataMap + (track.id to normalizedMeta)
                             current.copy(
@@ -943,14 +1090,7 @@ class AudioPlaybackController @Inject constructor(
     private fun applyEnrichedTrackMeta(trackId: String, updated: AudioTrackMeta) {
         _state.update { current ->
             val prevMeta = current.trackMetadataMap[trackId]
-            val mergedMeta = if (prevMeta != null && prevMeta.hasHighResArt && !updated.hasHighResArt) {
-                updated.copy(
-                    artworkPath = prevMeta.artworkPath ?: updated.artworkPath,
-                    hasHighResArt = true
-                )
-            } else {
-                updated
-            }
+            val mergedMeta = mergeAudioTrackMeta(prevMeta, updated)
             val nextMetaMap = current.trackMetadataMap + (trackId to mergedMeta)
             val nextQueue = current.musicQueue.map { item ->
                 if (item.id == trackId) {
@@ -1541,7 +1681,7 @@ class AudioPlaybackController @Inject constructor(
     fun scanMediaLibrary() {
         val currentCloud = latestCloudTracks
         _state.update { it.copy(statusBanner = "Scanning music library...") }
-        prefetchMetadataForTracks(currentCloud)
+        prefetchMetadataForTracks(currentCloud, forceRefresh = true)
         scope.launch {
             delay(450L)
             val count = _state.value.musicQueue.size

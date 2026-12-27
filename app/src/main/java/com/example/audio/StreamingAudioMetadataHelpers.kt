@@ -431,18 +431,29 @@ object StreamingHeaderProbe {
     ): Int? {
         var pos = 12
         var chunks = 0
-        while (pos + 8 <= loadedLength && chunks < 32) {
+        while (pos + 8 <= loadedLength && chunks < 64) {
             chunks++
             val chunkId = String(loaded, pos, 4, StandardCharsets.ISO_8859_1)
             val chunkSize = (loaded[pos + 4].toLong() and 0xFFL) or
                 ((loaded[pos + 5].toLong() and 0xFFL) shl 8) or
                 ((loaded[pos + 6].toLong() and 0xFFL) shl 16) or
                 ((loaded[pos + 7].toLong() and 0xFFL) shl 24)
+            if (chunkSize < 0L || chunkSize > Int.MAX_VALUE.toLong()) return null
             val padded = chunkSize + (if ((chunkSize and 1L) != 0L) 1L else 0L)
             val endLong = pos.toLong() + 8L + padded
+            if (endLong <= pos.toLong() || endLong > Int.MAX_VALUE.toLong()) return null
             if (chunkId.equals("data", ignoreCase = true)) {
-                // Reached PCM payload; stop prefix reads cleanly
-                return null
+                // Only expand past `data` when the entire audio payload fits comfortably inside safeCap
+                // (so post-data LIST/INFO or id3 chunks on small WAVs are still captured without
+                // ever downloading large lossless WAV files).
+                if (endLong > safeCap.toLong()) {
+                    return null
+                }
+                if (endLong > loadedLength.toLong()) {
+                    return min(endLong + 4096L, safeCap.toLong()).toInt().takeIf { it > loadedLength }
+                }
+                pos = endLong.toInt()
+                continue
             }
             if (endLong > loadedLength.toLong()) {
                 return min(endLong, safeCap.toLong()).toInt().takeIf { it > loadedLength }

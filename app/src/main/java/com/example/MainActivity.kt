@@ -1439,6 +1439,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             composable<SearchRoute> {
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
+                                val audioTrackMetaMap by viewModel.audioTrackMetaMap.collectAsStateWithLifecycle()
                                 SmartSearchScreen(
                                     allFiles = allFiles,
                                     folders = folders,
@@ -1448,7 +1449,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onDownloadFile = { id -> viewModel.downloadFile(id, true) },
                                     onShareMultiple = viewModel::shareMultipleFiles,
                                     onDeleteFiles = viewModel::moveToRecycleBin,
-                                    onRequestThumb = viewModel::ensureThumbnail
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    audioTrackMetaMap = audioTrackMetaMap
                                 )
                             }
 
@@ -1639,7 +1641,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     initialShowNowPlaying = musicRoute.openNowPlaying,
                                     onDownloadTrack = { id -> viewModel.downloadMusicTracks(listOf(id)) },
                                     onDownloadTracks = viewModel::downloadMusicTracks,
-                                    onDeleteTracks = viewModel::deleteMusicTracksBulk
+                                    onDeleteTracks = viewModel::deleteMusicTracksBulk,
+                                    onRescanMetadata = viewModel::scanMusicMedia
                                 )
                             }
 
@@ -1651,6 +1654,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 }
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
                                 val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+                                val audioTrackMetaMap by viewModel.audioTrackMetaMap.collectAsStateWithLifecycle()
                                 CloudCategoryFilesScreen(
                                     category = category,
                                     allFiles = allFiles,
@@ -1662,7 +1666,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onShareFile = { file -> shareTargetFile = file },
                                     onShareMultiple = viewModel::shareMultipleFiles,
                                     onDeleteFiles = viewModel::moveToRecycleBin,
-                                    onRequestThumb = viewModel::ensureThumbnail
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    audioTrackMetaMap = audioTrackMetaMap
                                 )
                             }
                         }

@@ -58,7 +58,7 @@ class StreamingAudioHeaderFetcher @Inject constructor(
         forceRefresh: Boolean = false
     ): AudioTrackMeta? = withContext(Dispatchers.IO) {
         val trackKey = cloudFile.internalId
-        if (!forceRefresh && audioMetadataReader.hasVerifiedEmbeddedArt(cloudFile)) {
+        if (!audioMetadataReader.isStreamHeaderBackfillNeededAsync(cloudFile, forceRefresh = forceRefresh)) {
             return@withContext null
         }
         if (!inFlightKeys.add(trackKey)) {
@@ -67,23 +67,58 @@ class StreamingAudioHeaderFetcher @Inject constructor(
         try {
             currentCoroutineContext().ensureActive()
             val maxCapBytes = StreamingHeaderProbe.HARD_MAX_HEADER_BYTES
-            val prefixBytes = when (streamUri.scheme?.lowercase()) {
+            val scheme = streamUri.scheme?.lowercase()
+            val prefixBytes = when (scheme) {
                 "televault-stream" -> readTdLibPrefix(cloudFile, streamUri, maxCapBytes)
                 "http", "https" -> readHttpRangePrefix(streamUri.toString(), maxCapBytes)
                 else -> null
             }
             if (prefixBytes == null || prefixBytes.size < 12) {
+                audioMetadataReader.markStreamHeaderAttempted(cloudFile, isTransientError = prefixBytes == null)
                 return@withContext null
             }
             currentCoroutineContext().ensureActive()
-            val parsed = AudioTagParser.parseFromBytes(prefixBytes)
+            var parsed = AudioTagParser.parseFromBytes(prefixBytes)
+
+            val isWavRiff = prefixBytes.size >= 12 &&
+                prefixBytes[0] == 'R'.code.toByte() &&
+                prefixBytes[1] == 'I'.code.toByte() &&
+                prefixBytes[2] == 'F'.code.toByte() &&
+                prefixBytes[3] == 'F'.code.toByte() &&
+                prefixBytes[8] == 'W'.code.toByte() &&
+                prefixBytes[9] == 'A'.code.toByte() &&
+                prefixBytes[10] == 'V'.code.toByte() &&
+                prefixBytes[11] == 'E'.code.toByte()
+            val needsWavTail = isWavRiff &&
+                parsed.title.isNullOrBlank() &&
+                parsed.artist.isNullOrBlank() &&
+                parsed.album.isNullOrBlank() &&
+                parsed.artworkBytes == null
+            val knownSize = streamUri.getQueryParameter("size")?.toLongOrNull()
+                ?: cloudFile.fileSize.coerceAtLeast(0L)
+            if (needsWavTail && scheme == "televault-stream" && knownSize > prefixBytes.size.toLong()) {
+                val tailBytes = readTdLibWavTail(
+                    cloudFile = cloudFile,
+                    streamUri = streamUri,
+                    knownSize = knownSize,
+                    prefixEndOffset = prefixBytes.size.toLong()
+                )
+                if (tailBytes != null && tailBytes.size >= 16) {
+                    val tailParsed = AudioTagParser.parseWavTrailingChunks(tailBytes)
+                    parsed = mergeParsedTags(primary = tailParsed, secondary = parsed)
+                }
+            }
+
             val hasUsefulData = parsed.artworkBytes != null ||
                 !parsed.title.isNullOrBlank() ||
                 !parsed.artist.isNullOrBlank() ||
+                !parsed.albumArtist.isNullOrBlank() ||
                 !parsed.album.isNullOrBlank() ||
+                !parsed.genre.isNullOrBlank() ||
                 parsed.sampleRateHz > 0 ||
                 parsed.durationMs > 0L
             if (!hasUsefulData) {
+                audioMetadataReader.markStreamHeaderAttempted(cloudFile, isTransientError = false)
                 return@withContext null
             }
             audioMetadataReader.saveExtractedStreamTags(
@@ -96,9 +131,83 @@ class StreamingAudioHeaderFetcher @Inject constructor(
             throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "Stream header extraction skipped for ${cloudFile.internalId}: ${t.message}")
+            runCatching { audioMetadataReader.markStreamHeaderAttempted(cloudFile, isTransientError = true) }
             null
         } finally {
             inFlightKeys.remove(trackKey)
+        }
+    }
+
+    private fun mergeParsedTags(primary: ParsedAudioTags, secondary: ParsedAudioTags): ParsedAudioTags {
+        return ParsedAudioTags(
+            title = primary.title ?: secondary.title,
+            artist = primary.artist ?: secondary.artist,
+            albumArtist = primary.albumArtist ?: secondary.albumArtist,
+            album = primary.album ?: secondary.album,
+            trackNumber = primary.trackNumber ?: secondary.trackNumber,
+            discNumber = primary.discNumber ?: secondary.discNumber,
+            year = primary.year ?: secondary.year,
+            genre = primary.genre ?: secondary.genre,
+            durationMs = if (primary.durationMs > 0L) primary.durationMs else secondary.durationMs,
+            sampleRateHz = if (primary.sampleRateHz > 0) primary.sampleRateHz else secondary.sampleRateHz,
+            bitDepth = if (primary.bitDepth > 0) primary.bitDepth else secondary.bitDepth,
+            channels = if (primary.channels > 0) primary.channels else secondary.channels,
+            bitrateKbps = if (primary.bitrateKbps > 0) primary.bitrateKbps else secondary.bitrateKbps,
+            artworkBytes = primary.artworkBytes ?: secondary.artworkBytes,
+            artworkMimeType = primary.artworkMimeType ?: secondary.artworkMimeType,
+            embeddedArtworkBytes = maxOf(primary.embeddedArtworkBytes, secondary.embeddedArtworkBytes)
+        )
+    }
+
+    @OptIn(UnstableApi::class)
+    private suspend fun readTdLibWavTail(
+        cloudFile: CloudFileEntity,
+        streamUri: Uri,
+        knownSize: Long,
+        prefixEndOffset: Long
+    ): ByteArray? {
+        if (knownSize <= prefixEndOffset) return null
+        val tailStart = maxOf(prefixEndOffset, knownSize - MAX_WAV_TAIL_BYTES)
+        val tailLen = (knownSize - tailStart).toInt()
+        if (tailLen < 16) return null
+        val fileId = TdLibVideoDataSource.parseFileId(streamUri)
+            ?: cloudFile.telegramFileId
+            ?: return null
+        val refresher: suspend () -> Int? = {
+            storageRepository.refreshLiveTdLibFileId(cloudFile.internalId)?.first
+        }
+        val source = TdLibVideoDataSource(
+            tdLibGateway = tdLibGateway,
+            fileId = fileId,
+            knownSize = knownSize,
+            deleteTdLibTempOnClose = false,
+            refreshFileId = refresher
+        )
+        return try {
+            val acc = ByteArrayOutputStream(tailLen)
+            val chunk = ByteArray(16 * 1024)
+            val dataSpec = DataSpec.Builder()
+                .setUri(streamUri)
+                .setPosition(tailStart)
+                .setLength(tailLen.toLong())
+                .build()
+            source.open(dataSpec)
+            var total = 0
+            while (total < tailLen) {
+                currentCoroutineContext().ensureActive()
+                val toRead = min(chunk.size, tailLen - total)
+                val n = source.read(chunk, 0, toRead)
+                if (n == C.RESULT_END_OF_INPUT || n <= 0) break
+                acc.write(chunk, 0, n)
+                total += n
+            }
+            acc.toByteArray().takeIf { it.size >= 16 }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { source.close() }
         }
     }
 
@@ -264,5 +373,6 @@ class StreamingAudioHeaderFetcher @Inject constructor(
 
     companion object {
         private const val TAG = "StreamHeaderFetcher"
+        private const val MAX_WAV_TAIL_BYTES = 256L * 1024L
     }
 }

@@ -238,6 +238,9 @@ class ChannelSyncEngine @Inject constructor(
     private val _syncState = MutableStateFlow(SyncProgressState())
     val syncState: StateFlow<SyncProgressState> = _syncState.asStateFlow()
 
+    @Volatile
+    var attachedAudioMetadataReader: com.example.audio.AudioMetadataReader? = null
+
     suspend fun reconstructFromChannelHistory(channelIdOverride: Long? = null): Result<SyncProgressState> =
         syncMutex.withLock {
             withContext(Dispatchers.IO) {
@@ -405,6 +408,13 @@ class ChannelSyncEngine @Inject constructor(
                                 recoveredFiles.add(entity)
                                 pageBatchEntities.add(entity)
                                 latestScannedByInternalId[entity.internalId] = entity
+                                if (entity.isAudio && (!msg.audioTitle.isNullOrBlank() || !msg.audioPerformer.isNullOrBlank())) {
+                                    attachedAudioMetadataReader?.cacheTelegramExplicitMetadata(
+                                        file = entity,
+                                        telegramTitle = msg.audioTitle,
+                                        telegramPerformer = msg.audioPerformer
+                                    )
+                                }
                             }
 
                             // Progressive batch emit: write changed items from this batch immediately so UI shows files right away
@@ -711,6 +721,13 @@ class ChannelSyncEngine @Inject constructor(
                     merged.add(entity)
                     pageEntities.add(entity)
                     latestScannedById[entity.internalId] = entity
+                    if (entity.isAudio && (!msg.audioTitle.isNullOrBlank() || !msg.audioPerformer.isNullOrBlank())) {
+                        attachedAudioMetadataReader?.cacheTelegramExplicitMetadata(
+                            file = entity,
+                            telegramTitle = msg.audioTitle,
+                            telegramPerformer = msg.audioPerformer
+                        )
+                    }
                 }
 
                 // Progressive UI emission: emit changed items from this page immediately

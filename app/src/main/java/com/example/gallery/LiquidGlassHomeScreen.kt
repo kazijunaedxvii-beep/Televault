@@ -1676,11 +1676,10 @@ private fun NeuHomeFileCard(
     }
     val artistText = remember(file.internalId, file.originalFilename, file.isAudio, trackMeta) {
         if (file.isAudio) {
-            com.example.audio.AudioMetadataNormalizer.displayArtistOrDefault(
-                com.example.audio.AudioMetadataNormalizer.cleanDisplayArtist(
-                    trackMeta?.artist,
-                    file.originalFilename
-                )
+            com.example.audio.AudioMetadataNormalizer.cleanDisplayArtist(
+                trackMeta?.artist?.takeUnless { com.example.audio.AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                    ?: trackMeta?.albumArtist?.takeUnless { com.example.audio.AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
+                file.originalFilename
             )
         } else null
     }

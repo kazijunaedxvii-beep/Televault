@@ -510,8 +510,13 @@ fun MusicAlbumsTabContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val displayAlbumArtist = AudioMetadataNormalizer.displayArtistOrNull(album.artist)
+                            val albumMetaLine = listOfNotNull(
+                                displayAlbumArtist,
+                                "${album.tracks.size} song${if (album.tracks.size == 1) "" else "s"}"
+                            ).joinToString(" • ")
                             Text(
-                                text = "${album.artist} • ${album.tracks.size} songs",
+                                text = albumMetaLine,
                                 fontFamily = RobotoBoldFontFamily,
                                 fontWeight = FontWeight.Normal,
                                 fontSize = 13.sp,
@@ -618,9 +623,10 @@ private fun MusicAlbumGridCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (showArtist) {
+                val displayAlbumArtist = AudioMetadataNormalizer.displayArtistOrNull(album.artist)
+                if (showArtist && displayAlbumArtist != null) {
                     Text(
-                        text = album.artist,
+                        text = displayAlbumArtist,
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Normal,
                         fontSize = 12.sp,
@@ -790,8 +796,16 @@ fun MusicSongsTabContent(
                 items(songs, key = { it.id }) { track ->
                     val colors = TeleVaultTheme.colors
                     val liveMeta = liveMetaMap[track.id]
-                    val title = AudioMetadataNormalizer.cleanDisplayTitle(liveMeta?.title ?: track.title, track.filename)
-                    val artist = AudioMetadataNormalizer.displayArtistOrDefault(liveMeta?.artist ?: track.artist)
+                    val title = AudioMetadataNormalizer.cleanDisplayTitle(
+                        liveMeta?.title?.takeIf { it.isNotBlank() } ?: track.title,
+                        track.filename
+                    )
+                    val artist = AudioMetadataNormalizer.displayArtistOrNull(
+                        liveMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                            ?: track.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                            ?: liveMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                            ?: track.albumArtist
+                    )
                     Column(
                         modifier = Modifier
                             .clip(RoundedCornerShape(MusicPlayerPalette.CoverRadius))
@@ -817,15 +831,17 @@ fun MusicSongsTabContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = artist,
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Normal,
-                            fontSize = 12.sp,
-                            color = colors.mutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (artist != null) {
+                            Text(
+                                text = artist,
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Normal,
+                                fontSize = 12.sp,
+                                color = colors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -855,18 +871,15 @@ fun MusicMockupSongRow(
         liveMeta?.title?.takeIf { it.isNotBlank() } ?: track.title,
         track.filename
     )
-    val artist = AudioMetadataNormalizer.displayArtistOrDefault(
+    val artist = AudioMetadataNormalizer.displayArtistOrNull(
         liveMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
             ?: track.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
             ?: liveMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
             ?: track.albumArtist
     )
     val durationMs = liveMeta?.durationMs?.takeIf { it > 0L } ?: track.durationMs
-    val metaLine = if (durationMs > 0L) {
-        "$artist • ${HashUtils.formatDuration((durationMs / 1000L).toInt())}"
-    } else {
-        artist
-    }
+    val durationText = if (durationMs > 0L) HashUtils.formatDuration((durationMs / 1000L).toInt()) else null
+    val metaLine = listOfNotNull(artist, durationText).joinToString(" • ")
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -898,16 +911,18 @@ fun MusicMockupSongRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = metaLine,
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Normal,
-                fontSize = 13.sp,
-                color = colors.mutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (metaLine.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = metaLine,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 13.sp,
+                    color = colors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         Box {
             Box(

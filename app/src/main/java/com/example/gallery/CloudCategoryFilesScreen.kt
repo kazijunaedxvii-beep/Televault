@@ -58,6 +58,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.audio.AudioBitrateEstimator
+import com.example.audio.AudioMetadataNormalizer
+import com.example.audio.AudioTrackMeta
+import com.example.audio.MusicQueueEngine
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
 import com.example.sync.SyncProgressState
@@ -86,7 +90,8 @@ fun CloudCategoryFilesScreen(
     onShareFile: (CloudFileEntity) -> Unit = {},
     onShareMultiple: (List<String>) -> Unit = {},
     onDeleteFiles: (List<String>) -> Unit = {},
-    onRequestThumb: (CloudFileEntity) -> Unit = {}
+    onRequestThumb: (CloudFileEntity) -> Unit = {},
+    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap()
 ) {
     val colors = TeleVaultTheme.colors
     val context = LocalContext.current
@@ -299,6 +304,7 @@ fun CloudCategoryFilesScreen(
                     val isSelected = file.internalId in selectedIds
                     CloudCategoryFileRow(
                         file = file,
+                        audioMeta = if (file.isAudio) audioTrackMetaMap[file.internalId] else null,
                         accentColor = accentColor,
                         selectionMode = selectionMode,
                         isSelected = isSelected,
@@ -388,6 +394,7 @@ private fun CategoryStatTile(
 @Composable
 private fun CloudCategoryFileRow(
     file: CloudFileEntity,
+    audioMeta: AudioTrackMeta?,
     accentColor: androidx.compose.ui.graphics.Color,
     selectionMode: Boolean,
     isSelected: Boolean,
@@ -400,15 +407,16 @@ private fun CloudCategoryFileRow(
     context: android.content.Context
 ) {
     val colors = TeleVaultTheme.colors
-    val thumbPath = remember(file.thumbnailLocalPath, file.localCachedPath, file.isImage) {
-        file.thumbnailLocalPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+    val thumbPath = remember(audioMeta?.artworkPath, file.thumbnailLocalPath, file.localCachedPath, file.isImage) {
+        audioMeta?.artworkPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+            ?: file.thumbnailLocalPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
             ?: if (file.isImage) {
                 file.localCachedPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
             } else null
     }
 
     LaunchedEffect(file.internalId, thumbPath) {
-        if (thumbPath == null && (file.isImage || file.isVideo) && file.thumbnailFileId != null) {
+        if (thumbPath == null && (file.isImage || file.isVideo || file.isAudio) && file.thumbnailFileId != null) {
             onRequestThumb()
         }
     }
@@ -479,9 +487,34 @@ private fun CloudCategoryFileRow(
 
             Spacer(Modifier.width(12.dp))
 
+            val rowTitle = if (file.isAudio) {
+                AudioMetadataNormalizer.cleanDisplayTitle(audioMeta?.title, file.originalFilename)
+            } else {
+                file.originalFilename
+            }
+            val rowArtist = if (file.isAudio) {
+                AudioMetadataNormalizer.displayArtistOrNull(
+                    AudioMetadataNormalizer.cleanDisplayArtist(
+                        audioMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
+                            ?: audioMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
+                        file.originalFilename
+                    )
+                )
+            } else null
+            val rowSizeOrQuality = if (file.isAudio) {
+                val fmt = MusicQueueEngine.inferAudioFormatLabel(file.originalFilename, file.mimeType)
+                val kbpsText = audioMeta?.bitrateKbps?.takeIf { it > 0 }?.let { kbps ->
+                    AudioBitrateEstimator.formatKbps(kbps, audioMeta.isBitrateEstimated)
+                }
+                listOfNotNull(fmt.takeIf { it.isNotBlank() }, kbpsText, HashUtils.formatBytes(file.fileSize))
+                    .joinToString(" • ")
+            } else {
+                HashUtils.formatBytes(file.fileSize)
+            }
+
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = file.originalFilename,
+                    text = rowTitle,
                     fontFamily = RobotoBoldFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
@@ -489,18 +522,30 @@ private fun CloudCategoryFileRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (!rowArtist.isNullOrBlank()) {
+                    Text(
+                        text = rowArtist,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        color = colors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(Modifier.height(2.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = HashUtils.formatBytes(file.fileSize),
+                        text = rowSizeOrQuality,
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Medium,
                         fontSize = 12.sp,
                         color = colors.mutedText,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Icon(
                         imageVector = Icons.Outlined.CloudDone,

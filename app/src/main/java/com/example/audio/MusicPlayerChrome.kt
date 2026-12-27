@@ -284,7 +284,7 @@ fun MusicMockupMiniPlayer(
         liveMeta?.title?.takeIf { it.isNotBlank() } ?: track.title,
         track.filename
     )
-    val artist = AudioMetadataNormalizer.displayArtistOrDefault(
+    val artist = AudioMetadataNormalizer.displayArtistOrNull(
         liveMeta?.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
             ?: track.artist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
             ?: liveMeta?.albumArtist?.takeUnless { AudioMetadataNormalizer.isInternalOrTechnicalCode(it) }
@@ -335,15 +335,17 @@ fun MusicMockupMiniPlayer(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = artist,
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Normal,
-                        fontSize = 13.sp,
-                        color = colors.mutedText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (!artist.isNullOrBlank()) {
+                        Text(
+                            text = artist,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 13.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 Box(
@@ -636,14 +638,16 @@ fun MusicSideDrawer(
     val title = activeTrack?.let {
         AudioMetadataNormalizer.cleanDisplayTitle(activeMeta?.title ?: it.title, it.filename)
     } ?: "TeleVault Music"
-    val artist = activeTrack?.let {
-        AudioMetadataNormalizer.displayArtistOrDefault(
+    val artist = if (activeTrack != null) {
+        AudioMetadataNormalizer.displayArtistOrNull(
             activeMeta?.artist?.takeUnless { a -> AudioMetadataNormalizer.isInternalOrTechnicalCode(a) }
-                ?: it.artist?.takeUnless { a -> AudioMetadataNormalizer.isInternalOrTechnicalCode(a) }
+                ?: activeTrack.artist?.takeUnless { a -> AudioMetadataNormalizer.isInternalOrTechnicalCode(a) }
                 ?: activeMeta?.albumArtist?.takeUnless { a -> AudioMetadataNormalizer.isInternalOrTechnicalCode(a) }
-                ?: it.albumArtist
+                ?: activeTrack.albumArtist
         )
-    } ?: "Free • All features unlocked"
+    } else {
+        "Free • All features unlocked"
+    }
 
     Column(
         modifier = modifier
@@ -685,16 +689,18 @@ fun MusicSideDrawer(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = artist,
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 13.sp,
-                    color = colors.mutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (!artist.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = artist,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 13.sp,
+                        color = colors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 

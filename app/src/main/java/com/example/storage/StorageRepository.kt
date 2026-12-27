@@ -181,6 +181,8 @@ class StorageRepository @Inject constructor(
     var attachedCheckpointDao: com.example.database.CloudDuplicateCheckpointDao? = null
     @Volatile
     var attachedDeleteLogDao: com.example.database.CloudDuplicateDeleteLogDao? = null
+    @Volatile
+    var attachedAudioMetadataReader: com.example.audio.AudioMetadataReader? = null
     private val galleryExportPrefs by lazy {
         context.getSharedPreferences("transfer_gallery_exports_v1", Context.MODE_PRIVATE)
     }
@@ -5325,6 +5327,13 @@ class StorageRepository @Inject constructor(
             versionNumber = resolvedVersion
         )
         cloudFileDao.upsert(entity)
+        if (entity.isAudio && (!record.audioTitle.isNullOrBlank() || !record.audioPerformer.isNullOrBlank())) {
+            attachedAudioMetadataReader?.cacheTelegramExplicitMetadata(
+                file = entity,
+                telegramTitle = record.audioTitle,
+                telegramPerformer = record.audioPerformer
+            )
+        }
     }
 
     suspend fun clearAllLocalUserData() = withContext(Dispatchers.IO) {
