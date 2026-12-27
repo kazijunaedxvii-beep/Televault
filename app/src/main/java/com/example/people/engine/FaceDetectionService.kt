@@ -49,7 +49,7 @@ class FaceDetectionService(
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.08f)
+            .setMinFaceSize(0.05f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -77,7 +77,9 @@ class FaceDetectionService(
         } ?: return Result.success(emptyList())
 
         try {
-            val faces = detectFacesSuspend(bitmap)
+            val faces = detectFacesSuspend(bitmap).getOrElse { err ->
+                return Result.failure(err)
+            }
             if (faces.isEmpty()) return Result.success(emptyList())
 
             val width = bitmap.width.toFloat().coerceAtLeast(1f)
@@ -127,16 +129,16 @@ class FaceDetectionService(
         }
     }
 
-    private suspend fun detectFacesSuspend(bitmap: Bitmap): List<Face> =
+    private suspend fun detectFacesSuspend(bitmap: Bitmap): Result<List<Face>> =
         suspendCancellableCoroutine { cont ->
             val image = InputImage.fromBitmap(bitmap, 0)
             detector.process(image)
                 .addOnSuccessListener { faces ->
-                    if (cont.isActive) cont.resume(faces ?: emptyList())
+                    if (cont.isActive) cont.resume(Result.success(faces ?: emptyList()))
                 }
                 .addOnFailureListener { e ->
                     Log.w(TAG, "ML Kit face detection failed", e)
-                    if (cont.isActive) cont.resume(emptyList())
+                    if (cont.isActive) cont.resume(Result.failure(e))
                 }
         }
 
@@ -307,7 +309,7 @@ class FaceDetectionService(
         private const val TAG = "FaceDetectionService"
         private const val CROPS_DIR_NAME = "people_crops"
         private const val MAX_DECODE_DIMENSION_PX = 1024
-        private const val MIN_FACE_PIXEL_SIZE = 32
+        private const val MIN_FACE_PIXEL_SIZE = 16
         private const val AVATAR_CROP_SIZE = 160
         private const val MAX_FACES_PER_PHOTO = 12
     }

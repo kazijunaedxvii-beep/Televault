@@ -7,6 +7,7 @@ import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.core.prefs.AppSettingsRepository
@@ -28,6 +29,9 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -69,6 +73,19 @@ class FaceScanWorker @AssistedInject constructor(
                     )
                 )
                 return@withContext Result.success()
+            }
+
+            val existingMeta = peopleDao.getScanMeta()
+            if (existingMeta == null || existingMeta.lastCompletedAt == 0L) {
+                peopleDao.upsertScanMeta(
+                    FaceScanMetaEntity(
+                        id = 1,
+                        totalPhotos = existingMeta?.totalPhotos ?: 0,
+                        scannedPhotos = existingMeta?.scannedPhotos ?: 0,
+                        isScanning = true,
+                        lastCompletedAt = existingMeta?.lastCompletedAt ?: 0L
+                    )
+                )
             }
 
             val candidates = collectPhotoCandidates()
@@ -322,7 +339,8 @@ class FaceScanWorker @AssistedInject constructor(
                     peopleDao.upsertScanMeta(prev.copy(isScanning = false))
                 }
             }
-            Result.retry()
+            val shouldRetry = runAttemptCount < 2
+            if (shouldRetry) Result.retry() else Result.failure()
         } finally {
             detector.close()
             embedder.close()
@@ -335,12 +353,8 @@ class FaceScanWorker @AssistedInject constructor(
             permState == GalleryPermissionState.PARTIAL_GRANTED
 
         val localImages = if (hasLocalAccess) {
-            var current = deviceMediaRepository.imageItems.value
-            if (current.isEmpty()) {
-                runCatching { deviceMediaRepository.refresh() }
-                current = deviceMediaRepository.imageItems.value
-            }
-            current.filter { !it.isVideo }
+            runCatching { deviceMediaRepository.refresh() }
+            deviceMediaRepository.imageItems.value.filter { !it.isVideo }
         } else {
             emptyList()
         }
@@ -349,7 +363,7 @@ class FaceScanWorker @AssistedInject constructor(
         val coveredNameSizes = HashSet<Pair<String, Long>>(localImages.size)
 
         for (dev in localImages) {
-            val sig = "local:${dev.sizeBytes}:${dev.dateModifiedSec}:${dev.width}x${dev.height}"
+            val sig = "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:${dev.sizeBytes}:${dev.dateModifiedSec}:${dev.width}x${dev.height}"
             candidates.add(
                 FaceScanCandidate(
                     photoKey = "local_${dev.uniqueKey}",
@@ -364,32 +378,28 @@ class FaceScanWorker @AssistedInject constructor(
             }
         }
 
-        // Cloud-only photos: ONLY include if a thumbnail file is already cached on disk.
+        // Cloud-only photos: ONLY include if a cached full image or thumbnail file is already on disk.
         val channelId = runCatching { settingsRepository.getSnapshot().selectedChannelId }.getOrNull()
         if (channelId != null && channelId != 0L) {
             val cloudFiles = runCatching { cloudFileDao.getAllFilesForChannel(channelId) }.getOrDefault(emptyList())
             for (cloud in cloudFiles) {
                 if (!cloud.isImage) continue
                 if (!UnifiedGalleryMerger.isConfirmedBackedUpCloudFile(cloud)) continue
-                val thumbPath = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: continue
-                val thumbExists = VerifiedMediaPathCache.peekIfKnownValid(thumbPath)
-                    ?: runCatching {
-                        val f = File(thumbPath)
-                        f.exists() && f.isFile && f.length() > 0L
-                    }.getOrDefault(false)
-                if (!thumbExists) continue
+                val cachedPath = resolveExistingFilePath(cloud.localCachedPath)
+                    ?: resolveExistingFilePath(cloud.thumbnailLocalPath)
+                    ?: continue
 
                 val keyPair = cloud.originalFilename.trim().lowercase(Locale.US) to cloud.fileSize
                 if (cloud.fileSize > 0L && keyPair in coveredNameSizes) continue
 
-                val sig = "cloud:${cloud.fileSize}:${cloud.versionNumber}:${thumbPath.hashCode()}"
+                val sig = "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}cloud:${cloud.fileSize}:${cloud.versionNumber}:${cachedPath.hashCode()}"
                 candidates.add(
                     FaceScanCandidate(
                         photoKey = "cloud_${cloud.internalId}",
                         sourceSignature = sig,
                         timestampMs = UnifiedGalleryMerger.resolveCloudMediaTimestampMs(cloud),
                         localUriString = null,
-                        cachedCloudThumbPath = thumbPath,
+                        cachedCloudThumbPath = cachedPath,
                         contentHash = cloud.sha256Hash
                     )
                 )
@@ -397,6 +407,18 @@ class FaceScanWorker @AssistedInject constructor(
         }
 
         return candidates
+    }
+
+    private fun resolveExistingFilePath(path: String?): String? {
+        val candidate = path?.takeIf { it.isNotBlank() } ?: return null
+        val known = VerifiedMediaPathCache.peekIfKnownValid(candidate)
+        if (known == true) return candidate
+        if (known == false) return null
+        val exists = runCatching {
+            val f = File(candidate)
+            f.exists() && f.isFile && f.length() > 0L
+        }.getOrDefault(false)
+        return if (exists) candidate else null
     }
 
     companion object {
@@ -410,12 +432,20 @@ class FaceScanWorker @AssistedInject constructor(
 class FaceScanScheduler @Inject constructor(
     @dagger.hilt.android.qualifiers.ApplicationContext private val context: Context
 ) {
+    fun observeWorkActive(): Flow<Boolean> =
+        runCatching {
+            WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWorkFlow(FaceScanWorker.UNIQUE_WORK_NAME)
+                .map { infos ->
+                    infos.any { info ->
+                        info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING
+                    }
+                }
+        }.getOrElse { flowOf(false) }
+
     fun enqueueScan(replace: Boolean = false) {
-        val constraints = Constraints.Builder()
-            .setRequiresBatteryNotLow(true)
-            .build()
         val request = OneTimeWorkRequestBuilder<FaceScanWorker>()
-            .setConstraints(constraints)
+            .setConstraints(Constraints.NONE)
             .addTag(FaceScanWorker.UNIQUE_WORK_NAME)
             .build()
         val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP

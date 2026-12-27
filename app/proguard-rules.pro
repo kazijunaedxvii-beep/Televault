@@ -26,19 +26,25 @@
 }
 
 # Keep WorkManager HiltWorker subclasses
--keep class * extends androidx.work.ListenableWorker {
-    public <init>(android.content.Context, androidx.work.WorkerParameters);
-}
+-keep class * extends androidx.work.ListenableWorker { *; }
 -keep class * extends androidx.work.CoroutineWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+-keep @androidx.hilt.work.HiltWorker class * { *; }
 -keep class com.example.backup.** { *; }
+-keep class com.example.people.** { *; }
 
 # Keep bundled ML Kit Face Detection & internal Firebase registrars
 -keep class com.google.mlkit.** { *; }
 -dontwarn com.google.mlkit.**
 -keep class com.google.android.gms.internal.mlkit_vision_face.** { *; }
 -dontwarn com.google.android.gms.internal.mlkit_vision_face.**
+-keep class com.google.android.gms.internal.mlkit_vision_face_bundled.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_face_bundled.**
+-keep class com.google.android.gms.vision.** { *; }
+-dontwarn com.google.android.gms.vision.**
+-keep class com.google.android.odml.** { *; }
+-dontwarn com.google.android.odml.**
 -keepclassmembers class * {
     @com.google.mlkit.** <methods>;
 }
@@ -47,8 +53,8 @@
 }
 
 # Keep LiteRT / TensorFlow Lite JNI Interpreter classes
+-keep class com.google.ai.edge.litert.** { *; }
+-dontwarn com.google.ai.edge.litert.**
 -keep class org.tensorflow.lite.** { *; }
 -keepclassmembers class org.tensorflow.lite.** { *; }
 -dontwarn org.tensorflow.lite.**
--keep class com.example.people.data.** { *; }
-

@@ -392,12 +392,24 @@ fun GooglePhotosGalleryScreen(
     LaunchedEffect(selectedPersonId) {
         onSelectPerson(selectedPersonId)
     }
-    LaunchedEffect(permissionState, activeSubTab, activeTopChip) {
+    val cachedCloudImageCount = remember(cloudFiles) {
+        cloudFiles.count {
+            it.isImage &&
+                (!it.thumbnailLocalPath.isNullOrBlank() || !it.localCachedPath.isNullOrBlank())
+        }
+    }
+    LaunchedEffect(
+        permissionState,
+        activeSubTab,
+        activeTopChip,
+        deviceMediaItems.size,
+        unifiedGalleryItems.size,
+        cachedCloudImageCount
+    ) {
         val hasAnyItems = unifiedGalleryItems.isNotEmpty() ||
             deviceMediaItems.isNotEmpty() ||
-            cloudFiles.isNotEmpty()
+            cachedCloudImageCount > 0
         if (activeSubTab == GallerySubTab.PHOTOS &&
-            activeTopChip == GalleryTopChip.PHOTOS &&
             (permissionState != GalleryPermissionState.DENIED || hasAnyItems)
         ) {
             onRequestPeopleScan()
@@ -2561,6 +2573,16 @@ private fun UnifiedGalleryTimelineGrid(
             { idx: Int -> timelineIndex.resolveLabelForGridIndex(idx) }
         }
         val placeholderTileBg = colors.surfaceMuted
+        val hasPeopleRow = peopleRowContent != null
+        var hadPeopleRow by remember(gridScopeKey) { mutableStateOf(hasPeopleRow) }
+        LaunchedEffect(hasPeopleRow, gridScopeKey) {
+            if (hasPeopleRow && !hadPeopleRow) {
+                if (gridState.firstVisibleItemIndex <= 1 && gridState.firstVisibleItemScrollOffset == 0) {
+                    gridState.scrollToItem(0, 0)
+                }
+            }
+            hadPeopleRow = hasPeopleRow
+        }
 
         Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
             LazyVerticalGrid(

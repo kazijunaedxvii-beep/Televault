@@ -3,11 +3,14 @@ package com.example
 import com.example.people.data.FaceInstanceEntity
 import com.example.people.data.FaceScanStateEntity
 import com.example.people.data.FaceScanStatus
+import com.example.people.data.PeoplePersonUi
+import com.example.people.data.PeopleUiState
 import com.example.people.data.PersonEntity
 import com.example.people.domain.FaceClusterEngine
 import com.example.people.domain.FaceEmbeddingMath
 import com.example.people.domain.FaceScanCandidate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -207,5 +210,37 @@ class PeopleFaceEngineTest {
         val plan = FaceClusterEngine.planIncrementalScan(current, states)
         assertEquals(listOf("local_new", "local_changed"), plan.toScan.map { it.photoKey })
         assertEquals(listOf("local_deleted"), plan.deletedPhotoKeys)
+    }
+
+    @Test
+    fun planIncrementalScan_retriesFailedAndV1NoFace_whilePreservingV1Scanned() {
+        val current = listOf(
+            FaceScanCandidate("p_scanned_v1", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:1", 400L, "content://1", null),
+            FaceScanCandidate("p_noface_v1", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:2", 300L, "content://2", null),
+            FaceScanCandidate("p_noface_v2", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:3", 200L, "content://3", null),
+            FaceScanCandidate("p_failed_v2", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:4", 100L, "content://4", null)
+        )
+        val states = listOf(
+            FaceScanStateEntity("p_scanned_v1", "local:1", "", 1, FaceScanStatus.SCANNED, 10L, null),
+            FaceScanStateEntity("p_noface_v1", "local:2", "", 0, FaceScanStatus.NO_FACE, 10L, null),
+            FaceScanStateEntity("p_noface_v2", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:3", "", 0, FaceScanStatus.NO_FACE, 10L, null),
+            FaceScanStateEntity("p_failed_v2", "${FaceClusterEngine.SCAN_SIGNATURE_V2_PREFIX}local:4", "", 0, FaceScanStatus.FAILED, 10L, "boom")
+        )
+
+        val plan = FaceClusterEngine.planIncrementalScan(current, states)
+        assertEquals(listOf("p_noface_v1", "p_failed_v2"), plan.toScan.map { it.photoKey })
+        assertTrue(plan.deletedPhotoKeys.isEmpty())
+    }
+
+    @Test
+    fun peopleUiState_shouldShowRow_trueWhileScanningOrWhenPeopleExist() {
+        assertFalse(PeopleUiState().shouldShowRow)
+        assertTrue(PeopleUiState(isScanning = true).shouldShowRow)
+        assertTrue(
+            PeopleUiState(
+                people = listOf(PeoplePersonUi(id = "p1", name = null, coverThumbPath = null, photoCount = 3)),
+                isScanning = false
+            ).shouldShowRow
+        )
     }
 }

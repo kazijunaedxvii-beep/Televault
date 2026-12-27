@@ -46,8 +46,10 @@ class PeopleRepository @Inject constructor(
 ) {
     val peopleUiState: Flow<PeopleUiState> = combine(
         peopleDao.observeVisiblePeople(),
-        peopleDao.observeScanMeta()
-    ) { people, meta ->
+        peopleDao.observeScanMeta(),
+        scanScheduler.observeWorkActive()
+    ) { people, meta, workActive ->
+        val showInitialWorkActive = workActive && (meta == null || meta.lastCompletedAt == 0L)
         PeopleUiState(
             people = people.map { p ->
                 PeoplePersonUi(
@@ -57,7 +59,7 @@ class PeopleRepository @Inject constructor(
                     photoCount = p.faceCount
                 )
             },
-            isScanning = meta?.isScanning == true,
+            isScanning = (meta?.isScanning == true) || showInitialWorkActive,
             scannedPhotos = meta?.scannedPhotos ?: 0,
             totalPhotos = meta?.totalPhotos ?: 0
         )

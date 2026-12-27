@@ -44,6 +44,7 @@ object FaceClusterEngine {
      * Tunable to balance false merges vs split clusters.
      */
     const val DEFAULT_MATCH_THRESHOLD: Float = 0.62f
+    const val SCAN_SIGNATURE_V2_PREFIX: String = "v2:"
 
     fun parseRejectedIds(raw: String): Set<String> {
         if (raw.isBlank()) return emptySet()
@@ -77,11 +78,14 @@ object FaceClusterEngine {
         for (candidate in currentPhotos) {
             currentKeys.add(candidate.photoKey)
             val prev = stateByKey[candidate.photoKey]
+            val matchesLegacyScanned = prev != null &&
+                prev.scanStatus == FaceScanStatus.SCANNED &&
+                candidate.sourceSignature.startsWith(SCAN_SIGNATURE_V2_PREFIX) &&
+                prev.sourceSignature == candidate.sourceSignature.removePrefix(SCAN_SIGNATURE_V2_PREFIX)
             val isUnchangedAndFinal = prev != null &&
-                prev.sourceSignature == candidate.sourceSignature &&
+                (prev.sourceSignature == candidate.sourceSignature || matchesLegacyScanned) &&
                 (prev.scanStatus == FaceScanStatus.SCANNED ||
-                    prev.scanStatus == FaceScanStatus.NO_FACE ||
-                    prev.scanStatus == FaceScanStatus.FAILED)
+                    (prev.scanStatus == FaceScanStatus.NO_FACE && prev.sourceSignature == candidate.sourceSignature))
             if (!isUnchangedAndFinal) {
                 toScan.add(candidate)
             }

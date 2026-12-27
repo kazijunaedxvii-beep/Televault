@@ -9,7 +9,6 @@ import java.io.Closeable
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 
 /**
@@ -27,7 +26,7 @@ class MobileFaceNetEmbedder(
 ) : Closeable {
 
     private var interpreter: Interpreter? = null
-    private var modelBuffer: MappedByteBuffer? = null
+    private var modelBuffer: ByteBuffer? = null
     private var img1InputIndex: Int = 0
     private var img2InputIndex: Int = 1
     private var outputIndex: Int = 0
@@ -46,8 +45,29 @@ class MobileFaceNetEmbedder(
         if (interpreter != null) return true
         if (initFailed) return false
         return try {
+            val loadedBuffer = loadModelBuffer()
+            val options = Interpreter.Options().apply {
+                setNumThreads(CPU_THREADS)
+                setUseNNAPI(false)
+            }
+            val interp = Interpreter(loadedBuffer, options)
+            img1InputIndex = findTensorIndexByName(interp, "img1", fallback = 0)
+            img2InputIndex = findTensorIndexByName(interp, "img2", fallback = 1)
+            outputIndex = 0
+            modelBuffer = loadedBuffer
+            interpreter = interp
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to load $MODEL_ASSET_NAME; face embedding disabled", t)
+            initFailed = true
+            false
+        }
+    }
+
+    private fun loadModelBuffer(): ByteBuffer {
+        val mapped = runCatching {
             val afd = context.assets.openFd(MODEL_ASSET_NAME)
-            val mapped = afd.use { descriptor ->
+            afd.use { descriptor ->
                 FileInputStream(descriptor.fileDescriptor).use { fis ->
                     fis.channel.map(
                         FileChannel.MapMode.READ_ONLY,
@@ -56,22 +76,16 @@ class MobileFaceNetEmbedder(
                     )
                 }
             }
-            val options = Interpreter.Options().apply {
-                setNumThreads(CPU_THREADS)
-                setUseNNAPI(false)
+        }.getOrNull()
+        if (mapped != null) return mapped
+
+        val bytes = context.assets.open(MODEL_ASSET_NAME).use { it.readBytes() }
+        return ByteBuffer.allocateDirect(bytes.size)
+            .order(ByteOrder.nativeOrder())
+            .apply {
+                put(bytes)
+                rewind()
             }
-            val interp = Interpreter(mapped, options)
-            img1InputIndex = findTensorIndexByName(interp, "img1", fallback = 0)
-            img2InputIndex = findTensorIndexByName(interp, "img2", fallback = 1)
-            outputIndex = 0
-            modelBuffer = mapped
-            interpreter = interp
-            true
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to load $MODEL_ASSET_NAME; face embedding disabled", t)
-            initFailed = true
-            false
-        }
     }
 
     /**
