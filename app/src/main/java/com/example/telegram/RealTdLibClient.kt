@@ -1109,66 +1109,100 @@ class TtlAsyncCache<K : Any, V>(
     private val ttlMs: Long,
     private val maxEntries: Int = 256,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val nowMs: () -> Long = System::currentTimeMillis
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
-    private data class CacheEntry<V>(val value: V, val expiresAtMs: Long)
+    private data class CacheEntry<V>(val value: V, val storedAtMs: Long)
 
-    private val entries = ConcurrentHashMap<K, CacheEntry<V>>()
-    private val inFlight = ConcurrentHashMap<K, CompletableDeferred<Result<V>>>()
+    private val stateLock = Any()
+    private val entries = HashMap<K, CacheEntry<V>>()
+    private val inFlight = HashMap<K, CompletableDeferred<Result<V>>>()
 
     fun put(key: K, value: V) {
-        if (entries.size >= maxEntries) {
-            pruneExpired()
-            if (entries.size >= maxEntries) {
-                entries.clear()
-            }
+        synchronized(stateLock) {
+            // Supersede any older in-flight load so it cannot overwrite this newer value.
+            inFlight.remove(key)
+            putLocked(key, value)
         }
-        entries[key] = CacheEntry(value = value, expiresAtMs = nowMs() + ttlMs)
     }
 
     fun invalidate(key: K) {
-        entries.remove(key)
+        synchronized(stateLock) {
+            entries.remove(key)
+            inFlight.remove(key)
+        }
     }
 
     fun clear() {
-        entries.clear()
+        synchronized(stateLock) {
+            entries.clear()
+            inFlight.clear()
+        }
     }
 
     suspend fun getOrLoad(key: K, loader: suspend () -> Result<V>): Result<V> {
-        val cached = entries[key]
-        if (cached != null) {
-            if (cached.expiresAtMs > nowMs()) {
-                return Result.success(cached.value)
+        val freshDeferred = CompletableDeferred<Result<V>>()
+        val existingDeferred: CompletableDeferred<Result<V>>? = synchronized(stateLock) {
+            val now = nowMs()
+            val cached = entries[key]
+            if (cached != null) {
+                if (now - cached.storedAtMs < ttlMs) {
+                    return Result.success(cached.value)
+                }
+                entries.remove(key)
+            }
+
+            val existing = inFlight[key]
+            if (existing != null) {
+                existing
             } else {
-                entries.remove(key, cached)
+                inFlight[key] = freshDeferred
+                null
             }
         }
-
-        val freshDeferred = CompletableDeferred<Result<V>>()
-        val existingDeferred = inFlight.putIfAbsent(key, freshDeferred)
         if (existingDeferred != null) {
             return existingDeferred.await()
         }
 
         scope.launch {
-            try {
-                val result = loader()
-                result.onSuccess { value ->
-                    put(key, value)
-                }
-                freshDeferred.complete(result)
+            val outcome = try {
+                loader()
             } catch (t: Throwable) {
-                freshDeferred.complete(Result.failure(t))
-            } finally {
-                inFlight.remove(key, freshDeferred)
+                Result.failure(t)
             }
+            // Update cache and clear in-flight tracking BEFORE resuming awaiters so a caller
+            // calling invalidate() immediately after getOrLoad() never sees a completed stale entry.
+            synchronized(stateLock) {
+                if (inFlight[key] === freshDeferred) {
+                    inFlight.remove(key)
+                    outcome.onSuccess { value ->
+                        putLocked(key, value)
+                    }
+                }
+            }
+            freshDeferred.complete(outcome)
         }
         return freshDeferred.await()
     }
 
-    private fun pruneExpired() {
+    private fun putLocked(key: K, value: V) {
+        if (ttlMs <= 0L) return
         val now = nowMs()
-        entries.entries.removeIf { it.value.expiresAtMs <= now }
+        if (entries.size >= maxEntries && !entries.containsKey(key)) {
+            pruneExpiredLocked(now)
+            if (entries.size >= maxEntries) {
+                entries.clear()
+            }
+        }
+        entries[key] = CacheEntry(value = value, storedAtMs = now)
+    }
+
+    private fun pruneExpiredLocked(now: Long) {
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            if (now - it.next().value.storedAtMs >= ttlMs) {
+                it.remove()
+            }
+        }
     }
 }
 

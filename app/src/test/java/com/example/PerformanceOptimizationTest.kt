@@ -6,6 +6,7 @@ import com.example.database.CloudFileEntity
 import com.example.database.SyncStatus
 import com.example.sync.SyncConflictResolver
 import com.example.telegram.TtlAsyncCache
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -18,6 +19,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class PerformanceOptimizationTest {
 
@@ -60,12 +62,12 @@ class PerformanceOptimizationTest {
 
     @Test
     fun `TtlAsyncCache deduplicates concurrent callers and respects TTL and invalidation`() = runBlocking {
-        var fakeNow = 1_000L
+        val fakeNow = AtomicLong(1_000L)
         val calls = AtomicInteger(0)
         val cache = TtlAsyncCache<String, String>(
             ttlMs = 5_000L,
             maxEntries = 16,
-            nowMs = { fakeNow }
+            nowMs = { fakeNow.get() }
         )
 
         // 6 concurrent callers for the same key should trigger only 1 loader execution
@@ -91,7 +93,7 @@ class PerformanceOptimizationTest {
         assertEquals(1, calls.get())
 
         // After TTL expires, loader is called again
-        fakeNow += 6_000L
+        fakeNow.addAndGet(6_000L)
         val refreshed = cache.getOrLoad("doc_1") {
             calls.incrementAndGet()
             Result.success("payload_v3")
@@ -107,6 +109,42 @@ class PerformanceOptimizationTest {
         }
         assertEquals("payload_v4", afterInvalidate.getOrNull())
         assertEquals(3, calls.get())
+    }
+
+    @Test
+    fun `TtlAsyncCache does not repopulate cache from stale in-flight load after invalidation`() = runBlocking {
+        val fakeNow = AtomicLong(1_000L)
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val cache = TtlAsyncCache<String, String>(
+            ttlMs = 5_000L,
+            maxEntries = 16,
+            nowMs = { fakeNow.get() }
+        )
+
+        val firstCall = async {
+            cache.getOrLoad("doc_race") {
+                firstStarted.complete(Unit)
+                releaseFirst.await()
+                Result.success("stale_value")
+            }
+        }
+        firstStarted.await()
+
+        cache.invalidate("doc_race")
+
+        val postInvalidate = cache.getOrLoad("doc_race") {
+            Result.success("fresh_value")
+        }
+        assertEquals("fresh_value", postInvalidate.getOrNull())
+
+        releaseFirst.complete(Unit)
+        assertEquals("stale_value", firstCall.await().getOrNull())
+
+        val subsequent = cache.getOrLoad("doc_race") {
+            Result.success("should_not_load")
+        }
+        assertEquals("fresh_value", subsequent.getOrNull())
     }
 
     @Test
