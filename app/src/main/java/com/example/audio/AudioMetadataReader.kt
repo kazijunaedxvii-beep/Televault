@@ -1084,10 +1084,38 @@ class AudioMetadataReader @Inject constructor(
         // ALBUM_ARTIST, TRACK_NUMBER, DISC_NUMBER, YEAR, GENRE, and front-cover art bytes are preserved!
         val parsed = runCatching {
             when {
-                sourceFile != null -> AudioTagParser.parseFromFile(sourceFile)
-                sourceUri != null -> context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                    AudioTagParser.parseFromStream(input)
-                } ?: ParsedAudioTags()
+                sourceFile != null -> {
+                    RangeByteSourceFactory.createForFile(sourceFile).use { rbs ->
+                        AudioTagReader.parse(rbs).toParsedAudioTags()
+                    }
+                }
+                sourceUri != null -> {
+                    if (sourceUri.scheme == "file" && sourceUri.path != null) {
+                        val f = File(sourceUri.path!!)
+                        if (f.exists()) {
+                            RangeByteSourceFactory.createForFile(f).use { rbs ->
+                                AudioTagReader.parse(rbs).toParsedAudioTags()
+                            }
+                        } else {
+                            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                                AudioTagParser.parseFromStream(input)
+                            } ?: ParsedAudioTags()
+                        }
+                    } else {
+                        val bytes = runCatching {
+                            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                                input.readNBytes(512 * 1024)
+                            }
+                        }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            RangeByteSourceFactory.createForBytes(bytes).use { rbs ->
+                                AudioTagReader.parse(rbs).toParsedAudioTags()
+                            }
+                        } else {
+                            ParsedAudioTags()
+                        }
+                    }
+                }
                 else -> ParsedAudioTags()
             }
         }.getOrElse {
@@ -1353,22 +1381,43 @@ class AudioMetadataReader @Inject constructor(
             bitrateKbps = meta.bitrateKbps,
             extractionStatus = meta.extractionStatus ?: AudioMetadataExtractionStatus.FALLBACK_FILENAME.name,
             lastVerifiedMs = meta.lastVerifiedMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
-            schemaVersion = META_SCHEMA_VERSION
+            schemaVersion = META_SCHEMA_VERSION,
+            parserVersion = CURRENT_PARSER_VERSION
         )
         roomByFileId[fileId] = entity
         runCatching { audioMetadataDao.upsert(entity) }
     }
 
     private fun AudioMetadataEntity.toAudioTrackMeta(fallbackThumbPath: String? = null): AudioTrackMeta {
+        val rawTitle = title.trim().takeIf { t ->
+            t.isNotBlank() &&
+            !t.equals("Audio Track", ignoreCase = true) &&
+            !t.equals("Unknown", ignoreCase = true) &&
+            !t.equals("<unknown>", ignoreCase = true) &&
+            !t.equals("Track", ignoreCase = true)
+        }
+        val rawArtist = artist?.trim()?.takeIf { a ->
+            a.isNotBlank() &&
+            !a.equals("Unknown Artist", ignoreCase = true) &&
+            !a.equals("Unknown", ignoreCase = true) &&
+            !a.equals("<unknown>", ignoreCase = true) &&
+            !a.equals("TeleVault Music", ignoreCase = true)
+        }
+        val rawAlbumArtist = albumArtist?.trim()?.takeIf { aa ->
+            aa.isNotBlank() &&
+            !aa.equals("Unknown Artist", ignoreCase = true) &&
+            !aa.equals("Unknown", ignoreCase = true) &&
+            !aa.equals("<unknown>", ignoreCase = true)
+        }
         val art = artworkPath?.takeIf { isValidArtPath(it) } ?: fallbackThumbPath
         return AudioTrackMeta(
             internalId = fileId,
-            title = AudioMetadataNormalizer.cleanDisplayTitle(title.ifBlank { null }, fileName),
+            title = AudioMetadataNormalizer.cleanDisplayTitle(rawTitle, fileName),
             artist = AudioMetadataNormalizer.cleanDisplayArtist(
-                artist,
-                if (artist.isNullOrBlank() && albumArtist.isNullOrBlank()) fileName else null
+                rawArtist,
+                if (rawArtist.isNullOrBlank() && rawAlbumArtist.isNullOrBlank()) fileName else null
             ),
-            albumArtist = albumArtist?.takeIf { it.isNotBlank() && !AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
+            albumArtist = rawAlbumArtist?.takeIf { !AudioMetadataNormalizer.isInternalOrTechnicalCode(it) },
             album = album?.takeIf { it.isNotBlank() },
             trackNumber = trackNumber,
             discNumber = discNumber,
@@ -1593,6 +1642,7 @@ class AudioMetadataReader @Inject constructor(
 
     companion object {
         const val META_SCHEMA_VERSION = 4
+        const val CURRENT_PARSER_VERSION = 2
         const val CURRENT_RECOVERY_VERSION = 1
         private const val MAX_VERBATIM_ARTWORK_BYTES = 12 * 1024 * 1024
         private const val MAX_ARTWORK_DIMENSION_PX = 4096
@@ -1630,6 +1680,10 @@ class AudioMetadataReader @Inject constructor(
             if (!isStreamableAudio) return false
             if (existing == null || existing.stableFileKey != stableKey) return true
             if (existing.schemaVersion != META_SCHEMA_VERSION) return true
+            if (existing.parserVersion < CURRENT_PARSER_VERSION) return true
+            if (existing.title.equals("Audio Track", ignoreCase = true) ||
+                existing.artist.equals("Unknown Artist", ignoreCase = true)
+            ) return true
             if (forceRefresh) {
                 return existing.extractionStatus != AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name ||
                     !hasCachedEmbeddedArt
@@ -1664,6 +1718,10 @@ class AudioMetadataReader @Inject constructor(
         ): Boolean {
             if (forceVerify) return true
             if (existing.schemaVersion != META_SCHEMA_VERSION) return true
+            if (existing.parserVersion < CURRENT_PARSER_VERSION) return true
+            if (existing.title.equals("Audio Track", ignoreCase = true) ||
+                existing.artist.equals("Unknown Artist", ignoreCase = true)
+            ) return true
             if (existing.stableFileKey != stableKey) return true
             if (hasLocalSourceNow && existing.extractionStatus != AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name) {
                 return true
@@ -1681,7 +1739,7 @@ class AudioMetadataReader @Inject constructor(
 
         fun parseArtistAndTitleFromFilename(filename: String): Pair<String?, String> {
             val base = filename.substringBeforeLast('.', filename).trim()
-                .ifBlank { filename.ifBlank { "Audio Track" } }
+                .ifBlank { filename.trim() }
             val separator = when {
                 base.contains(" - ") -> " - "
                 base.contains(" – ") -> " – "

@@ -48,7 +48,8 @@ object DatabaseModule {
                 CloudDatabase.MIGRATION_8_9,
                 CloudDatabase.MIGRATION_9_10,
                 CloudDatabase.MIGRATION_10_11,
-                CloudDatabase.MIGRATION_11_12
+                CloudDatabase.MIGRATION_11_12,
+                CloudDatabase.MIGRATION_12_13
             )
             .fallbackToDestructiveMigration()
             .build()
@@ -107,4 +108,20 @@ abstract class TelegramBindingModule {
     @Binds
     @Singleton
     abstract fun bindTdLibGateway(impl: RealTdLibClient): TdLibGateway
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+object NetworkModule {
+
+    @Provides
+    @Singleton
+    fun provideOkHttpClient(): okhttp3.OkHttpClient {
+        return okhttp3.OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(10, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 }

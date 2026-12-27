@@ -155,10 +155,10 @@ fun MusicLibraryScreen(
             // Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 MusicNeuCircleButton(
                     onClick = { if (selectionMode) exitSelection() else onBackToNowPlaying() },
@@ -176,7 +176,7 @@ fun MusicLibraryScreen(
                 Text(
                     text = if (selectionMode) "${selectedIds.size} selected" else "Your Library",
                     fontFamily = RobotoBoldFontFamily,
-                    fontSize = if (selectionMode) 20.sp else 24.sp,
+                    fontSize = if (selectionMode) 19.sp else 22.sp,
                     color = colors.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -239,18 +239,6 @@ fun MusicLibraryScreen(
                 } else {
                     if (visibleTracks.isNotEmpty()) {
                         MusicNeuCircleButton(
-                            onClick = onRescanMetadata,
-                            contentDescription = "Rescan metadata",
-                            modifier = Modifier.testTag("library_rescan_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                tint = colors.text,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        MusicNeuCircleButton(
                             onClick = { selectionMode = true },
                             contentDescription = "Select songs",
                             modifier = Modifier.testTag("library_select_mode_button")
@@ -301,6 +289,30 @@ fun MusicLibraryScreen(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 4.dp)
             ) {
+                if (visibleTracks.isNotEmpty() && !selectionMode) {
+                    MusicNeuPillButton(
+                        onClick = onRescanMetadata,
+                        isSelected = false,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.testTag("library_rescan_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = colors.text,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Rescan",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontSize = 13.sp,
+                            color = colors.text,
+                            maxLines = 1
+                        )
+                    }
+                }
+
                 MusicNeuPillButton(
                     onClick = onToggleFavoritesOnly,
                     isSelected = playbackState.favoritesOnlyFilter,
@@ -731,23 +743,44 @@ private fun MusicLibrarySongCard(
             Spacer(Modifier.height(2.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val metaLine = listOfNotNull(
+                val formatBitrateLine = listOfNotNull(
                     track.formatLabel.takeIf { it.isNotBlank() },
                     if (resolvedBitrateKbps > 0) AudioBitrateEstimator.formatKbps(resolvedBitrateKbps, isEstimatedBitrate) else null,
-                    if (resolvedDurationMs > 0L) HashUtils.formatDuration((resolvedDurationMs / 1000L).toInt()) else null,
                     if (track.playCount > 0) "${track.playCount} plays" else null
                 ).joinToString(" • ")
-                Text(
-                    text = metaLine,
-                    fontFamily = RobotoBoldFontFamily,
-                    fontSize = 12.sp,
-                    color = colors.mutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
+
+                if (formatBitrateLine.isNotBlank()) {
+                    Text(
+                        text = formatBitrateLine,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontSize = 12.sp,
+                        color = colors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
+
+                if (resolvedDurationMs > 0L) {
+                    if (formatBitrateLine.isNotBlank()) {
+                        Text(
+                            text = "•",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontSize = 12.sp,
+                            color = colors.mutedText
+                        )
+                    }
+                    Text(
+                        text = HashUtils.formatDuration((resolvedDurationMs / 1000L).toInt()),
+                        fontFamily = RobotoBoldFontFamily,
+                        fontSize = 12.sp,
+                        color = colors.mutedText,
+                        maxLines = 1
+                    )
+                }
+
                 if (track.isOffline) {
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,

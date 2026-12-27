@@ -704,6 +704,11 @@ class AudioPlaybackController @Inject constructor(
                     async {
                         semaphore.withPermit {
                             if (!isActive) return@withPermit
+                            // Prioritize playback bandwidth over background tag scans: pause/defer while loading/buffering
+                            while (_state.value.isLoadingFile || _state.value.isBuffering) {
+                                delay(500L)
+                                if (!isActive) return@withPermit
+                            }
                             try {
                                 val fileId = track.telegramFileId
                                     ?: storageRepository.refreshLiveTdLibFileId(track.internalId)?.first

@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -28,16 +29,16 @@ import kotlin.math.min
  * Deduplicated, bounded-memory background header & embedded artwork extractor for
  * cloud-streamed audio files (TDLib `televault-stream://` and HTTP/HTTPS range links).
  *
- * Reuses bytes already buffered in Media3's `SimpleCache` whenever available, expands
- * dynamically using [StreamingHeaderProbe] so large covers (>64 KB) are not truncated,
- * and enforces a strict hard cap so full lossless audio payloads are never downloaded.
+ * Uses seekable [RangeByteSource] and [AudioTagReader] to reach trailing metadata blocks
+ * (WAV LIST/INFO, id3, M4A/ALAC moov/udta/meta/ilst) while respecting strict byte caps.
  */
 @Singleton
 class StreamingAudioHeaderFetcher @Inject constructor(
     private val tdLibGateway: TdLibGateway,
     private val storageRepository: StorageRepository,
     private val audioMetadataReader: AudioMetadataReader,
-    private val transportBridge: MusicServiceTransportBridge
+    private val transportBridge: MusicServiceTransportBridge,
+    private val okHttpClient: OkHttpClient
 ) {
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
 
@@ -66,64 +67,98 @@ class StreamingAudioHeaderFetcher @Inject constructor(
         }
         try {
             currentCoroutineContext().ensureActive()
-            val maxCapBytes = StreamingHeaderProbe.HARD_MAX_HEADER_BYTES
-            val scheme = streamUri.scheme?.lowercase()
-            val prefixBytes = when (scheme) {
-                "televault-stream" -> readTdLibPrefix(cloudFile, streamUri, maxCapBytes)
-                "http", "https" -> readHttpRangePrefix(streamUri.toString(), maxCapBytes)
-                else -> null
-            }
-            if (prefixBytes == null || prefixBytes.size < 12) {
-                audioMetadataReader.markStreamHeaderAttempted(cloudFile, isTransientError = prefixBytes == null)
-                return@withContext null
-            }
-            currentCoroutineContext().ensureActive()
-            var parsed = AudioTagParser.parseFromBytes(prefixBytes)
 
-            val isWavRiff = prefixBytes.size >= 12 &&
-                prefixBytes[0] == 'R'.code.toByte() &&
-                prefixBytes[1] == 'I'.code.toByte() &&
-                prefixBytes[2] == 'F'.code.toByte() &&
-                prefixBytes[3] == 'F'.code.toByte() &&
-                prefixBytes[8] == 'W'.code.toByte() &&
-                prefixBytes[9] == 'A'.code.toByte() &&
-                prefixBytes[10] == 'V'.code.toByte() &&
-                prefixBytes[11] == 'E'.code.toByte()
-            val needsWavTail = isWavRiff &&
-                parsed.title.isNullOrBlank() &&
-                parsed.artist.isNullOrBlank() &&
-                parsed.album.isNullOrBlank() &&
-                parsed.artworkBytes == null
-            val knownSize = streamUri.getQueryParameter("size")?.toLongOrNull()
-                ?: cloudFile.fileSize.coerceAtLeast(0L)
-            if (needsWavTail && scheme == "televault-stream" && knownSize > prefixBytes.size.toLong()) {
-                val tailBytes = readTdLibWavTail(
-                    cloudFile = cloudFile,
-                    streamUri = streamUri,
-                    knownSize = knownSize,
-                    prefixEndOffset = prefixBytes.size.toLong()
-                )
-                if (tailBytes != null && tailBytes.size >= 16) {
-                    val tailParsed = AudioTagParser.parseWavTrailingChunks(tailBytes)
-                    parsed = mergeParsedTags(primary = tailParsed, secondary = parsed)
+            // 1. Primary: Unified seekable RangeByteSource + AudioTagReader (supports WAV LIST/INFO/id3, M4A/ALAC moov/ilst, FLAC, MP3)
+            val rangeSource = RangeByteSourceFactory.createForCloud(
+                cloudFile = cloudFile,
+                streamUri = streamUri,
+                tdLibGateway = tdLibGateway,
+                storageRepository = storageRepository,
+                okHttpClient = okHttpClient
+            )
+
+            var parsed: ParsedAudioTags? = null
+            if (rangeSource != null) {
+                runCatching {
+                    rangeSource.use { source ->
+                        val result = AudioTagReader.parse(source)
+                        parsed = result.toParsedAudioTags()
+                    }
                 }
             }
 
-            val hasUsefulData = parsed.artworkBytes != null ||
-                !parsed.title.isNullOrBlank() ||
-                !parsed.artist.isNullOrBlank() ||
-                !parsed.albumArtist.isNullOrBlank() ||
-                !parsed.album.isNullOrBlank() ||
-                !parsed.genre.isNullOrBlank() ||
-                parsed.sampleRateHz > 0 ||
-                parsed.durationMs > 0L
-            if (!hasUsefulData) {
+            // 2. Secondary fallback: Prefix probe if seekable source yielded no tags
+            val tagFound = parsed != null && (
+                parsed!!.artworkBytes != null ||
+                !parsed!!.title.isNullOrBlank() ||
+                !parsed!!.artist.isNullOrBlank() ||
+                !parsed!!.albumArtist.isNullOrBlank() ||
+                !parsed!!.album.isNullOrBlank() ||
+                !parsed!!.genre.isNullOrBlank() ||
+                parsed!!.sampleRateHz > 0 ||
+                parsed!!.durationMs > 0L
+            )
+
+            if (!tagFound) {
+                val maxCapBytes = StreamingHeaderProbe.HARD_MAX_HEADER_BYTES
+                val scheme = streamUri.scheme?.lowercase()
+                val prefixBytes = when (scheme) {
+                    "televault-stream" -> readTdLibPrefix(cloudFile, streamUri, maxCapBytes)
+                    "http", "https" -> readHttpRangePrefix(streamUri.toString(), maxCapBytes)
+                    else -> null
+                }
+                if (prefixBytes != null && prefixBytes.size >= 12) {
+                    var fallbackParsed = AudioTagParser.parseFromBytes(prefixBytes)
+                    val isWavRiff = prefixBytes.size >= 12 &&
+                        prefixBytes[0] == 'R'.code.toByte() &&
+                        prefixBytes[1] == 'I'.code.toByte() &&
+                        prefixBytes[2] == 'F'.code.toByte() &&
+                        prefixBytes[3] == 'F'.code.toByte() &&
+                        prefixBytes[8] == 'W'.code.toByte() &&
+                        prefixBytes[9] == 'A'.code.toByte() &&
+                        prefixBytes[10] == 'V'.code.toByte() &&
+                        prefixBytes[11] == 'E'.code.toByte()
+                    val needsWavTail = isWavRiff &&
+                        fallbackParsed.title.isNullOrBlank() &&
+                        fallbackParsed.artist.isNullOrBlank() &&
+                        fallbackParsed.album.isNullOrBlank() &&
+                        fallbackParsed.artworkBytes == null
+                    val knownSize = streamUri.getQueryParameter("size")?.toLongOrNull()
+                        ?: cloudFile.fileSize.coerceAtLeast(0L)
+                    if (needsWavTail && scheme == "televault-stream" && knownSize > prefixBytes.size.toLong()) {
+                        val tailBytes = readTdLibWavTail(
+                            cloudFile = cloudFile,
+                            streamUri = streamUri,
+                            knownSize = knownSize,
+                            prefixEndOffset = prefixBytes.size.toLong()
+                        )
+                        if (tailBytes != null && tailBytes.size >= 16) {
+                            val tailParsed = AudioTagParser.parseWavTrailingChunks(tailBytes)
+                            fallbackParsed = mergeParsedTags(primary = tailParsed, secondary = fallbackParsed)
+                        }
+                    }
+                    parsed = if (parsed != null) mergeParsedTags(primary = parsed!!, secondary = fallbackParsed) else fallbackParsed
+                }
+            }
+
+            val finalParsed = parsed
+            val hasUsefulData = finalParsed != null && (
+                finalParsed.artworkBytes != null ||
+                !finalParsed.title.isNullOrBlank() ||
+                !finalParsed.artist.isNullOrBlank() ||
+                !finalParsed.albumArtist.isNullOrBlank() ||
+                !finalParsed.album.isNullOrBlank() ||
+                !finalParsed.genre.isNullOrBlank() ||
+                finalParsed.sampleRateHz > 0 ||
+                finalParsed.durationMs > 0L
+            )
+            if (!hasUsefulData || finalParsed == null) {
                 audioMetadataReader.markStreamHeaderAttempted(cloudFile, isTransientError = false)
                 return@withContext null
             }
             audioMetadataReader.saveExtractedStreamTags(
                 file = cloudFile,
-                parsed = parsed,
+                parsed = finalParsed,
                 media3BitrateBps = media3BitrateBps,
                 media3AverageBitrateBps = media3AverageBitrateBps
             )

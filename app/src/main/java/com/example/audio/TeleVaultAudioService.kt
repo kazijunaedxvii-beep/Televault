@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -106,27 +107,37 @@ class TeleVaultAudioService : MediaSessionService() {
             cloudRawFactory
         }
 
+        val cachedDefaultFactory = if (streamCache != null) {
+            CacheDataSource.Factory()
+                .setCache(streamCache)
+                .setUpstreamDataSourceFactory(defaultFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } else {
+            defaultFactory
+        }
+
         val cloudDelegatingFactory = DataSource.Factory {
             TeleVaultDelegatingDataSource(
                 cloudStreamFactory = cachedCloudFactory,
-                fallbackFactory = defaultFactory
+                fallbackFactory = cachedDefaultFactory
             )
         }
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 75_000,
                 /* bufferForPlaybackMs = */ 1_250,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_500
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
             )
-            .setTargetBufferBytes(16 * 1024 * 1024)
+            .setTargetBufferBytes(32 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ true)
             .build()
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
+            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(

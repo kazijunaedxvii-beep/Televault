@@ -407,7 +407,8 @@ data class AudioMetadataEntity(
     val bitrateKbps: Int = 0,
     val extractionStatus: String = AudioMetadataExtractionStatus.FALLBACK_FILENAME.name,
     val lastVerifiedMs: Long = 0L,
-    val schemaVersion: Int = 0
+    val schemaVersion: Int = 0,
+    val parserVersion: Int = 0
 )
 
 enum class FingerprintStatus {

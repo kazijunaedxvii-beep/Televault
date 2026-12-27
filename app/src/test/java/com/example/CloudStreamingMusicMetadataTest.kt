@@ -6,7 +6,9 @@ import com.example.audio.AudioMetadataPriorityResolver
 import com.example.audio.AudioMetadataReader
 import com.example.audio.AudioMetadataSource
 import com.example.audio.AudioTagParser
+import com.example.audio.AudioTagReader
 import com.example.audio.AudioTrackMeta
+import com.example.audio.ByteArrayRangeByteSource
 import com.example.audio.MusicQueueEngine
 import com.example.audio.StreamingHeaderProbe
 import com.example.database.AudioMetadataEntity
@@ -554,4 +556,222 @@ class CloudStreamingMusicMetadataTest {
         ((value ushr 16) and 0xFF).toByte(),
         ((value ushr 24) and 0xFF).toByte()
     )
+
+    private fun longBe(value: Long): ByteArray = byteArrayOf(
+        ((value ushr 56) and 0xFF).toByte(),
+        ((value ushr 48) and 0xFF).toByte(),
+        ((value ushr 40) and 0xFF).toByte(),
+        ((value ushr 32) and 0xFF).toByte(),
+        ((value ushr 24) and 0xFF).toByte(),
+        ((value ushr 16) and 0xFF).toByte(),
+        ((value ushr 8) and 0xFF).toByte(),
+        (value and 0xFF).toByte()
+    )
+
+    @Test
+    fun audioTagReader_parsesWavTrailingChunksPastAudioPayload() {
+        val baos = ByteArrayOutputStream()
+        baos.write("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
+        val riffLenPos = baos.size()
+        baos.write(intLe(0)) // placeholder
+        baos.write("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
+
+        // fmt chunk (PCM 16-bit 44100Hz 2ch)
+        val fmtPayload = ByteArrayOutputStream().apply {
+            write(shortLe(1)) // PCM format
+            write(shortLe(2)) // 2 channels
+            write(intLe(44100)) // sample rate
+            write(intLe(44100 * 2 * 2)) // byte rate
+            write(shortLe(4)) // block align
+            write(shortLe(16)) // bits per sample
+        }.toByteArray()
+        baos.writeRiffSubChunk("fmt ", fmtPayload)
+
+        // data chunk (audio payload of 64KB)
+        val dataPayload = ByteArray(64 * 1024)
+        baos.writeRiffSubChunk("data", dataPayload)
+
+        // LIST / INFO chunk AFTER data payload
+        val infoList = ByteArrayOutputStream().apply {
+            write("INFO".toByteArray(StandardCharsets.ISO_8859_1))
+            val inam = "Wav Song Title".toByteArray(StandardCharsets.UTF_8)
+            write("INAM".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(inam.size))
+            write(inam)
+            if ((inam.size and 1) != 0) write(0)
+
+            val iart = "Wav Artist".toByteArray(StandardCharsets.UTF_8)
+            write("IART".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(iart.size))
+            write(iart)
+            if ((iart.size and 1) != 0) write(0)
+
+            val iprd = "Wav Album".toByteArray(StandardCharsets.UTF_8)
+            write("IPRD".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intLe(iprd.size))
+            write(iprd)
+            if ((iprd.size and 1) != 0) write(0)
+        }.toByteArray()
+        baos.writeRiffSubChunk("LIST", infoList)
+
+        val fullBytes = baos.toByteArray()
+        val riffLen = fullBytes.size - 8
+        fullBytes[riffLenPos] = (riffLen and 0xFF).toByte()
+        fullBytes[riffLenPos + 1] = ((riffLen ushr 8) and 0xFF).toByte()
+        fullBytes[riffLenPos + 2] = ((riffLen ushr 16) and 0xFF).toByte()
+        fullBytes[riffLenPos + 3] = ((riffLen ushr 24) and 0xFF).toByte()
+
+        val source = ByteArrayRangeByteSource(fullBytes)
+        val result = AudioTagReader.parse(source)
+
+        assertEquals("Wav Song Title", result.title)
+        assertEquals("Wav Artist", result.artist)
+        assertEquals("Wav Album", result.album)
+        assertEquals(44100, result.sampleRateHz)
+        assertEquals(16, result.bitDepth)
+        assertEquals(2, result.channels)
+    }
+
+    @Test
+    fun audioTagReader_parsesMp4AlacWithLargesizeMdatBeforeMoov() {
+        val baos = ByteArrayOutputStream()
+
+        // ftyp
+        val ftypPayload = ByteArrayOutputStream().apply {
+            write("M4A ".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intBe(0)) // minor version
+            write("M4A mp42isom".toByteArray(StandardCharsets.ISO_8859_1))
+        }.toByteArray()
+        baos.write(intBe(8 + ftypPayload.size))
+        baos.write("ftyp".toByteArray(StandardCharsets.ISO_8859_1))
+        baos.write(ftypPayload)
+
+        // mdat with 64-bit largesize (size = 1)
+        val mdatPayloadLen = 64 * 1024L
+        baos.write(intBe(1)) // 1 indicates 64-bit largesize
+        baos.write("mdat".toByteArray(StandardCharsets.ISO_8859_1))
+        val totalMdatBoxSize = 16L + mdatPayloadLen
+        baos.write(longBe(totalMdatBoxSize))
+        baos.write(ByteArray(mdatPayloadLen.toInt()))
+
+        // ilst atom inside udta -> meta (with 4-byte version/flags) -> ilst
+        fun writeIlstDataAtom(tag: String, text: String): ByteArray {
+            val out = ByteArrayOutputStream()
+            val textBytes = text.toByteArray(StandardCharsets.UTF_8)
+            val dataAtomLen = 16 + textBytes.size
+            out.write(intBe(dataAtomLen))
+            out.write("data".toByteArray(StandardCharsets.ISO_8859_1))
+            out.write(intBe(1)) // type flag: UTF-8
+            out.write(intBe(0)) // locale
+            out.write(textBytes)
+
+            val tagBytes = out.toByteArray()
+            val itemOut = ByteArrayOutputStream()
+            itemOut.write(intBe(8 + tagBytes.size))
+            itemOut.write(tag.toByteArray(StandardCharsets.ISO_8859_1))
+            itemOut.write(tagBytes)
+            return itemOut.toByteArray()
+        }
+
+        val ilstPayload = ByteArrayOutputStream().apply {
+            write(writeIlstDataAtom("\u00A9nam", "Lossless Track"))
+            write(writeIlstDataAtom("\u00A9ART", "Audiophile Artist"))
+            write(writeIlstDataAtom("\u00A9alb", "Lossless Album"))
+        }.toByteArray()
+
+        val ilstAtom = ByteArrayOutputStream().apply {
+            write(intBe(8 + ilstPayload.size))
+            write("ilst".toByteArray(StandardCharsets.ISO_8859_1))
+            write(ilstPayload)
+        }.toByteArray()
+
+        val metaAtom = ByteArrayOutputStream().apply {
+            val metaPayloadLen = 4 + ilstAtom.size
+            write(intBe(8 + metaPayloadLen))
+            write("meta".toByteArray(StandardCharsets.ISO_8859_1))
+            write(intBe(0)) // 4-byte version and flags
+            write(ilstAtom)
+        }.toByteArray()
+
+        val udtaAtom = ByteArrayOutputStream().apply {
+            write(intBe(8 + metaAtom.size))
+            write("udta".toByteArray(StandardCharsets.ISO_8859_1))
+            write(metaAtom)
+        }.toByteArray()
+
+        val moovAtom = ByteArrayOutputStream().apply {
+            write(intBe(8 + udtaAtom.size))
+            write("moov".toByteArray(StandardCharsets.ISO_8859_1))
+            write(udtaAtom)
+        }.toByteArray()
+
+        baos.write(moovAtom)
+
+        val source = ByteArrayRangeByteSource(baos.toByteArray())
+        val result = AudioTagReader.parse(source)
+
+        assertEquals("Lossless Track", result.title)
+        assertEquals("Audiophile Artist", result.artist)
+        assertEquals("Lossless Album", result.album)
+    }
+
+    @Test
+    fun shouldBackfillCloudStream_invalidatesStaleParserVersionAndPlaceholder() {
+        val now = 1_750_000_000_000L
+        val verifiedV0 = AudioMetadataEntity(
+            fileId = "f_stale",
+            stableFileKey = "key_stale",
+            uriOrRef = "stream_probed://-100/1",
+            title = "Track01",
+            artist = "Artist",
+            extractionStatus = AudioMetadataExtractionStatus.VERIFIED_EMBEDDED.name,
+            lastVerifiedMs = now,
+            schemaVersion = AudioMetadataReader.META_SCHEMA_VERSION,
+            parserVersion = 0
+        )
+        // Stale parser version MUST trigger backfill so WAV / ALAC tags are re-scanned
+        assertTrue(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = verifiedV0,
+                hasCachedEmbeddedArt = true,
+                stableKey = "key_stale",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+
+        val placeholderEntity = verifiedV0.copy(
+            parserVersion = AudioMetadataReader.CURRENT_PARSER_VERSION,
+            title = "Audio Track",
+            artist = "Unknown Artist"
+        )
+        // Placeholder title/artist MUST trigger backfill
+        assertTrue(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = placeholderEntity,
+                hasCachedEmbeddedArt = true,
+                stableKey = "key_stale",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+
+        val freshEntity = placeholderEntity.copy(
+            title = "Real Song",
+            artist = "Real Artist"
+        )
+        // Up-to-date parser with real tags does not backfill needlessly
+        assertFalse(
+            AudioMetadataReader.shouldBackfillCloudStream(
+                existing = freshEntity,
+                hasCachedEmbeddedArt = true,
+                stableKey = "key_stale",
+                isStreamableAudio = true,
+                forceRefresh = false,
+                nowMs = now
+            )
+        )
+    }
 }

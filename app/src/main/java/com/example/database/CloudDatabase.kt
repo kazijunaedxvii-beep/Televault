@@ -26,7 +26,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         com.example.people.data.FaceScanStateEntity::class,
         com.example.people.data.FaceScanMetaEntity::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -381,6 +381,12 @@ abstract class CloudDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `audio_metadata_cache` ADD COLUMN `parserVersion` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

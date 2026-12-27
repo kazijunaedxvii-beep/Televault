@@ -911,17 +911,43 @@ fun MusicMockupSongRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (metaLine.isNotBlank()) {
+            if (!artist.isNullOrBlank() || durationText != null) {
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    text = metaLine,
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 13.sp,
-                    color = colors.mutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (!artist.isNullOrBlank()) {
+                        Text(
+                            text = artist,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 13.sp,
+                            color = colors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                    if (durationText != null) {
+                        if (!artist.isNullOrBlank()) {
+                            Text(
+                                text = "•",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontSize = 13.sp,
+                                color = colors.mutedText
+                            )
+                        }
+                        Text(
+                            text = durationText,
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 13.sp,
+                            color = colors.mutedText,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
         Box {
