@@ -386,8 +386,26 @@ abstract class CloudDatabase : RoomDatabase() {
 
         val MIGRATION_12_13 = object : Migration(12, 13) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `audio_metadata_cache` ADD COLUMN `parserVersion` INTEGER NOT NULL DEFAULT 0")
+                if (!hasColumn(db, "audio_metadata_cache", "parserVersion")) {
+                    db.execSQL("ALTER TABLE `audio_metadata_cache` ADD COLUMN `parserVersion` INTEGER NOT NULL DEFAULT 0")
+                }
             }
+        }
+
+        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
+            return runCatching {
+                db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    if (nameIdx >= 0) {
+                        while (cursor.moveToNext()) {
+                            if (cursor.getString(nameIdx).equals(column, ignoreCase = true)) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                false
+            }.getOrDefault(false)
         }
     }
 }
