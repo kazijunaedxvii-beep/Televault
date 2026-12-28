@@ -280,7 +280,7 @@ class TransferPipelineIntegrityTest {
     fun findBackedUpBySha256_ignoresLocalPlaceholders_allowingRealCloudUpload() = runBlocking {
         val channelId = -100222L
         settingsRepo.setSelectedChannel(channelId, "Vault", verified = true)
-        settingsRepo.setAutoBackup(false)
+        settingsRepo.setAutoBackupEnabled(false)
 
         val localFile = createSourceFile("notes.md", "# TeleVault Notes\nVerified upload".toByteArray())
         val sha = HashUtils.sha256(localFile)
@@ -323,8 +323,8 @@ class TransferPipelineIntegrityTest {
     fun explicitShareWithAutoBackupOff_uploadsAndUpdatesOverviewAndAllFourCategories(): Unit = runBlocking {
         val channelId = -100333L
         settingsRepo.setSelectedChannel(channelId, "Cloud Channel", verified = true)
-        settingsRepo.setAutoBackup(false)
-        settingsRepo.setAutoVideoBackup(false)
+        settingsRepo.setAutoBackupEnabled(false)
+        settingsRepo.setAutoVideoBackupEnabled(false)
 
         val photo = createSourceFile(
             "trip.jpg",
@@ -403,7 +403,7 @@ class TransferPipelineIntegrityTest {
     fun offlineTransfers_transitionToWaitingForNetwork_andAutoResumeOnReconnect(): Unit = runBlocking {
         val channelId = -100444L
         settingsRepo.setSelectedChannel(channelId, "Vault", verified = true)
-        settingsRepo.setAutoBackup(false)
+        settingsRepo.setAutoBackupEnabled(false)
 
         val gateway = FakeTransferTdLibGateway(File(tempDir, "td_dl"))
         val storageRepo = buildStorageRepo(gateway)
