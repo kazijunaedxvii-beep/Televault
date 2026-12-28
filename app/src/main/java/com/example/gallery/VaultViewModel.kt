@@ -202,9 +202,8 @@ class VaultViewModel @Inject constructor(
         // Clone intent before clearing the activity's copy so rotation never re-imports.
         val intentSnapshot = Intent(intent)
         SharedMediaImportManager.clearHandledShareIntent(intent)
-        viewModelScope.launch {
+        sharedMediaImportManager.enqueueShareImportAsync(intentSnapshot) { result ->
             try {
-                val result = sharedMediaImportManager.importFromIntent(intentSnapshot)
                 if (result.importedCount > 0) {
                     val categorySummary = SharedMediaImportManager.formatCategorySummary(result.categoryCounts)
                     val msg = buildString {
@@ -220,9 +219,7 @@ class VaultViewModel @Inject constructor(
                         // while Telegram client & DataStore finish initializing.
                         backupScheduler.triggerImmediateUpload(wifiOnly = false)
                         if (result.hasConfiguredChannel) {
-                            launch(Dispatchers.IO) {
-                                runCatching { storageRepository.processPendingUploads() }
-                            }
+                            storageRepository.processPendingUploads()
                         }
                     }
                 } else if (result.duplicateCount > 0) {
@@ -231,14 +228,12 @@ class VaultViewModel @Inject constructor(
                         else "${result.duplicateCount} files already saved"
                     )
                 } else if (result.failedCount > 0) {
-                    _snackbarEvents.tryEmit("Unable to import shared file")
+                    _snackbarEvents.tryEmit(result.errorMessages.firstOrNull() ?: "Unable to import shared file")
                 }
             } finally {
                 // Allow the same URI to be explicitly shared again after a short window
-                launch(Dispatchers.IO) {
-                    kotlinx.coroutines.delay(5_000L)
-                    recentShareSignatures.remove(signature)
-                }
+                delay(5_000L)
+                recentShareSignatures.remove(signature)
             }
         }
     }
@@ -734,6 +729,14 @@ class VaultViewModel @Inject constructor(
                             } else {
                                 channelSyncEngine.syncIncremental()
                             }
+                            if (!snap.backupPaused) {
+                                launch(Dispatchers.IO) {
+                                    if (storageRepository.hasActionableDownloads()) {
+                                        com.example.storage.TransferDownloadWorker.enqueue(context)
+                                        storageRepository.processPendingDownloads()
+                                    }
+                                }
+                            }
                             if ((snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused) {
                                 backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
                                 if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
@@ -745,6 +748,13 @@ class VaultViewModel @Inject constructor(
                                     backupFolderMonitor.triggerImmediateReconciliation()
                                 } else {
                                     storageRepository.processPendingUploads()
+                                }
+                            } else if (!snap.backupPaused) {
+                                launch(Dispatchers.IO) {
+                                    if (storageRepository.hasActionableUploads()) {
+                                        backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                                        storageRepository.processPendingUploads()
+                                    }
                                 }
                             }
                         }
@@ -797,6 +807,52 @@ class VaultViewModel @Inject constructor(
                     _profilePhotoPath.value = resolved
                 }
             }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            tdLibGateway.connectionStatus
+                .distinctUntilChanged()
+                .collect { status ->
+                    if (status == ConnectionStatus.READY) {
+                        val snap = settingsRepository.getSnapshot()
+                        if (!snap.backupPaused) {
+                            val (resumedUploads, resumedDownloads) = storageRepository.resumeNetworkWaitingTransfers()
+                            if (resumedDownloads || storageRepository.hasActionableDownloads()) {
+                                com.example.storage.TransferDownloadWorker.enqueue(context)
+                                launch { storageRepository.processPendingDownloads() }
+                            }
+                            if (snap.selectedChannelId != null &&
+                                (resumedUploads || storageRepository.hasActionableUploads())
+                            ) {
+                                backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                                launch { storageRepository.processPendingUploads() }
+                            }
+                        }
+                    }
+                }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(
+                authState,
+                settings.map { it.selectedChannelId }.distinctUntilChanged()
+            ) { state, channelId ->
+                state to channelId
+            }
+                .distinctUntilChanged()
+                .collect { (state, channelId) ->
+                    if (state is TelegramAuthState.Ready && channelId != null) {
+                        val snap = settingsRepository.getSnapshot()
+                        if (!snap.backupPaused) {
+                            if (storageRepository.hasActionableDownloads()) {
+                                com.example.storage.TransferDownloadWorker.enqueue(context)
+                                launch { storageRepository.processPendingDownloads() }
+                            }
+                            if (storageRepository.hasActionableUploads()) {
+                                backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                                launch { storageRepository.processPendingUploads() }
+                            }
+                        }
+                    }
+                }
         }
     }
 
@@ -1164,6 +1220,20 @@ class VaultViewModel @Inject constructor(
     fun retryUpload(uploadId: String) {
         viewModelScope.launch {
             storageRepository.retryFailedUpload(uploadId)
+                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Retry upload failed") }
+        }
+    }
+
+    fun backupLocalFile(internalId: String) {
+        viewModelScope.launch {
+            backupScheduler.triggerImmediateUpload(wifiOnly = false)
+            storageRepository.enqueueLocalCloudFileForUpload(internalId)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Queued upload to Telegram cloud")
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Unable to queue file upload")
+                }
         }
     }
 

@@ -134,6 +134,7 @@ import com.example.database.BackupTrackedFileEntity
 import com.example.database.CloudFileEntity
 import com.example.database.PendingUploadEntity
 import com.example.database.PhotoAlbumEntity
+import com.example.database.SyncStatus
 import com.example.database.VirtualFolderEntity
 import com.example.sync.SyncProgressState
 import com.example.telegram.TelegramUserInfo
@@ -319,7 +320,8 @@ fun HomeScreen(
     onMergePeople: (String, String) -> Unit = { _, _ -> },
     onHidePerson: (String) -> Unit = {},
     onRemovePhotoFromPerson: (String, String) -> Unit = { _, _ -> },
-    onRequestPeopleScan: () -> Unit = {}
+    onRequestPeopleScan: () -> Unit = {},
+    onBackupLocalFile: (String) -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     var activeTab by rememberSaveable { mutableStateOf(LiquidHomeTab.GALLERY) }
@@ -450,6 +452,7 @@ fun HomeScreen(
 
     val animationsEnabled = LocalAnimationsEnabled.current
     val tabContentKey = Triple(activeTab, activeOthersFolder, starredOnly)
+    val pendingById = remember(pendingUploads) { pendingUploads.associateBy { it.uploadId } }
 
     Box(
         modifier = Modifier
@@ -831,6 +834,7 @@ fun HomeScreen(
                             Box(modifier = itemEnterModifier) {
                                 NeuHomeFileCard(
                                     file = file,
+                                    pendingStatus = pendingById[file.internalId]?.status,
                                     trackMeta = if (file.isAudio) trackMeta else null,
                                     isPlayingAudio = isPlayingThisTrack,
                                     isSelected = isSelected,
@@ -856,6 +860,7 @@ fun HomeScreen(
                                     } else null,
                                     onToggleFavorite = { onToggleFavorite(file.internalId) },
                                     onDownload = { onDownloadFile(file.internalId) },
+                                    onBackupNow = { onBackupLocalFile(file.internalId) },
                                     onShare = { onShareFile(file) },
                                     onRename = { renameTarget = file },
                                     onDelete = { deleteConfirmTarget = file }
@@ -1634,6 +1639,7 @@ private fun NeuOthersFolderCard(
 @Composable
 private fun NeuHomeFileCard(
     file: CloudFileEntity,
+    pendingStatus: String? = null,
     trackMeta: AudioTrackMeta? = null,
     isPlayingAudio: Boolean = false,
     isSelected: Boolean = false,
@@ -1644,6 +1650,7 @@ private fun NeuHomeFileCard(
     onOpenPlayer: (() -> Unit)? = null,
     onToggleFavorite: () -> Unit = {},
     onDownload: () -> Unit,
+    onBackupNow: () -> Unit = {},
     onShare: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
@@ -1683,8 +1690,16 @@ private fun NeuHomeFileCard(
             )
         } else null
     }
-    val metaLineText = remember(file.internalId, file.originalFilename, file.mimeType, file.fileSize, file.uploadTimestamp, file.isAudio, file.durationSeconds, trackMeta) {
-        if (file.isAudio) {
+    val isBackedUp = file.isCloudBackedUp
+    val honestStatusSuffix = when {
+        isBackedUp -> null
+        pendingStatus == SyncStatus.UPLOADING.name -> "Uploading"
+        pendingStatus == SyncStatus.FAILED.name || file.syncStatus == SyncStatus.FAILED.name -> "Failed"
+        pendingStatus == SyncStatus.PENDING.name || file.syncStatus == SyncStatus.PENDING.name -> "Queued"
+        else -> "Local only"
+    }
+    val metaLineText = remember(file.internalId, file.originalFilename, file.mimeType, file.fileSize, file.uploadTimestamp, file.isAudio, file.durationSeconds, trackMeta, honestStatusSuffix) {
+        val base = if (file.isAudio) {
             val formatLabel = com.example.audio.MusicQueueEngine.inferAudioFormatLabel(
                 file.originalFilename,
                 file.mimeType
@@ -1699,6 +1714,7 @@ private fun NeuHomeFileCard(
         } else {
             formatLiquidFileSubtitle(file)
         }
+        if (honestStatusSuffix != null) "$base • $honestStatusSuffix" else base
     }
 
     NeuCard(
@@ -1911,14 +1927,31 @@ private fun NeuHomeFileCard(
                             onToggleFavorite()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Download", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                        leadingIcon = { Icon(Icons.Outlined.Download, contentDescription = null, tint = colors.accent) },
-                        onClick = {
-                            menuExpanded = false
-                            onDownload()
-                        }
-                    )
+                    if (file.isCloudBackedUp) {
+                        DropdownMenuItem(
+                            text = { Text("Download", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                            leadingIcon = { Icon(Icons.Outlined.Download, contentDescription = null, tint = colors.accent) },
+                            onClick = {
+                                menuExpanded = false
+                                onDownload()
+                            }
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (honestStatusSuffix == "Failed") "Retry Upload" else "Back Up Now",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    color = colors.accent
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = colors.accent) },
+                            onClick = {
+                                menuExpanded = false
+                                onBackupNow()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Share", fontFamily = RobotoBoldFontFamily, color = colors.text) },
                         leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null, tint = colors.accent) },

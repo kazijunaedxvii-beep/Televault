@@ -555,6 +555,12 @@ class MediaRepository @Inject constructor(
         }
 
         if (scope == DeleteMediaScope.DEVICE_ONLY && current.cloudInternalId != null) {
+            val cloudFile = cloudFileDao.getFileById(current.cloudInternalId)
+            if (cloudFile == null || !cloudFile.isCloudBackedUp) {
+                return@withContext Result.failure(
+                    IllegalStateException("File is not backed up to Telegram yet — keeping local copy")
+                )
+            }
             // Kept in cloud, only device copy is being removed -> clear localUri and deviceUniqueKey so it stays active as cloud-only
             mediaItemDao.detachDeviceCopyById(mediaId, now)
             cloudOperationsRepository.removeLocalCopyOnly(current.cloudInternalId)

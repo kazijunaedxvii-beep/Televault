@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.os.SystemClock
@@ -645,7 +647,7 @@ class StorageRepository @Inject constructor(
             // Fast early duplicate check BEFORE expensive thumbnail/OCR/EXIF extraction (non-encrypted)
             val plainSha = plainHash.sha256.trim().lowercase()
             if (!encryptClientSide && replaceExistingFileId == null && plainSha.isNotBlank()) {
-                val alreadyInCloud = cloudFileDao.findBySha256(channelId, plainSha)
+                val alreadyInCloud = cloudFileDao.findBackedUpBySha256(channelId, plainSha)
                 val alreadyQueued = pendingUploadDao.findBySha256(plainSha)
                 if (alreadyInCloud != null || alreadyQueued != null || !inFlightUploadHashes.add("$channelId:$plainSha")) {
                     stagedPlain.delete()
@@ -691,7 +693,7 @@ class StorageRepository @Inject constructor(
                 }
 
                 if (encryptClientSide && replaceExistingFileId == null && finalSha.isNotBlank()) {
-                    val alreadyInCloud = cloudFileDao.findBySha256(channelId, finalSha)
+                    val alreadyInCloud = cloudFileDao.findBackedUpBySha256(channelId, finalSha)
                     val alreadyQueued = pendingUploadDao.findBySha256(finalSha)
                     if (alreadyInCloud != null || alreadyQueued != null) {
                         finalFile.delete()
@@ -856,8 +858,8 @@ class StorageRepository @Inject constructor(
 
             val plainSha = plainHash.sha256
             if (!encryptClientSide && plainSha.isNotBlank()) {
-                val exactCloudDup = cloudFileDao.findBySha256AndRelativePath(channelId, plainSha, entry.relativePath)
-                    ?: cloudFileDao.findBySha256(channelId, plainSha)
+                val exactCloudDup = cloudFileDao.findBackedUpBySha256AndRelativePath(channelId, plainSha, entry.relativePath)
+                    ?: cloudFileDao.findBackedUpBySha256(channelId, plainSha)
                 val queuedDup = pendingUploadDao.findBySha256(plainSha)
                 if (exactCloudDup != null || queuedDup != null || !inFlightUploadHashes.add("$channelId:$plainSha")) {
                     stagedPlain.delete()
@@ -899,8 +901,8 @@ class StorageRepository @Inject constructor(
                 }
 
                 if (encryptClientSide && finalSha.isNotBlank()) {
-                    val exactCloudDup = cloudFileDao.findBySha256AndRelativePath(channelId, finalSha, entry.relativePath)
-                        ?: cloudFileDao.findBySha256(channelId, finalSha)
+                    val exactCloudDup = cloudFileDao.findBackedUpBySha256AndRelativePath(channelId, finalSha, entry.relativePath)
+                        ?: cloudFileDao.findBackedUpBySha256(channelId, finalSha)
                     val queuedDup = pendingUploadDao.findBySha256(finalSha)
                     if (exactCloudDup != null || queuedDup != null) {
                         finalFile.delete()
@@ -1084,8 +1086,177 @@ class StorageRepository @Inject constructor(
         return !info.lowMemory && info.availMem >= 24L * 1024L * 1024L
     }
 
+    fun isNetworkAvailable(wifiOnly: Boolean = false): Boolean {
+        if (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK) {
+            return false
+        }
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+            if (wifiOnly && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return false
+            true
+        } catch (_: SecurityException) {
+            true
+        }
+    }
+
     suspend fun hasActionableUploads(): Boolean = withContext(Dispatchers.IO) {
         pendingUploadDao.getActionableUploads().isNotEmpty()
+    }
+
+    suspend fun resumeNetworkWaitingTransfers(): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        var hasUploads = false
+        var hasDownloads = false
+        val records = transferRecordDao.getAllTransfers()
+        for (rec in records) {
+            if (rec.status != TransferStatus.WAITING_FOR_NETWORK.name) continue
+            if (rec.direction == TransferDirection.UPLOAD.name) {
+                val uploadId = rec.transferId.removePrefix("up_")
+                pendingUploadDao.findById(uploadId)?.let { pending ->
+                    if (pending.status != SyncStatus.SYNCED.name) {
+                        pendingUploadDao.upsert(
+                            pending.copy(
+                                status = SyncStatus.PENDING.name,
+                                lastError = null
+                            )
+                        )
+                    }
+                }
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        errorMessage = null,
+                        speedBytesPerSec = 0L,
+                        updatedAt = now
+                    )
+                )
+                hasUploads = true
+            } else if (rec.direction == TransferDirection.DOWNLOAD.name) {
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        errorMessage = null,
+                        speedBytesPerSec = 0L,
+                        updatedAt = now
+                    )
+                )
+                hasDownloads = true
+            }
+        }
+        if (!hasUploads) {
+            hasUploads = pendingUploadDao.getActionableUploads().any { it.status == SyncStatus.PENDING.name }
+        }
+        if (!hasDownloads) {
+            hasDownloads = records.any {
+                it.direction == TransferDirection.DOWNLOAD.name && it.status == TransferStatus.PENDING.name
+            }
+        }
+        hasUploads to hasDownloads
+    }
+
+    suspend fun enqueueLocalCloudFileForUpload(internalId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val file = cloudFileDao.getFileById(internalId)
+            ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        if (file.isCloudBackedUp) {
+            return@withContext Result.success(Unit)
+        }
+        val existingPending = pendingUploadDao.findById(internalId)
+        val transferId = "up_$internalId"
+        val existingRec = transferRecordDao.findById(transferId)
+        val localFile = file.localCachedPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            ?.takeIf { it.exists() && it.length() > 0L }
+            ?: existingRec?.localOutputPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                ?.takeIf { it.exists() && it.length() > 0L }
+
+        if (existingPending != null) {
+            pausedUploadIds.remove(internalId)
+            pendingUploadDao.upsert(
+                existingPending.copy(
+                    stagedFilePath = localFile?.absolutePath ?: existingPending.stagedFilePath,
+                    status = SyncStatus.PENDING.name,
+                    lastError = null
+                )
+            )
+            transferRecordDao.upsert(
+                TransferRecordEntity(
+                    transferId = transferId,
+                    fileInternalId = internalId,
+                    fileName = file.originalFilename,
+                    mimeType = file.mimeType,
+                    direction = TransferDirection.UPLOAD.name,
+                    totalBytes = file.fileSize.coerceAtLeast(existingPending.fileSize),
+                    transferredBytes = existingPending.bytesUploaded,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.PENDING.name,
+                    errorMessage = null,
+                    createdAt = existingRec?.createdAt ?: existingPending.createdAt,
+                    updatedAt = System.currentTimeMillis(),
+                    source = existingRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_DEVICE } ?: TransferMetadataHelper.SOURCE_DEVICE,
+                    destination = TransferMetadataHelper.resolveUploadDestination(file.mimeType, file.originalFilename),
+                    category = TransferMetadataHelper.resolveCategory(file.mimeType, file.originalFilename).name,
+                    retryCount = existingRec?.retryCount ?: existingPending.retryCount,
+                    sourceUri = existingRec?.sourceUri ?: existingPending.sourceUri,
+                    localOutputPath = localFile?.absolutePath ?: existingRec?.localOutputPath,
+                    idempotencyKey = existingRec?.idempotencyKey
+                        ?: TransferMetadataHelper.uploadIdempotencyKey(internalId, file.sha256Hash)
+                )
+            )
+            return@withContext processPendingUploads().map { }
+        }
+
+        val fallbackSourceUri = localFile?.let { Uri.fromFile(it).toString() }
+            ?: existingRec?.sourceUri?.takeIf { it.isNotBlank() }
+            ?: return@withContext Result.failure(IllegalStateException("Local copy unavailable for upload"))
+
+        val pending = PendingUploadEntity(
+            uploadId = internalId,
+            sourceUri = fallbackSourceUri,
+            stagedFilePath = localFile?.absolutePath.orEmpty(),
+            thumbnailPath = file.thumbnailLocalPath,
+            originalFilename = file.originalFilename,
+            mimeType = file.mimeType,
+            fileSize = localFile?.length() ?: file.fileSize,
+            sha256Hash = file.sha256Hash,
+            folderId = file.folderId,
+            relativePath = file.relativePath,
+            albumId = file.albumId,
+            mediaWidth = file.mediaWidth,
+            mediaHeight = file.mediaHeight,
+            durationSeconds = file.durationSeconds,
+            status = SyncStatus.PENDING.name,
+            isVaultLocked = file.isVaultLocked,
+            isClientEncrypted = file.isClientEncrypted,
+            ocrText = file.ocrText,
+            exifSummary = file.exifSummary
+        )
+        pendingUploadDao.upsert(pending)
+        transferRecordDao.upsert(
+            TransferRecordEntity(
+                transferId = transferId,
+                fileInternalId = internalId,
+                fileName = file.originalFilename,
+                mimeType = file.mimeType,
+                direction = TransferDirection.UPLOAD.name,
+                totalBytes = pending.fileSize,
+                transferredBytes = 0L,
+                speedBytesPerSec = 0L,
+                status = TransferStatus.PENDING.name,
+                errorMessage = null,
+                createdAt = existingRec?.createdAt ?: file.uploadTimestamp,
+                updatedAt = System.currentTimeMillis(),
+                source = existingRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_DEVICE } ?: TransferMetadataHelper.SOURCE_DEVICE,
+                destination = TransferMetadataHelper.resolveUploadDestination(file.mimeType, file.originalFilename),
+                category = TransferMetadataHelper.resolveCategory(file.mimeType, file.originalFilename).name,
+                sourceUri = fallbackSourceUri,
+                localOutputPath = localFile?.absolutePath,
+                idempotencyKey = TransferMetadataHelper.uploadIdempotencyKey(internalId, file.sha256Hash)
+            )
+        )
+        processPendingUploads().map { }
     }
 
     /**
@@ -1107,7 +1278,7 @@ class StorageRepository @Inject constructor(
             val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
             val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
             val actionable = pendingUploadDao.getActionableUploads()
-                .filter { it.uploadId !in pausedUploadIds }
+                .filter { it.uploadId !in pausedUploadIds && it.status != SyncStatus.FAILED.name }
             val concurrency = settings.maxConcurrentTransfers.coerceIn(1, 5)
             val semaphore = Semaphore(concurrency)
             val succeeded = AtomicInteger(0)
@@ -1143,7 +1314,31 @@ class StorageRepository @Inject constructor(
         foldersMap: Map<String, VirtualFolderEntity>,
         albumsMap: Map<String, PhotoAlbumEntity>
     ): Boolean {
-        if (settingsRepository.getSnapshot().backupPaused || item.uploadId in pausedUploadIds) return false
+        val currentSettings = settingsRepository.getSnapshot()
+        if (currentSettings.backupPaused || item.uploadId in pausedUploadIds) return false
+
+        if (!isNetworkAvailable(wifiOnly = currentSettings.wifiOnlyBackup)) {
+            val waitMsg = if (currentSettings.wifiOnlyBackup) {
+                "Waiting for Wi-Fi connection"
+            } else {
+                "Waiting for network connection"
+            }
+            pendingUploadDao.upsert(item.copy(status = SyncStatus.PENDING.name, lastError = waitMsg))
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${item.uploadId}",
+                fileInternalId = item.uploadId,
+                fileName = item.originalFilename,
+                mimeType = item.mimeType,
+                totalBytes = item.fileSize,
+                transferredBytes = item.bytesUploaded.coerceAtMost(item.fileSize),
+                speedBytesPerSec = 0L,
+                status = TransferStatus.WAITING_FOR_NETWORK.name,
+                errorMessage = waitMsg,
+                createdAt = item.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+            return false
+        }
 
         if (!hasSafeAvailableRam()) {
             val lowMemMsg = "Low available RAM — pausing upload concurrency safely for retry"
@@ -1166,16 +1361,16 @@ class StorageRepository @Inject constructor(
 
         val tracked = backupTrackedFileDao.findByPendingUploadId(item.uploadId)
 
-        // Deduplicate against channel using SHA-256 + path, or link existing file with empty relativePath
+        // Deduplicate ONLY against verified cloud-backed-up items (messageId > 0, SYNCED)
         val exactMatch = if (item.sha256Hash.isNotBlank()) {
             if (!item.relativePath.isNullOrBlank()) {
-                cloudFileDao.findBySha256AndRelativePath(channelId, item.sha256Hash, item.relativePath)
+                cloudFileDao.findBackedUpBySha256AndRelativePath(channelId, item.sha256Hash, item.relativePath)
             } else {
-                cloudFileDao.findBySha256(channelId, item.sha256Hash)
+                cloudFileDao.findBackedUpBySha256(channelId, item.sha256Hash)
             }
         } else null
         val existing = exactMatch ?: if (item.sha256Hash.isNotBlank() && !item.relativePath.isNullOrBlank()) {
-            cloudFileDao.findBySha256(channelId, item.sha256Hash)?.takeIf {
+            cloudFileDao.findBackedUpBySha256(channelId, item.sha256Hash)?.takeIf {
                 it.originalFilename.equals(item.originalFilename, ignoreCase = true) ||
                     it.relativePath.isNullOrBlank()
             }
@@ -1519,6 +1714,7 @@ class StorageRepository @Inject constructor(
                     activeItem.bytesUploaded,
                     pendingUploadDao.findById(activeItem.uploadId)?.bytesUploaded ?: 0L
                 ).coerceAtMost(activeItem.fileSize)
+                val isOffline = pausedOrOffline is NetworkOfflineException
                 val pauseMsg = if (activeItem.uploadId in pausedUploadIds) null else pausedOrOffline.message
                 pendingUploadDao.upsert(
                     activeItem.copy(
@@ -1536,7 +1732,7 @@ class StorageRepository @Inject constructor(
                     totalBytes = activeItem.fileSize,
                     transferredBytes = latestBytes,
                     speedBytesPerSec = 0L,
-                    status = TransferStatus.PAUSED.name,
+                    status = if (isOffline) TransferStatus.WAITING_FOR_NETWORK.name else TransferStatus.PAUSED.name,
                     errorMessage = pauseMsg,
                     createdAt = activeItem.createdAt,
                     updatedAt = System.currentTimeMillis()
@@ -2217,7 +2413,7 @@ class StorageRepository @Inject constructor(
                 continue
             }
             val entity = cloudFileDao.getFileById(internalId)
-            if (entity == null || entity.isDeleted) {
+            if (entity == null || !entity.isCloudBackedUp) {
                 skippedCount++
                 continue
             }
@@ -2310,7 +2506,7 @@ class StorageRepository @Inject constructor(
         for (pending in pendingById.values) {
             if (pending.status == SyncStatus.SYNCED.name) {
                 val existingCloud = pending.sha256Hash.takeIf { it.isNotBlank() }?.let {
-                    cloudFileDao.findBySha256AnyChannel(it)
+                    cloudFileDao.findBackedUpBySha256AnyChannel(it)
                 }
                 if (existingCloud != null) {
                     pendingUploadDao.deleteById(pending.uploadId)
@@ -2433,10 +2629,30 @@ class StorageRepository @Inject constructor(
     suspend fun processPendingDownloads() = downloadProcessingMutex.withLock {
         withContext(Dispatchers.IO) {
             val semaphore = Semaphore(3)
+            val attemptedThisCall = HashSet<String>()
             while (true) {
+                if (!isNetworkAvailable()) {
+                    val waiting = transferRecordDao.getAllTransfers().filter { rec ->
+                        rec.direction == TransferDirection.DOWNLOAD.name &&
+                            (rec.status == TransferStatus.PENDING.name || rec.status == TransferStatus.RETRYING.name)
+                    }
+                    val now = System.currentTimeMillis()
+                    for (rec in waiting) {
+                        transferRecordDao.upsert(
+                            rec.copy(
+                                status = TransferStatus.WAITING_FOR_NETWORK.name,
+                                errorMessage = "Waiting for network",
+                                speedBytesPerSec = 0L,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                    break
+                }
                 val pending = transferRecordDao.getAllTransfers()
                     .filter { rec ->
-                        rec.direction == TransferDirection.DOWNLOAD.name &&
+                        rec.transferId !in attemptedThisCall &&
+                            rec.direction == TransferDirection.DOWNLOAD.name &&
                             (rec.status == TransferStatus.PENDING.name ||
                                 rec.status == TransferStatus.WAITING_FOR_NETWORK.name ||
                                 rec.status == TransferStatus.RETRYING.name)
@@ -2446,6 +2662,7 @@ class StorageRepository @Inject constructor(
 
                 coroutineScope {
                     pending.map { rec ->
+                        attemptedThisCall.add(rec.transferId)
                         async {
                             semaphore.withPermit {
                                 val internalId = rec.fileInternalId ?: rec.transferId.removePrefix("dl_")
@@ -2556,6 +2773,19 @@ class StorageRepository @Inject constructor(
                 )
             }
             return@withContext Result.failure(IllegalArgumentException("File not found"))
+        }
+        if (!entity.isCloudBackedUp) {
+            val localOnlyErr = IllegalStateException("File is local-only and not yet backed up to Telegram")
+            if (shouldTrack) {
+                recordDownloadFailure(
+                    dlTransferId = "dl_$internalId",
+                    entity = entity,
+                    fallbackInternalId = internalId,
+                    error = localOnlyErr,
+                    createdAtHint = System.currentTimeMillis()
+                )
+            }
+            return@withContext Result.failure(localOnlyErr)
         }
 
         val dlTransferId = "dl_$internalId"
@@ -2854,6 +3084,12 @@ class StorageRepository @Inject constructor(
                 if (trackInTransfers) {
                     val finalBytes = finalTarget.length().coerceAtLeast(entity.fileSize)
                     val existingRec = transferRecordDao.findById(dlTransferId)
+                    val resolvedDest = TransferMetadataHelper.resolveDownloadDestination(
+                        mimeType = entity.mimeType,
+                        fileName = entity.originalFilename,
+                        pinOffline = pinOffline,
+                        exportToGallery = exportToGallery
+                    )
                     transferRecordDao.upsert(
                         TransferRecordEntity(
                             transferId = dlTransferId,
@@ -2867,7 +3103,17 @@ class StorageRepository @Inject constructor(
                             status = TransferStatus.COMPLETED.name,
                             errorMessage = null,
                             createdAt = existingRec?.createdAt ?: now,
-                            updatedAt = System.currentTimeMillis()
+                            updatedAt = System.currentTimeMillis(),
+                            source = existingRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_CLOUD } ?: TransferMetadataHelper.SOURCE_CLOUD,
+                            destination = existingRec?.destination?.ifBlank { resolvedDest } ?: resolvedDest,
+                            category = existingRec?.category?.ifBlank {
+                                TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename).name
+                            } ?: TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename).name,
+                            isKeepOffline = pinOffline || (existingRec?.isKeepOffline == true),
+                            retryCount = existingRec?.retryCount ?: 0,
+                            localOutputPath = finalTarget.absolutePath,
+                            idempotencyKey = existingRec?.idempotencyKey
+                                ?: TransferMetadataHelper.downloadIdempotencyKey(entity.internalId)
                         )
                     )
                     speedTracker.remove(dlTransferId)
@@ -2878,6 +3124,14 @@ class StorageRepository @Inject constructor(
                 runCatching { cached.delete() }
                 cloudFileDao.updateLocalCachePath(internalId, null, null)
             }
+        }
+
+        if (!isNetworkAvailable(wifiOnly = false)) {
+            val offlineErr = NetworkOfflineException()
+            if (trackInTransfers) {
+                recordDownloadFailure(dlTransferId, entity, internalId, offlineErr, now)
+            }
+            return Result.failure(offlineErr)
         }
 
         val dlCategory = TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename)
@@ -3913,6 +4167,11 @@ class StorageRepository @Inject constructor(
     suspend fun toggleOfflinePin(internalId: String): Result<Boolean> = withContext(Dispatchers.IO) {
         val entity = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        if (!entity.isCloudBackedUp) {
+            return@withContext Result.failure(
+                IllegalStateException("File must be backed up to Telegram before pinning offline")
+            )
+        }
         if (entity.isOfflinePinned) {
             cloudFileDao.setOfflinePinned(internalId, false)
             Result.success(false)
@@ -4597,8 +4856,56 @@ class StorageRepository @Inject constructor(
     }
 
     suspend fun retryFailedUpload(uploadId: String): Result<Int> {
-        val pending = pendingUploadDao.getActionableUploads().find { it.uploadId == uploadId }
-            ?: return Result.failure(IllegalArgumentException("Upload not found"))
+        pausedUploadIds.remove(uploadId)
+        val pending = pendingUploadDao.findById(uploadId)
+            ?: pendingUploadDao.getActionableUploads().find { it.uploadId == uploadId }
+        if (pending == null) {
+            val rec = transferRecordDao.findById("up_$uploadId")
+            val cloudLocal = cloudFileDao.getFileById(uploadId)?.takeIf { !it.isCloudBackedUp }
+            val recoveredPath = cloudLocal?.localCachedPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+                ?: rec?.localOutputPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+            val recoveredUri = recoveredPath?.let { Uri.fromFile(File(it)).toString() }
+                ?: rec?.sourceUri?.takeIf { it.isNotBlank() }
+                ?: return Result.failure(
+                    IllegalArgumentException(rec?.errorMessage ?: "Upload source no longer accessible on device")
+                )
+            val fileName = cloudLocal?.originalFilename ?: rec?.fileName ?: "Upload"
+            val mimeType = cloudLocal?.mimeType ?: rec?.mimeType ?: "application/octet-stream"
+            val sizeBytes = recoveredPath?.let { File(it).length() }
+                ?: cloudLocal?.fileSize
+                ?: rec?.totalBytes
+                ?: 0L
+            pendingUploadDao.upsert(
+                PendingUploadEntity(
+                    uploadId = uploadId,
+                    sourceUri = recoveredUri,
+                    stagedFilePath = recoveredPath.orEmpty(),
+                    thumbnailPath = cloudLocal?.thumbnailLocalPath,
+                    originalFilename = fileName,
+                    mimeType = mimeType,
+                    fileSize = sizeBytes,
+                    sha256Hash = cloudLocal?.sha256Hash.orEmpty(),
+                    folderId = cloudLocal?.folderId,
+                    relativePath = cloudLocal?.relativePath,
+                    albumId = cloudLocal?.albumId,
+                    mediaWidth = cloudLocal?.mediaWidth ?: 0,
+                    mediaHeight = cloudLocal?.mediaHeight ?: 0,
+                    durationSeconds = cloudLocal?.durationSeconds ?: 0,
+                    status = SyncStatus.PENDING.name
+                )
+            )
+            if (rec != null) {
+                transferRecordDao.upsert(
+                    rec.copy(
+                        status = TransferStatus.PENDING.name,
+                        errorMessage = null,
+                        speedBytesPerSec = 0L,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            return processPendingUploads()
+        }
         pendingUploadDao.upsert(pending.copy(status = SyncStatus.PENDING.name, lastError = null))
         transferRecordDao.findById("up_$uploadId")?.let { rec ->
             transferRecordDao.upsert(

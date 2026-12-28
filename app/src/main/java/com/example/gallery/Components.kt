@@ -621,7 +621,7 @@ fun CloudMediaThumbnail(
             }
         }
 
-        if (file.isOfflinePinned && !selectionMode) {
+        if (file.isCloudBackedUp && file.isOfflinePinned && !selectionMode) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1471,9 +1471,15 @@ fun ShareOptionsBottomSheet(
     val palette = LocalVaultColors.current
     var shareLink by remember(file.internalId) { mutableStateOf<String?>(null) }
     var linkError by remember(file.internalId) { mutableStateOf<String?>(null) }
-    var isLoadingLink by remember(file.internalId) { mutableStateOf(true) }
+    var isLoadingLink by remember(file.internalId) { mutableStateOf(file.isCloudBackedUp) }
 
-    LaunchedEffect(file.internalId) {
+    LaunchedEffect(file.internalId, file.isCloudBackedUp) {
+        if (!file.isCloudBackedUp) {
+            isLoadingLink = false
+            shareLink = null
+            linkError = "Upload to Telegram to unlock a message link"
+            return@LaunchedEffect
+        }
         isLoadingLink = true
         onRequestShareLink(file.internalId)
             .onSuccess {

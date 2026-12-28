@@ -335,14 +335,14 @@ class BackupEngine @Inject constructor(
                                     hierarchyCreated = true
 
                                     val exactMatch = if (action.sha256.isNotBlank()) {
-                                        cloudFileDao.findBySha256AndRelativePath(
+                                        cloudFileDao.findBackedUpBySha256AndRelativePath(
                                             channelId = channelId,
                                             sha256 = action.sha256,
                                             relativePath = scanned.relativePath
                                         )
                                     } else null
                                     val channelShaMatch = exactMatch ?: if (action.sha256.isNotBlank()) {
-                                        cloudFileDao.findBySha256(
+                                        cloudFileDao.findBackedUpBySha256(
                                             channelId = channelId,
                                             sha256 = action.sha256
                                         )?.takeIf {
@@ -910,8 +910,8 @@ class BackupEngine @Inject constructor(
                         hierarchyCreated = true
 
                         val channelShaMatch = if (action.sha256.isNotBlank()) {
-                            cloudFileDao.findBySha256AndRelativePath(channelId, action.sha256, sf.relativePath)
-                                ?: cloudFileDao.findBySha256(channelId, action.sha256)
+                            cloudFileDao.findBackedUpBySha256AndRelativePath(channelId, action.sha256, sf.relativePath)
+                                ?: cloudFileDao.findBackedUpBySha256(channelId, action.sha256)
                         } else null
 
                         if (channelShaMatch != null) {

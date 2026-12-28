@@ -24,6 +24,7 @@ class BackupBootReceiver : BroadcastReceiver() {
     interface BootReceiverEntryPoint {
         fun settingsRepository(): AppSettingsRepository
         fun backupScheduler(): BackupScheduler
+        fun storageRepository(): com.example.storage.StorageRepository
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -45,6 +46,7 @@ class BackupBootReceiver : BroadcastReceiver() {
                 )
                 val settings = entryPoint.settingsRepository().getSnapshot()
                 val scheduler = entryPoint.backupScheduler()
+                val storageRepository = entryPoint.storageRepository()
                 val anyAuto = (settings.autoBackupEnabled || settings.autoVideoBackupEnabled) && !settings.backupPaused
                 val hasFolders = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
                 if (anyAuto && hasFolders && settings.selectedChannelId != null) {
@@ -55,8 +57,14 @@ class BackupBootReceiver : BroadcastReceiver() {
                         includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
                     )
                     scheduler.triggerBackupScanNow(wifiOnly = settings.wifiOnlyBackup, forceScan = false)
+                } else if (!settings.backupPaused && settings.selectedChannelId != null && storageRepository.hasActionableUploads()) {
+                    scheduler.triggerImmediateUpload(wifiOnly = false)
                 }
-            } catch (_: Throwable) {
+                if (!settings.backupPaused && storageRepository.hasActionableDownloads()) {
+                    com.example.storage.TransferDownloadWorker.enqueue(appContext)
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("BackupBootReceiver", "Failed to reschedule transfers on boot/update", t)
             } finally {
                 pendingResult.finish()
             }

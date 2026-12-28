@@ -75,7 +75,7 @@ interface CloudFileDao {
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND isVaultLocked = 1 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
     fun observeVaultFiles(channelId: Long): Flow<List<CloudFileEntity>>
 
-    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND isOfflinePinned = 1 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
+    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND syncStatus = 'SYNCED' AND isDeleted = 0 AND isOfflinePinned = 1 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
     fun observeOfflinePinnedFiles(channelId: Long): Flow<List<CloudFileEntity>>
 
     @Query("SELECT * FROM cloud_files WHERE internalId = :internalId")
@@ -96,11 +96,20 @@ interface CloudFileDao {
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
     suspend fun findBySha256(channelId: Long, sha256: String): CloudFileEntity?
 
+    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND syncStatus = 'SYNCED' AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
+    suspend fun findBackedUpBySha256(channelId: Long, sha256: String): CloudFileEntity?
+
     @Query("SELECT * FROM cloud_files WHERE isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
     suspend fun findBySha256AnyChannel(sha256: String): CloudFileEntity?
 
+    @Query("SELECT * FROM cloud_files WHERE telegramChannelId != 0 AND telegramMessageId > 0 AND syncStatus = 'SYNCED' AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
+    suspend fun findBackedUpBySha256AnyChannel(sha256: String): CloudFileEntity?
+
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 AND relativePath = :relativePath LIMIT 1")
     suspend fun findBySha256AndRelativePath(channelId: Long, sha256: String, relativePath: String): CloudFileEntity?
+
+    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0 AND syncStatus = 'SYNCED' AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 AND relativePath = :relativePath LIMIT 1")
+    suspend fun findBackedUpBySha256AndRelativePath(channelId: Long, sha256: String, relativePath: String): CloudFileEntity?
 
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId = :messageId LIMIT 1")
     suspend fun findByMessageId(channelId: Long, messageId: Long): CloudFileEntity?

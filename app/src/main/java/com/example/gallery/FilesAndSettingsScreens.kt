@@ -147,6 +147,7 @@ import com.example.core.util.rememberVerifiedMediaFile
 import kotlin.math.roundToInt
 import com.example.database.CloudFileEntity
 import com.example.database.PendingUploadEntity
+import com.example.database.SyncStatus
 import com.example.database.VirtualFolderEntity
 import com.example.sync.SyncProgressState
 import com.example.telegram.ConnectionStatus
@@ -224,7 +225,8 @@ fun FilesScreen(
     onUploadNewVersion: (String, Uri) -> Unit = { _, _ -> },
     onDeleteFiles: (List<String>) -> Unit,
     onRequestThumb: (CloudFileEntity) -> Unit = {},
-    onToggleFavorite: (String) -> Unit = {}
+    onToggleFavorite: (String) -> Unit = {},
+    onBackupLocalFile: (String) -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     var activeNavTab by rememberSaveable { mutableStateOf(FilesNavTab.FOLDER) }
@@ -253,6 +255,11 @@ fun FilesScreen(
     val activeProgressMap by (uploadProgressFlow ?: fallbackFlow).collectAsState()
 
     val foldersById = remember(folders) { folders.associateBy { it.folderId } }
+    val pendingById = remember(pendingUploads) { pendingUploads.associateBy { it.uploadId } }
+    val filesById = remember(allFiles) { allFiles.associateBy { it.internalId } }
+    val selectedBackedUpIds = remember(selectedIds, filesById) {
+        selectedIds.filter { id -> filesById[id]?.isCloudBackedUp == true }
+    }
     val totalSelectedCount = selectedIds.size + selectedFolderIds.size
     val selectionMode = totalSelectedCount > 0
 
@@ -454,7 +461,7 @@ fun FilesScreen(
                     folderDialogIsCopy = false
                     showMoveDialog = true
                 },
-                onCopyToFolder = if (selectedIds.isNotEmpty()) {
+                onCopyToFolder = if (selectedBackedUpIds.isNotEmpty()) {
                     {
                         folderDialogIsCopy = true
                         showMoveDialog = true
@@ -467,16 +474,16 @@ fun FilesScreen(
                         selectedFolderIds = emptySet()
                     }
                 } else null,
-                onMoveToVault = if (selectedIds.isNotEmpty()) {
+                onMoveToVault = if (selectedBackedUpIds.isNotEmpty()) {
                     {
-                        onMoveToVault(selectedIds.toList())
+                        onMoveToVault(selectedBackedUpIds)
                         selectedIds = emptySet()
                         selectedFolderIds = emptySet()
                     }
                 } else null,
-                onDownloadOffline = if (selectedIds.isNotEmpty()) {
+                onDownloadOffline = if (selectedBackedUpIds.isNotEmpty()) {
                     {
-                        onDownloadOffline(selectedIds.toList())
+                        onDownloadOffline(selectedBackedUpIds)
                         selectedIds = emptySet()
                         selectedFolderIds = emptySet()
                     }
@@ -1214,6 +1221,17 @@ fun FilesScreen(
                                 }
                             }
                         )
+                        val pendingEntry = pendingById[file.internalId]
+                        val gridStatusLabel = when {
+                            file.isCloudBackedUp && file.isOfflinePinned -> "Offline"
+                            file.isCloudBackedUp -> "Cloud"
+                            pendingEntry?.status == SyncStatus.UPLOADING.name -> "Uploading"
+                            pendingEntry?.status == SyncStatus.FAILED.name ||
+                                file.syncStatus == SyncStatus.FAILED.name -> "Failed"
+                            pendingEntry?.status == SyncStatus.PENDING.name ||
+                                file.syncStatus == SyncStatus.PENDING.name -> "Queued"
+                            else -> "Local only"
+                        }
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = file.originalFilename,
@@ -1224,15 +1242,35 @@ fun FilesScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = HashUtils.formatBytes(file.fileSize),
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = colors.mutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "${HashUtils.formatBytes(file.fileSize)} • $gridStatusLabel",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (gridStatusLabel == "Failed") colors.errorTint else colors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (file.isCloudBackedUp && file.isOfflinePinned) {
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Default.DownloadDone,
+                                    contentDescription = "Offline pinned",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            } else if (file.isCloudBackedUp) {
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Default.CheckCircle,
+                                    contentDescription = "Backed up to Telegram",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1561,6 +1599,25 @@ fun FilesScreen(
                                     )
                                 }
                             }
+                            val pendingEntry = pendingById[file.internalId]
+                            val isBackedUp = file.isCloudBackedUp
+                            val isUploadFailed = !isBackedUp && (
+                                pendingEntry?.status == SyncStatus.FAILED.name ||
+                                    file.syncStatus == SyncStatus.FAILED.name
+                                )
+                            val isUploadQueuedOrActive = !isBackedUp && (
+                                pendingEntry?.status == SyncStatus.PENDING.name ||
+                                    pendingEntry?.status == SyncStatus.UPLOADING.name ||
+                                    file.syncStatus == SyncStatus.PENDING.name
+                                )
+                            val rowStatusLabel = when {
+                                isBackedUp && file.isOfflinePinned -> "Offline"
+                                isBackedUp -> null
+                                pendingEntry?.status == SyncStatus.UPLOADING.name -> "Uploading"
+                                isUploadFailed -> "Failed"
+                                isUploadQueuedOrActive -> "Queued"
+                                else -> "Local only"
+                            }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -1580,19 +1637,29 @@ fun FilesScreen(
                                             append(" • ")
                                             append(FastDateFormatter.formatShortFileDate(file.uploadTimestamp))
                                             if (file.versionNumber > 1) append(" • v${file.versionNumber}")
+                                            if (rowStatusLabel != null) append(" • $rowStatusLabel")
                                         },
                                         fontFamily = RobotoBoldFontFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp,
-                                        color = colors.mutedText,
+                                        color = if (isUploadFailed) colors.errorTint else colors.mutedText,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
-                                    if (file.isOfflinePinned) {
+                                    if (isBackedUp && file.isOfflinePinned) {
                                         Spacer(Modifier.width(6.dp))
                                         Icon(
                                             Icons.Default.DownloadDone,
                                             contentDescription = "Offline pinned",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    } else if (isBackedUp) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(
+                                            Icons.Default.CheckCircle,
+                                            contentDescription = "Backed up to Telegram",
                                             tint = colors.accent,
                                             modifier = Modifier.size(14.dp)
                                         )
@@ -1615,6 +1682,29 @@ fun FilesScreen(
                                     onDismissRequest = { menuExpanded = false },
                                     containerColor = colors.surface
                                 ) {
+                                    if (!isBackedUp) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    if (isUploadFailed) "Retry Upload" else "Back Up Now",
+                                                    fontFamily = RobotoBoldFontFamily,
+                                                    color = colors.accent
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (isUploadFailed) Icons.Default.Refresh else Icons.Default.CloudUpload,
+                                                    null,
+                                                    tint = colors.accent
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                if (isUploadFailed) onRetryUpload(file.internalId)
+                                                else onBackupLocalFile(file.internalId)
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = {
                                             Text(
@@ -1635,41 +1725,51 @@ fun FilesScreen(
                                             onToggleFavorite(file.internalId)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Save Offline", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                                        leadingIcon = { Icon(Icons.Default.CloudDownload, null, tint = colors.accent) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onDownloadOffline(listOf(file.internalId))
-                                        }
-                                    )
-                                    if (file.localCachedPath != null || file.isOfflinePinned) {
+                                    if (isBackedUp) {
                                         DropdownMenuItem(
-                                            text = { Text("Remove Device Copy Only", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                                            leadingIcon = { Icon(Icons.Default.CloudOff, null, tint = colors.accent) },
+                                            text = { Text("Save Offline", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                            leadingIcon = { Icon(Icons.Default.CloudDownload, null, tint = colors.accent) },
                                             onClick = {
                                                 menuExpanded = false
-                                                onRemoveLocalCopy(file.internalId)
+                                                onDownloadOffline(listOf(file.internalId))
                                             }
                                         )
+                                        if (file.localCachedPath != null || file.isOfflinePinned) {
+                                            DropdownMenuItem(
+                                                text = { Text("Remove Device Copy Only", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                                leadingIcon = { Icon(Icons.Default.CloudOff, null, tint = colors.accent) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onRemoveLocalCopy(file.internalId)
+                                                }
+                                            )
+                                        }
                                     }
                                     DropdownMenuItem(
-                                        text = { Text("Share / Telegram Link", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                        text = {
+                                            Text(
+                                                if (isBackedUp) "Share / Telegram Link" else "Share File",
+                                                fontFamily = RobotoBoldFontFamily,
+                                                color = colors.text
+                                            )
+                                        },
                                         leadingIcon = { Icon(Icons.Default.Share, null, tint = colors.accent) },
                                         onClick = {
                                             menuExpanded = false
                                             onShareFile(file)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Upload New Version", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                                        leadingIcon = { Icon(Icons.Default.UploadFile, null, tint = colors.accent) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            versionTargetId = file.internalId
-                                            versionPickerLauncher.launch(arrayOf("*/*"))
-                                        }
-                                    )
+                                    if (isBackedUp) {
+                                        DropdownMenuItem(
+                                            text = { Text("Upload New Version", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                            leadingIcon = { Icon(Icons.Default.UploadFile, null, tint = colors.accent) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                versionTargetId = file.internalId
+                                                versionPickerLauncher.launch(arrayOf("*/*"))
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Rename", fontFamily = RobotoBoldFontFamily, color = colors.text) },
                                         leadingIcon = { Icon(Icons.Default.Edit, null, tint = colors.accent) },
@@ -1688,24 +1788,26 @@ fun FilesScreen(
                                             showMoveDialog = true
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Copy to Folder", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = colors.accent) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            folderDialogIsCopy = true
-                                            selectedIds = setOf(file.internalId)
-                                            showMoveDialog = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Move to Private Vault", fontFamily = RobotoBoldFontFamily, color = colors.text) },
-                                        leadingIcon = { Icon(Icons.Default.Lock, null, tint = colors.accent) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onMoveToVault(listOf(file.internalId))
-                                        }
-                                    )
+                                    if (isBackedUp) {
+                                        DropdownMenuItem(
+                                            text = { Text("Copy to Folder", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                            leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = colors.accent) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                folderDialogIsCopy = true
+                                                selectedIds = setOf(file.internalId)
+                                                showMoveDialog = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Move to Private Vault", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                            leadingIcon = { Icon(Icons.Default.Lock, null, tint = colors.accent) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onMoveToVault(listOf(file.internalId))
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Delete", fontFamily = RobotoBoldFontFamily, color = colors.errorTint) },
                                         leadingIcon = { Icon(Icons.Default.Delete, null, tint = colors.errorTint) },

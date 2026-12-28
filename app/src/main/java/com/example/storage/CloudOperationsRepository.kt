@@ -308,7 +308,7 @@ class CloudOperationsRepository @Inject constructor(
         val channelId = settingsRepository.getSnapshot().selectedChannelId
             ?: return@withContext Result.failure(IllegalStateException("No active channel"))
         val targets = cloudFileDao.getAllFilesForChannel(channelId)
-            .filter { !it.isDeleted && !it.isVaultLocked && it.folderId == folderId }
+            .filter { it.isCloudBackedUp && !it.isVaultLocked && it.folderId == folderId }
             .map { it.internalId }
         if (targets.isEmpty()) return@withContext Result.success(0)
         val enqueued = storageRepository.enqueueDownloads(
@@ -325,6 +325,11 @@ class CloudOperationsRepository @Inject constructor(
     suspend fun removeLocalCopyOnly(internalId: String): Result<Long> = withContext(Dispatchers.IO) {
         val file = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        if (!file.isCloudBackedUp) {
+            return@withContext Result.failure(
+                IllegalStateException("File is not backed up to Telegram yet — keeping local copy")
+            )
+        }
         var freed = 0L
         file.localCachedPath?.let { path ->
             VerifiedMediaPathCache.invalidate(path)
@@ -442,6 +447,11 @@ class CloudOperationsRepository @Inject constructor(
     suspend fun getTelegramShareLink(internalId: String): Result<String> = withContext(Dispatchers.IO) {
         val file = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
+        if (!file.isCloudBackedUp) {
+            return@withContext Result.failure(
+                IllegalStateException("Telegram link is available after backup completes")
+            )
+        }
         tdLibGateway.getMessageLink(file.telegramChannelId, file.telegramMessageId)
     }
 

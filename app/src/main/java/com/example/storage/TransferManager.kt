@@ -672,7 +672,7 @@ class TransferManager @Inject constructor(
             val uploadDest = TransferMetadataHelper.resolveUploadDestination(item.mimeType, safeName)
             val uploadIdempKey = TransferMetadataHelper.uploadIdempotencyKey(internalId, sha)
 
-            val existingCloud = cloudFileDao.findBySha256(channelId, sha)
+            val existingCloud = cloudFileDao.findBackedUpBySha256(channelId, sha)
             if (existingCloud != null) {
                 mediaItemDao.updateBackupState(
                     id = mediaId,

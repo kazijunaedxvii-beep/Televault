@@ -514,6 +514,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onShareMultiple = viewModel::shareMultipleFiles,
                                     onRenameFile = viewModel::renameFile,
                                     onToggleFavorite = viewModel::toggleFavorite,
+                                    onBackupLocalFile = viewModel::backupLocalFile,
                                     onDeleteFile = { id -> viewModel.deleteFiles(listOf(id)) },
                                     onDeleteFiles = viewModel::deleteFiles,
                                     onMoveFiles = viewModel::moveFilesToFolder,
@@ -873,7 +874,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onMoveToVault = { ids -> viewModel.moveFilesToVault(ids, true) },
                                     onUploadNewVersion = viewModel::uploadNewFileVersion,
                                     onDeleteFiles = viewModel::deleteFiles,
-                                    onRequestThumb = viewModel::ensureThumbnail
+                                    onRequestThumb = viewModel::ensureThumbnail,
+                                    onBackupLocalFile = viewModel::backupLocalFile
                                 )
                             }
 
@@ -1195,7 +1197,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                                 }
                                             } else null,
                                             extractMusicGlowColors = viewModel::extractMusicGlowColors,
-                                            onOpenExternal = viewModel::openFileExternally
+                                            onOpenExternal = viewModel::openFileExternally,
+                                            onBackupLocalFile = viewModel::backupLocalFile
                                         )
                                     }
                                 }
@@ -1253,7 +1256,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                             }
                                         } else null,
                                         extractMusicGlowColors = viewModel::extractMusicGlowColors,
-                                        onOpenExternal = viewModel::openFileExternally
+                                        onOpenExternal = viewModel::openFileExternally,
+                                        onBackupLocalFile = viewModel::backupLocalFile
                                     )
                                 }
                             }

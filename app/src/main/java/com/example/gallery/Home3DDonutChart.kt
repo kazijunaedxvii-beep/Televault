@@ -103,11 +103,8 @@ object HomeStorageChartCalculator {
      * vault files, and hidden/blank images.
      */
     fun isCloudBackedUp(file: CloudFileEntity): Boolean =
-        !file.isDeleted &&
+        file.isCloudBackedUp &&
             !file.isVaultLocked &&
-            file.telegramChannelId != 0L &&
-            file.telegramMessageId > 0L &&
-            file.syncStatus == SyncStatus.SYNCED.name &&
             !CloudHiddenFilter.isHiddenOrBlankImage(file)
 
     fun categoryOf(file: CloudFileEntity): HomeStorageCategory = when {

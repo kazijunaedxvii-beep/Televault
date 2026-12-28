@@ -27,7 +27,8 @@ object CloudHiddenFilter {
     )
 
     private val DOCUMENT_EXTENSIONS = setOf(
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "epub"
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "epub",
+        "md", "markdown", "json", "xml", "log", "odt", "ods", "odp"
     )
 
     private val AUDIO_EXTENSIONS = setOf(
@@ -299,18 +300,20 @@ object CloudHiddenFilter {
         if (ext in ARCHIVE_EXTENSIONS) return false
         if (ext in DOCUMENT_EXTENSIONS) return true
         val mime = mimeType?.trim()?.lowercase().orEmpty()
-        return mime == "application/pdf" ||
+        return mime.startsWith("text/") ||
+            mime == "application/pdf" ||
             mime == "application/msword" ||
             mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
             mime == "application/vnd.ms-excel" ||
             mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
             mime == "application/vnd.ms-powerpoint" ||
             mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
-            mime == "text/plain" ||
-            mime == "text/csv" ||
-            mime == "text/comma-separated-values" ||
+            mime == "application/vnd.oasis.opendocument.text" ||
+            mime == "application/vnd.oasis.opendocument.spreadsheet" ||
+            mime == "application/vnd.oasis.opendocument.presentation" ||
+            mime == "application/json" ||
+            mime == "application/xml" ||
             mime == "application/rtf" ||
-            mime == "text/rtf" ||
             mime == "application/epub+zip"
     }
 

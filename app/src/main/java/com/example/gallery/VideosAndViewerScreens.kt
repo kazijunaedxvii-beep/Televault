@@ -1197,7 +1197,8 @@ fun MediaViewerScreen(
     onSelectAudioSleepTimer: (SleepTimerOption) -> Unit = {},
     onOpenMusicPlayer: (() -> Unit)? = null,
     extractMusicGlowColors: suspend (String?) -> Pair<Color, Color>? = { null },
-    onOpenExternal: (String) -> Unit = onShareFileIntent
+    onOpenExternal: (String) -> Unit = onShareFileIntent,
+    onBackupLocalFile: (String) -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     val palette = colors
@@ -2177,19 +2178,35 @@ fun MediaViewerScreen(
                             )
                         }
                         Spacer(Modifier.width(6.dp))
-                        NeuCircleButton(
-                            onClick = { onToggleOffline(activeFile.internalId) },
-                            contentDescription = "Toggle offline download",
-                            isSelected = activeFile.isOfflinePinned,
-                            size = 48.dp,
-                            modifier = Modifier.testTag("viewer_offline_button")
-                        ) {
-                            Icon(
-                                imageVector = if (activeFile.isOfflinePinned) Icons.Default.DownloadDone else Icons.Default.CloudDownload,
-                                contentDescription = null,
-                                tint = if (activeFile.isOfflinePinned) colors.accent else colors.text,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        if (activeFile.isCloudBackedUp) {
+                            NeuCircleButton(
+                                onClick = { onToggleOffline(activeFile.internalId) },
+                                contentDescription = "Toggle offline download",
+                                isSelected = activeFile.isOfflinePinned,
+                                size = 48.dp,
+                                modifier = Modifier.testTag("viewer_offline_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (activeFile.isOfflinePinned) Icons.Default.DownloadDone else Icons.Default.CloudDownload,
+                                    contentDescription = null,
+                                    tint = if (activeFile.isOfflinePinned) colors.accent else colors.text,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        } else {
+                            NeuCircleButton(
+                                onClick = { onBackupLocalFile(activeFile.internalId) },
+                                contentDescription = "Back Up Now",
+                                size = 48.dp,
+                                modifier = Modifier.testTag("viewer_backup_now_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudUpload,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2358,7 +2375,7 @@ fun MediaViewerScreen(
                     )
                 }
 
-                if (activeFile.localCachedPath != null || activeFile.isOfflinePinned) {
+                if (activeFile.isCloudBackedUp && (activeFile.localCachedPath != null || activeFile.isOfflinePinned)) {
                     NeuPillButton(
                         onClick = {
                             onRemoveLocalCopy(activeFile.internalId)
@@ -2376,37 +2393,55 @@ fun MediaViewerScreen(
                             color = colors.text
                         )
                     }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp)
-                ) {
-                    Icon(Icons.Default.History, null, tint = colors.accent)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Version History (${versions.size + 1})",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = colors.text,
-                        modifier = Modifier.weight(1f)
-                    )
+                } else if (!activeFile.isCloudBackedUp) {
                     NeuPillButton(
-                        onClick = { versionPicker.launch(arrayOf("*/*")) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        onClick = { onBackupLocalFile(activeFile.internalId) },
+                        isAccent = true,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Default.UploadFile, null, tint = colors.accent, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Default.CloudUpload, null, tint = colors.onAccent, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "New Version",
+                            text = "Back Up Now",
                             fontFamily = RobotoBoldFontFamily,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = colors.accent
+                            fontSize = 13.sp,
+                            color = colors.onAccent
                         )
+                    }
+                }
+
+                if (activeFile.isCloudBackedUp) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                    ) {
+                        Icon(Icons.Default.History, null, tint = colors.accent)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Version History (${versions.size + 1})",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = colors.text,
+                            modifier = Modifier.weight(1f)
+                        )
+                        NeuPillButton(
+                            onClick = { versionPicker.launch(arrayOf("*/*")) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.UploadFile, null, tint = colors.accent, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "New Version",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = colors.accent
+                            )
+                        }
                     }
                 }
                 versions.forEach { ver ->

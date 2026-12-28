@@ -76,18 +76,61 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
             storageRepository.evictThumbnailsIfExceedsCap(96L * 1024L * 1024L)
             backupScheduler.cancelMediaPreload()
             val settings = settingsRepository.getSnapshot()
-            if (settings.selectedChannelId != null && settings.autoBackupEnabled && !settings.backupPaused) {
-                backupScheduler.schedulePeriodicBackup(true, settings.wifiOnlyBackup)
-                if (settings.backupFolderUris.isNotEmpty()) {
-                    backupScheduler.scheduleTreeContentTriggers(
-                        folderUris = settings.backupFolderUris,
-                        wifiOnly = settings.wifiOnlyBackup
-                    )
-                    backupScheduler.triggerBackupScanNow(settings.wifiOnlyBackup, forceScan = false)
-                } else {
-                    backupScheduler.triggerImmediateUpload(settings.wifiOnlyBackup)
+            if (!settings.backupPaused) {
+                val hasDownloads = storageRepository.hasActionableDownloads()
+                if (hasDownloads) {
+                    com.example.storage.TransferDownloadWorker.enqueue(this@TeleVaultApplication)
+                }
+                val hasUploads = storageRepository.hasActionableUploads()
+                if (settings.selectedChannelId != null) {
+                    if (settings.autoBackupEnabled) {
+                        backupScheduler.schedulePeriodicBackup(true, settings.wifiOnlyBackup)
+                        if (settings.backupFolderUris.isNotEmpty()) {
+                            backupScheduler.scheduleTreeContentTriggers(
+                                folderUris = settings.backupFolderUris,
+                                wifiOnly = settings.wifiOnlyBackup
+                            )
+                            backupScheduler.triggerBackupScanNow(settings.wifiOnlyBackup, forceScan = false)
+                        } else if (hasUploads) {
+                            backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                        }
+                    } else if (hasUploads) {
+                        backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                    }
                 }
             }
+        }
+        registerTransferNetworkCallback()
+    }
+
+    private fun registerTransferNetworkCallback() {
+        runCatching {
+            val connectivityManager = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+            val request = android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(
+                request,
+                object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        appScope.launch {
+                            val settings = settingsRepository.getSnapshot()
+                            if (settings.backupPaused) return@launch
+                            val (resumedUploads, resumedDownloads) = storageRepository.resumeNetworkWaitingTransfers()
+                            if (resumedDownloads || storageRepository.hasActionableDownloads()) {
+                                com.example.storage.TransferDownloadWorker.enqueue(this@TeleVaultApplication)
+                            }
+                            if (settings.selectedChannelId != null &&
+                                (resumedUploads || storageRepository.hasActionableUploads())
+                            ) {
+                                backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                            }
+                        }
+                    }
+                }
+            )
+        }.onFailure { err ->
+            android.util.Log.w("TeleVaultApp", "Failed to register transfer connectivity callback", err)
         }
     }
 

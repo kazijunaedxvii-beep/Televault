@@ -121,6 +121,12 @@ data class CloudFileEntity(
             originalFilename.contains("screenshot", ignoreCase = true) ||
                 relativePath?.contains("screenshot", ignoreCase = true) == true
             )
+
+    val isCloudBackedUp: Boolean
+        get() = !isDeleted &&
+            telegramChannelId != 0L &&
+            telegramMessageId > 0L &&
+            syncStatus == SyncStatus.SYNCED.name
 }
 
 @Immutable

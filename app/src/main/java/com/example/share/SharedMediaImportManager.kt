@@ -21,10 +21,14 @@ import com.example.database.TransferStatus
 import com.example.core.prefs.AppSettingsRepository
 import com.example.storage.TransferMetadataHelper
 import dagger.hilt.android.qualifiers.ApplicationContext
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -46,7 +50,8 @@ data class SharedImportResult(
     val queuedForUploadCount: Int = 0,
     val hasConfiguredChannel: Boolean = false,
     val importedFiles: List<CloudFileEntity> = emptyList(),
-    val categoryCounts: Map<SharedFileCategory, Int> = emptyMap()
+    val categoryCounts: Map<SharedFileCategory, Int> = emptyMap(),
+    val errorMessages: List<String> = emptyList()
 )
 
 /**
@@ -79,8 +84,21 @@ class SharedMediaImportManager @Inject constructor(
         }
     }
 
+    private val appImportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _progress = MutableStateFlow(SharedImportProgress())
     val progress: StateFlow<SharedImportProgress> = _progress.asStateFlow()
+
+    fun enqueueShareImportAsync(
+        intent: Intent?,
+        onCompleted: suspend (SharedImportResult) -> Unit
+    ) {
+        val snapshot = intent?.let { Intent(it) } ?: return
+        appImportScope.launch {
+            val res = importFromIntent(snapshot)
+            onCompleted(res)
+        }
+    }
 
     fun extractSharedUris(intent: Intent?): List<Uri> {
         if (intent == null) return emptyList()
@@ -120,6 +138,7 @@ class SharedMediaImportManager @Inject constructor(
         var queuedForUpload = 0
         val createdEntities = mutableListOf<CloudFileEntity>()
         val categoryCounts = LinkedHashMap<SharedFileCategory, Int>()
+        val errorMessages = mutableListOf<String>()
 
         _progress.value = SharedImportProgress(
             isImporting = true,
@@ -199,6 +218,7 @@ class SharedMediaImportManager @Inject constructor(
                             HashUtils.sha256AndCopy(input, out)
                         }
                     } ?: run {
+                    val openError = "Unable to open $sanitizedName"
                         transferRecordDao.upsert(
                             TransferRecordEntity(
                                 transferId = transferId,
@@ -210,7 +230,7 @@ class SharedMediaImportManager @Inject constructor(
                                 transferredBytes = 0L,
                                 speedBytesPerSec = 0L,
                                 status = TransferStatus.FAILED.name,
-                                errorMessage = "Unable to open shared file",
+                                errorMessage = openError,
                                 createdAt = now + index,
                                 updatedAt = System.currentTimeMillis(),
                                 source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
@@ -219,12 +239,14 @@ class SharedMediaImportManager @Inject constructor(
                                 sourceUri = uri.toString()
                             )
                         )
+                        errorMessages.add(openError)
                         failed++
                         return@forEachIndexed
                     }
 
                     if (copyResult.bytesCopied <= 0L || !partFile.exists()) {
                         runCatching { partFile.delete() }
+                        val emptyError = "Shared file \"$sanitizedName\" is empty"
                         transferRecordDao.upsert(
                             TransferRecordEntity(
                                 transferId = transferId,
@@ -236,7 +258,7 @@ class SharedMediaImportManager @Inject constructor(
                                 transferredBytes = 0L,
                                 speedBytesPerSec = 0L,
                                 status = TransferStatus.FAILED.name,
-                                errorMessage = "Shared file is empty",
+                                errorMessage = emptyError,
                                 createdAt = now + index,
                                 updatedAt = System.currentTimeMillis(),
                                 source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
@@ -245,12 +267,13 @@ class SharedMediaImportManager @Inject constructor(
                                 sourceUri = uri.toString()
                             )
                         )
+                        errorMessages.add(emptyError)
                         failed++
                         return@forEachIndexed
                     }
 
-                    // Deduplicate by SHA-256 across cloud-indexed, local-imported, and already-queued uploads.
-                    val existingCloud = cloudFileDao.findBySha256AnyChannel(copyResult.sha256)
+                    // Deduplicate by SHA-256 only against verified cloud-backed-up items or already-queued uploads.
+                    val existingCloud = cloudFileDao.findBackedUpBySha256AnyChannel(copyResult.sha256)
                     val existingPending = pendingUploadDao.findBySha256(copyResult.sha256)
                     if (existingCloud != null || existingPending != null) {
                         runCatching { partFile.delete() }
@@ -313,7 +336,7 @@ class SharedMediaImportManager @Inject constructor(
                         relativePath = categoryFolder,
                         thumbnailLocalPath = extracted.thumbnailPath,
                         localCachedPath = destFile.absolutePath,
-                        isOfflinePinned = true,
+                        isOfflinePinned = false,
                         mediaWidth = extracted.width,
                         mediaHeight = extracted.height,
                         durationSeconds = extracted.durationSeconds,
@@ -379,7 +402,10 @@ class SharedMediaImportManager @Inject constructor(
                     categoryCounts[detected.category] = (categoryCounts[detected.category] ?: 0) + 1
                     imported++
                 } catch (t: Throwable) {
+                    Log.e("SharedMediaImport", "Share import failed for $uri", t)
                     runCatching { tempPartFile?.delete() }
+                    val failMsg = t.message?.takeIf { it.isNotBlank() } ?: "Share import failed"
+                    errorMessages.add(failMsg)
                     runCatching {
                         val fallbackCat = TransferMetadataHelper.resolveCategory(registeredMime, registeredTransferName)
                         transferRecordDao.upsert(
@@ -393,7 +419,7 @@ class SharedMediaImportManager @Inject constructor(
                                 transferredBytes = 0L,
                                 speedBytesPerSec = 0L,
                                 status = TransferStatus.FAILED.name,
-                                errorMessage = t.message ?: "Share import failed",
+                                errorMessage = failMsg,
                                 createdAt = now + index,
                                 updatedAt = System.currentTimeMillis(),
                                 source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
@@ -417,7 +443,8 @@ class SharedMediaImportManager @Inject constructor(
             queuedForUploadCount = queuedForUpload,
             hasConfiguredChannel = selectedChannelId != null,
             importedFiles = createdEntities,
-            categoryCounts = categoryCounts
+            categoryCounts = categoryCounts,
+            errorMessages = errorMessages
         )
     }
 
