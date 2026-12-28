@@ -200,8 +200,8 @@ class TdLibVideoDataSource(
 
     private fun applyStatusMetadata(status: TdLibFileStatus) {
         val resolvedLen = when {
-            status.size > 0L -> status.size
-            status.expectedSize > 0L -> status.expectedSize
+            status.size > 0L -> maxOf(totalLength, status.size)
+            status.expectedSize > 0L -> maxOf(totalLength, status.expectedSize)
             else -> totalLength
         }
         if (resolvedLen > 0L) totalLength = resolvedLen
@@ -328,6 +328,10 @@ class TdLibVideoDataSource(
             raf.seek(readPosition)
             val bytesRead = raf.read(buffer, offset, safeReadLen)
             if (bytesRead <= 0) {
+                if (totalLength > 0L && readPosition < totalLength && !isFileCompleted) {
+                    Log.w(TAG, "Premature EOF on partial stream fileId=$activeFileId pos=$readPosition/$totalLength len=${readyFile.length()}")
+                    throw IOException("Incomplete Telegram stream chunk at offset $readPosition of $totalLength (fileId=$activeFileId)")
+                }
                 return C.RESULT_END_OF_INPUT
             }
             readPosition += bytesRead

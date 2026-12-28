@@ -2862,11 +2862,9 @@ private fun SettingsAppearanceCard(
     val systemIsDark = isSystemInDarkTheme()
     val themes = remember {
         listOf(
-            ThemePreference.SYSTEM,
-            ThemePreference.LIGHT,
-            ThemePreference.SOFT_LIGHT,
+            ThemePreference.PURE_BLACK,
             ThemePreference.MIDNIGHT_DIM,
-            ThemePreference.PURE_BLACK
+            ThemePreference.SOFT_LIGHT
         )
     }
 
@@ -2972,66 +2970,12 @@ private fun ThemePreviewOptionCard(
                     shape = RoundedCornerShape(12.dp)
                 )
         ) {
-            if (preference == ThemePreference.SYSTEM) {
-                val lightHalf = remember { vaultPaletteFor(ThemePreference.LIGHT, false) }
-                val darkHalf = remember { vaultPaletteFor(ThemePreference.MIDNIGHT_DIM, true) }
-                Row(modifier = Modifier.fillMaxSize()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxSize()
-                            .background(lightHalf.background)
-                            .padding(6.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(18.dp)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(lightHalf.surface)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .width(24.dp)
-                                    .height(6.dp)
-                                    .clip(CircleShape)
-                                    .background(lightHalf.accent)
-                            )
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxSize()
-                            .background(darkHalf.background)
-                            .padding(6.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(18.dp)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(darkHalf.cardColor)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .width(24.dp)
-                                    .height(6.dp)
-                                    .clip(CircleShape)
-                                    .background(darkHalf.accent)
-                            )
-                        }
-                    }
-                }
-            } else {
-                Column(
-                    verticalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(6.dp)
-                ) {
+            Column(
+                verticalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(6.dp)
+            ) {
                     // Mini header row
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -3125,7 +3069,6 @@ private fun ThemePreviewOptionCard(
                         )
                     }
                 }
-            }
 
             if (selected) {
                 Box(

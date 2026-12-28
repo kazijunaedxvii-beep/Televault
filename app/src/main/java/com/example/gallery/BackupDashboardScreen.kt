@@ -1494,7 +1494,7 @@ fun BackupDashboardPreview() {
         )
     )
 
-    TeleVaultTheme(themePreference = com.example.ui.theme.ThemePreference.LIGHT) {
+    TeleVaultTheme(themePreference = com.example.ui.theme.ThemePreference.SOFT_LIGHT) {
         BackupDashboardScreen(
             settings = AppSettings(
                 autoBackupEnabled = true,

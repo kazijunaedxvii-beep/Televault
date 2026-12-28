@@ -174,7 +174,7 @@ class NavigationRestructureTest {
 
         composeRule.setContent {
             CompositionLocalProvider(LocalAnimationsEnabled provides false) {
-                TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+                TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                     HomeScreen(
                         allFiles = cloudFiles,
                         folders = listOf(VirtualFolderEntity("f1", "Docs", null, 1L)),

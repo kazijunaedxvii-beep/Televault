@@ -189,7 +189,7 @@ class MasterFeaturesVerificationTest {
             sampleCloudFile("o1", "d.zip", "application/zip", 500L)
         )
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 Home3DDonutChart(
                     data = HomeStorageChartCalculator.compute(files),
                     isDarkTheme = false,
@@ -215,7 +215,7 @@ class MasterFeaturesVerificationTest {
     @Test
     fun filesFab_opensMenuWithCreateFolderAndAddFile() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 FilesScreen(
                     allFiles = emptyList(),
                     folders = emptyList(),
@@ -270,7 +270,7 @@ class MasterFeaturesVerificationTest {
             )
         )
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 TransfersQueueScreen(
                     pendingUploads = emptyList(),
                     transferRecords = records,
@@ -331,7 +331,7 @@ class MasterFeaturesVerificationTest {
         var singleDownloadClicked = false
 
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 MusicLibraryScreen(
                     playbackState = AudioPlaybackState(musicQueue = tracks, activeIndex = 0),
                     onBackToNowPlaying = {},
@@ -375,7 +375,7 @@ class MasterFeaturesVerificationTest {
         var singleDownloadClicked = false
 
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 NowPlayingContent(
                     playbackState = AudioPlaybackState(
                         activeMusicTrack = tracks.first(),

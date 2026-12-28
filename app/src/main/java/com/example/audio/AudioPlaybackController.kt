@@ -90,7 +90,12 @@ data class AudioPlaybackState(
     val playlists: List<MusicPlaylist> = emptyList(),
     val isScanningLibrary: Boolean = false,
     val clearedUpcomingIds: Set<String> = emptySet(),
-    val canUndoClearUpcoming: Boolean = false
+    val canUndoClearUpcoming: Boolean = false,
+    val lastCreatedAiPlaylistName: String? = null,
+    val lastCreatedAiPlaylistMood: String? = null,
+    val lastCreatedAiPlaylistTrackCount: Int = 0,
+    val lastCreatedAiPlaylistId: String? = null,
+    val consecutivePlaybackFailures: Int = 0
 ) {
     val hasActiveTrack: Boolean get() = activeMusicTrack != null || activeTrack != null
     val effectiveQueue: List<MusicTrack>
@@ -102,6 +107,51 @@ data class AudioPlaybackState(
         }
     val canSkipNext: Boolean get() = effectiveQueue.size > 1 && activeIndex in musicQueue.indices
     val canSkipPrevious: Boolean get() = effectiveQueue.isNotEmpty() && activeIndex in musicQueue.indices
+}
+
+enum class PlaybackTrigger(val label: String) {
+    NEXT("next"),
+    PREV("prev"),
+    MANUAL("manual"),
+    AI_PICK("ai_pick"),
+    AUTO_END("auto_end"),
+    RETRY("retry"),
+    EXTERNAL("external")
+}
+
+/**
+ * Pure playback lifecycle guards used by [AudioPlaybackController] and unit tests.
+ */
+object PlaybackGuard {
+    const val MAX_CONSECUTIVE_FAILURES = 3
+    private const val PREMATURE_END_MIN_DURATION_MS = 10_000L
+    private const val PREMATURE_END_POS_THRESHOLD_MS = 2_000L
+    private const val NEAR_EOF_RESET_MARGIN_MS = 1_500L
+
+    /**
+     * Detects false `STATE_ENDED` events emitted by ExoPlayer when a streamed/partial file hits
+     * an early read EOF near the start of a normal-length track.
+     */
+    fun isPrematureEnd(positionMs: Long, durationMs: Long): Boolean {
+        if (durationMs < PREMATURE_END_MIN_DURATION_MS) return false
+        val threshold = minOf(PREMATURE_END_POS_THRESHOLD_MS, durationMs / 4L)
+        return positionMs.coerceAtLeast(0L) < threshold
+    }
+
+    fun shouldTripCircuitBreaker(consecutiveFailures: Int): Boolean =
+        consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
+
+    /**
+     * Clears saved near-EOF resume positions (e.g., `2:49 / 2:49`) back to `0L` so reopening or
+     * switching tracks never flashes a full progress bar or immediately ends.
+     */
+    fun sanitizeResumePosition(positionMs: Long, durationMs: Long): Long {
+        val clamped = positionMs.coerceAtLeast(0L)
+        if (durationMs > NEAR_EOF_RESET_MARGIN_MS && clamped >= durationMs - NEAR_EOF_RESET_MARGIN_MS) {
+            return 0L
+        }
+        return clamped
+    }
 }
 
 @Singleton
@@ -152,19 +202,27 @@ class AudioPlaybackController @Inject constructor(
     private var desiredPlayWhenReady: Boolean = false
     @Volatile
     private var playRequestGeneration: Long = 0L
+    @Volatile
+    private var lastEndedGeneration: Long = -1L
+    @Volatile
+    private var isAutoAdvancing: Boolean = false
+    private var consecutiveFailureCount: Int = 0
+    private var lastPlayedTrackId: String? = null
+    private var activePlaybackTrigger: PlaybackTrigger = PlaybackTrigger.MANUAL
     private var retryTrackId: String? = null
     private var retryAttemptCount: Int = 0
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val ctrl = controller
-            val activeId = _state.value.activeMusicTrack?.id
+            val cur = _state.value
+            val activeId = cur.activeMusicTrack?.id
             val ctrlItemId = ctrl?.currentMediaItem?.mediaId
-            if (_state.value.isLoadingFile && activeId != null && ctrlItemId != null && ctrlItemId != activeId) {
+            if (cur.isLoadingFile || ctrlItemId == null || (activeId != null && ctrlItemId != activeId)) {
                 return
             }
-            val pos = ctrl?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-            val dur = ctrl?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
+            val pos = ctrl?.currentPosition?.coerceAtLeast(0L) ?: cur.positionMs
+            val dur = ctrl?.duration?.takeIf { it > 0L } ?: cur.durationMs
             _state.update { current ->
                 current.copy(
                     isPlaying = isPlaying,
@@ -181,7 +239,7 @@ class AudioPlaybackController @Inject constructor(
                 nextTrackPrebufferJob?.cancel()
                 stopPositionTicker()
                 if (ctrl != null && ctrl.playbackState != Player.STATE_BUFFERING && ctrl.playbackState != Player.STATE_IDLE) {
-                    persistLastPositionAsync(_state.value.activeMusicTrack?.id, pos)
+                    persistLastPositionAsync(activeId, pos, dur)
                 }
             }
         }
@@ -197,12 +255,24 @@ class AudioPlaybackController @Inject constructor(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val ctrl = controller
-            val activeId = _state.value.activeMusicTrack?.id
+            val cur = _state.value
+            val activeId = cur.activeMusicTrack?.id
             val ctrlItemId = ctrl?.currentMediaItem?.mediaId
-            if (_state.value.isLoadingFile && activeId != null && ctrlItemId != null && ctrlItemId != activeId) {
+            if (activeId != null && ctrlItemId != null && ctrlItemId != activeId) {
                 return
             }
+            val isStaleLoading = cur.isLoadingFile && ctrlItemId == null
             val isBuffering = playbackState == Player.STATE_BUFFERING
+            val livePos = if (!isStaleLoading && ctrlItemId != null) {
+                ctrl?.currentPosition?.coerceAtLeast(0L) ?: cur.positionMs
+            } else {
+                cur.positionMs
+            }
+            val liveDur = if (!isStaleLoading && ctrlItemId != null) {
+                ctrl?.duration?.takeIf { it > 0L } ?: cur.durationMs
+            } else {
+                cur.durationMs
+            }
             _state.update { current ->
                 current.copy(
                     isBuffering = isBuffering,
@@ -211,8 +281,8 @@ class AudioPlaybackController @Inject constructor(
                     } else {
                         current.isLoadingFile
                     },
-                    durationMs = ctrl?.duration?.takeIf { it > 0L } ?: current.durationMs,
-                    positionMs = ctrl?.currentPosition?.coerceAtLeast(0L) ?: current.positionMs
+                    durationMs = liveDur,
+                    positionMs = livePos
                 )
             }
             if (isBuffering) {
@@ -220,9 +290,42 @@ class AudioPlaybackController @Inject constructor(
             } else if (playbackState == Player.STATE_READY && ctrl?.isPlaying == true) {
                 scheduleNextTrackPrebuffer()
             }
-            if (playbackState == Player.STATE_ENDED &&
-                (activeId == null || ctrlItemId == null || ctrlItemId == activeId)
-            ) {
+            if (playbackState == Player.STATE_ENDED) {
+                val activeGen = playRequestGeneration
+                if (activeId == null || ctrlItemId == null || ctrlItemId != activeId ||
+                    cur.isLoadingFile || lastEndedGeneration == activeGen || isAutoAdvancing
+                ) {
+                    Log.d(
+                        TAG,
+                        "[req=$activeGen trigger=${activePlaybackTrigger.label}] Ignoring stale/duplicate STATE_ENDED " +
+                            "active=$activeId ctrlItem=$ctrlItemId loading=${cur.isLoadingFile} endedGen=$lastEndedGeneration autoAdv=$isAutoAdvancing"
+                    )
+                    return
+                }
+                if (PlaybackGuard.isPrematureEnd(livePos, liveDur)) {
+                    Log.w(
+                        TAG,
+                        "[req=$activeGen trigger=${activePlaybackTrigger.label}] Premature STATE_ENDED blocked " +
+                            "track=$activeId pos=$livePos/$liveDur"
+                    )
+                    lastEndedGeneration = activeGen
+                    handlePlaybackFailure(
+                        activeTrack = cur.activeMusicTrack,
+                        userMessage = "Stream ended early. Check connection and tap Retry.",
+                        canRetry = desiredPlayWhenReady && retryAttemptCount == 0,
+                        retryDelayMs = 900L,
+                        shouldRefreshSource = true
+                    )
+                    return
+                }
+                lastEndedGeneration = activeGen
+                isAutoAdvancing = true
+                consecutiveFailureCount = 0
+                _state.update { it.copy(consecutivePlaybackFailures = 0) }
+                Log.i(
+                    TAG,
+                    "[req=$activeGen trigger=${activePlaybackTrigger.label}] Natural STATE_ENDED track=$activeId pos=$livePos/$liveDur"
+                )
                 handleTrackCompleted()
             }
         }
@@ -230,15 +333,28 @@ class AudioPlaybackController @Inject constructor(
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) return
             val cur = _state.value
-            if (cur.isLoadingFile) return
+            val activeGen = playRequestGeneration
+            if (cur.isLoadingFile || lastEndedGeneration == activeGen || isAutoAdvancing) return
             val activeId = cur.activeMusicTrack?.id ?: return
             if (mediaItem == null || mediaItem.mediaId != activeId) {
+                val livePos = controller?.currentPosition?.coerceAtLeast(0L) ?: cur.positionMs
+                val liveDur = controller?.duration?.takeIf { it > 0L } ?: cur.durationMs
+                if (PlaybackGuard.isPrematureEnd(livePos, liveDur)) {
+                    Log.w(
+                        TAG,
+                        "[req=$activeGen] Blocked premature AUTO transition active=$activeId next=${mediaItem?.mediaId} pos=$livePos/$liveDur"
+                    )
+                    return
+                }
+                lastEndedGeneration = activeGen
+                isAutoAdvancing = true
                 if (cur.repeatMode == RepeatMode.ONE) {
                     playMusicTrack(
                         trackId = activeId,
                         initialSeekMs = 0L,
                         fromNaturalCompletion = true,
-                        explicitSkip = false
+                        explicitSkip = false,
+                        trigger = PlaybackTrigger.AUTO_END
                     )
                 } else {
                     handleTrackCompleted()
@@ -248,7 +364,13 @@ class AudioPlaybackController @Inject constructor(
 
         @OptIn(UnstableApi::class)
         override fun onPlayerError(error: PlaybackException) {
-            val activeTrack = _state.value.activeMusicTrack
+            val cur = _state.value
+            val activeTrack = cur.activeMusicTrack
+            val ctrlItemId = controller?.currentMediaItem?.mediaId
+            if (activeTrack != null && ctrlItemId != null && ctrlItemId != activeTrack.id) {
+                Log.d(TAG, "[req=$playRequestGeneration] Ignoring stale error for item=$ctrlItemId active=${activeTrack.id}")
+                return
+            }
             val httpStatus = extractHttpStatusCode(error)
             val attempt = if (activeTrack != null && retryTrackId == activeTrack.id) {
                 retryAttemptCount
@@ -257,9 +379,10 @@ class AudioPlaybackController @Inject constructor(
             }
             Log.e(
                 TAG,
-                "Audio playback error track=${activeTrack?.id} mime=${activeTrack?.mimeType} " +
-                    "code=${error.errorCodeName}(${error.errorCode}) httpStatus=$httpStatus " +
-                    "attempt=$attempt cause=${error.cause?.javaClass?.simpleName}: ${error.cause?.message ?: error.message}",
+                "[req=$playRequestGeneration trigger=${activePlaybackTrigger.label}] Audio playback error " +
+                    "track=${activeTrack?.id} mime=${activeTrack?.mimeType} code=${error.errorCodeName}(${error.errorCode}) " +
+                    "httpStatus=$httpStatus attempt=$attempt failures=$consecutiveFailureCount " +
+                    "cause=${error.cause?.javaClass?.simpleName}: ${error.cause?.message ?: error.message}",
                 error
             )
             val decision = AudioPlaybackErrorHandler.classifyAttempt(
@@ -270,51 +393,101 @@ class AudioPlaybackController @Inject constructor(
                 retryAttempt = attempt,
                 wantsPlayback = desiredPlayWhenReady
             )
+            handlePlaybackFailure(
+                activeTrack = activeTrack,
+                userMessage = decision.userMessage,
+                canRetry = decision.shouldRetryOnce,
+                retryDelayMs = decision.retryDelayMs,
+                shouldRefreshSource = decision.shouldRefreshSource,
+                statusBanner = decision.statusBanner
+            )
+        }
+    }
 
-            if (activeTrack != null && decision.shouldRetryOnce) {
-                retryTrackId = activeTrack.id
-                retryAttemptCount = attempt + 1
-                val retryPos = _state.value.positionMs.coerceAtLeast(0L)
-                _state.update {
-                    it.copy(
-                        isBuffering = true,
-                        isLoadingFile = false,
-                        errorMessage = null,
-                        statusBanner = decision.statusBanner ?: "Reconnecting audio stream..."
-                    )
-                }
-                nextTrackPrebufferJob?.cancel()
-                retryJob?.cancel()
-                retryJob = scope.launch {
-                    delay(decision.retryDelayMs)
-                    if (!isActive || !desiredPlayWhenReady || _state.value.activeMusicTrack?.id != activeTrack.id) {
-                        return@launch
-                    }
-                    if (decision.shouldRefreshSource && activeTrack.cloudFile != null) {
-                        withContext(Dispatchers.IO) {
-                            storageRepository.refreshLiveTdLibFileId(activeTrack.cloudFile.internalId)
-                        }
-                    }
-                    if (isActive && desiredPlayWhenReady && _state.value.activeMusicTrack?.id == activeTrack.id) {
-                        playMusicTrack(activeTrack.id, initialSeekMs = retryPos)
-                    }
-                }
-                return
-            }
+    private fun handlePlaybackFailure(
+        activeTrack: MusicTrack?,
+        userMessage: String,
+        canRetry: Boolean,
+        retryDelayMs: Long = 800L,
+        shouldRefreshSource: Boolean = false,
+        statusBanner: String? = null
+    ) {
+        val nextFailures = consecutiveFailureCount + 1
+        consecutiveFailureCount = nextFailures
+        val circuitTripped = PlaybackGuard.shouldTripCircuitBreaker(nextFailures)
 
-            nextTrackPrebufferJob?.cancel()
-            retryJob?.cancel()
-            retryJob = null
-            desiredPlayWhenReady = false
-            stopPositionTicker()
+        if (activeTrack != null && canRetry && !circuitTripped && desiredPlayWhenReady) {
+            val prevAttempt = if (retryTrackId == activeTrack.id) retryAttemptCount else 0
+            retryTrackId = activeTrack.id
+            retryAttemptCount = prevAttempt + 1
+            val retryPos = PlaybackGuard.sanitizeResumePosition(_state.value.positionMs, _state.value.durationMs)
             _state.update {
                 it.copy(
-                    isPlaying = false,
-                    isBuffering = false,
+                    isBuffering = true,
                     isLoadingFile = false,
-                    errorMessage = decision.userMessage
+                    errorMessage = null,
+                    consecutivePlaybackFailures = nextFailures,
+                    statusBanner = statusBanner ?: "Reconnecting audio stream..."
                 )
             }
+            nextTrackPrebufferJob?.cancel()
+            retryJob?.cancel()
+            val errorGen = playRequestGeneration
+            retryJob = scope.launch {
+                delay(retryDelayMs)
+                if (!isActive || !desiredPlayWhenReady ||
+                    playRequestGeneration != errorGen ||
+                    _state.value.activeMusicTrack?.id != activeTrack.id
+                ) {
+                    return@launch
+                }
+                if (shouldRefreshSource && activeTrack.cloudFile != null) {
+                    withContext(Dispatchers.IO) {
+                        storageRepository.refreshLiveTdLibFileId(activeTrack.cloudFile.internalId)
+                    }
+                }
+                if (isActive && desiredPlayWhenReady &&
+                    playRequestGeneration == errorGen &&
+                    _state.value.activeMusicTrack?.id == activeTrack.id
+                ) {
+                    playMusicTrack(
+                        trackId = activeTrack.id,
+                        initialSeekMs = retryPos,
+                        fromNaturalCompletion = false,
+                        explicitSkip = false,
+                        fromErrorOrAuto = true,
+                        trigger = PlaybackTrigger.RETRY
+                    )
+                }
+            }
+            return
+        }
+
+        // Never auto-skip on error: stop cleanly and surface an actionable message + Retry.
+        nextTrackPrebufferJob?.cancel()
+        retryJob?.cancel()
+        retryJob = null
+        desiredPlayWhenReady = false
+        isAutoAdvancing = false
+        stopPositionTicker()
+        runCatching { controller?.stop() }
+        val finalMsg = if (circuitTripped) {
+            "Stopped after $nextFailures playback errors. $userMessage"
+        } else {
+            userMessage
+        }
+        Log.w(
+            TAG,
+            "[req=$playRequestGeneration] Stopping playback on error failures=$nextFailures circuitTripped=$circuitTripped msg=$finalMsg"
+        )
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isLoadingFile = false,
+                consecutivePlaybackFailures = nextFailures,
+                errorMessage = finalMsg
+            )
         }
     }
 
@@ -586,7 +759,8 @@ class AudioPlaybackController @Inject constructor(
             resolvedIndex = restoredIdx
             resolvedDuration = resolvedActiveTrack.durationMs
             val targetPos = if (session.lastTrackId == resolvedActiveTrack.id) session.lastPositionMs else 0L
-            resolvedPosition = if (resolvedDuration > 0L) targetPos.coerceIn(0L, resolvedDuration) else targetPos.coerceAtLeast(0L)
+            val sanitizedPos = PlaybackGuard.sanitizeResumePosition(targetPos, resolvedDuration)
+            resolvedPosition = if (resolvedDuration > 0L) sanitizedPos.coerceIn(0L, resolvedDuration) else sanitizedPos
         } else {
             resolvedActiveTrack = mergedQueue.firstOrNull()
             resolvedIndex = if (resolvedActiveTrack != null) 0 else -1
@@ -880,7 +1054,9 @@ class AudioPlaybackController @Inject constructor(
         trackId: String,
         initialSeekMs: Long = 0L,
         fromNaturalCompletion: Boolean = false,
-        explicitSkip: Boolean = false
+        explicitSkip: Boolean = false,
+        fromErrorOrAuto: Boolean = false,
+        trigger: PlaybackTrigger = PlaybackTrigger.MANUAL
     ) {
         restoredColdStartApplied = true
         val prevState = _state.value
@@ -891,7 +1067,8 @@ class AudioPlaybackController @Inject constructor(
                 positionMs = prevState.positionMs,
                 durationMs = prevState.durationMs.takeIf { it > 0L } ?: previousTrack.durationMs,
                 fromNaturalCompletion = fromNaturalCompletion,
-                explicitSkip = explicitSkip
+                explicitSkip = explicitSkip,
+                fromErrorOrAuto = fromErrorOrAuto
             )
         }
 
@@ -902,10 +1079,25 @@ class AudioPlaybackController @Inject constructor(
             shuffleOrder = MusicQueueEngine.buildShuffleOrder(prevState.musicQueue.size, targetIndex)
         }
 
-        recordTrackPlayStartInternal(track.id)
+        val isReplay = lastPlayedTrackId == track.id && trigger != PlaybackTrigger.RETRY
+        val isManualSelect = trigger == PlaybackTrigger.MANUAL
+        lastPlayedTrackId = track.id
+        if (trigger != PlaybackTrigger.RETRY) {
+            recordTrackPlayStartInternal(
+                trackId = track.id,
+                isManualSelect = isManualSelect,
+                isReplay = isReplay
+            )
+        }
 
         val generation = ++playRequestGeneration
+        lastEndedGeneration = -1L
+        isAutoAdvancing = false
+        activePlaybackTrigger = trigger
         desiredPlayWhenReady = true
+        if (trigger in setOf(PlaybackTrigger.NEXT, PlaybackTrigger.PREV, PlaybackTrigger.MANUAL, PlaybackTrigger.AI_PICK, PlaybackTrigger.RETRY)) {
+            consecutiveFailureCount = 0
+        }
         if (retryTrackId != track.id) {
             retryTrackId = null
             retryAttemptCount = 0
@@ -943,6 +1135,12 @@ class AudioPlaybackController @Inject constructor(
             channels = track.channels,
             bitrateKbps = track.bitrateKbps
         )
+        val targetDurationMs = fallbackMeta.durationMs.takeIf { d -> d > 0L } ?: track.durationMs
+        val sanitizedSeekMs = PlaybackGuard.sanitizeResumePosition(initialSeekMs, targetDurationMs)
+        Log.i(
+            TAG,
+            "[req=$generation trigger=${trigger.label}] Load track=${track.id} pos=$sanitizedSeekMs/$targetDurationMs"
+        )
 
         _state.update {
             it.copy(
@@ -951,13 +1149,15 @@ class AudioPlaybackController @Inject constructor(
                 activeIndex = targetIndex,
                 isLoadingFile = true,
                 isBuffering = false,
-                positionMs = initialSeekMs.coerceAtLeast(0L),
-                durationMs = fallbackMeta.durationMs.takeIf { d -> d > 0L } ?: track.durationMs,
+                isPlaying = false,
+                positionMs = sanitizedSeekMs,
+                durationMs = targetDurationMs,
                 activeMeta = fallbackMeta,
-                errorMessage = null
+                errorMessage = null,
+                consecutivePlaybackFailures = consecutiveFailureCount
             )
         }
-        persistLastPositionAsync(track.id, initialSeekMs.coerceAtLeast(0L))
+        persistLastPositionAsync(track.id, sanitizedSeekMs, targetDurationMs)
 
         loadJob = scope.launch {
             fun isStillCurrentTarget(): Boolean {
@@ -1040,11 +1240,11 @@ class AudioPlaybackController @Inject constructor(
                             PlaybackParameters(currentSpeed)
                         }
                         val shouldStartPlaying = desiredPlayWhenReady
-                        mediaController.setMediaItem(mediaItem, initialSeekMs.coerceAtLeast(0L))
-                        syncMedia3SurroundingItems(
-                            mediaController = mediaController,
-                            activeTrackId = track.id
-                        )
+                        // Stop the previous item synchronously before swapping sources so no stale
+                        // callbacks/buffers leak into the new track; keep only the single active
+                        // item in ExoPlayer so un-refreshed cloud stream URLs can never auto-cascade.
+                        runCatching { mediaController.stop() }
+                        mediaController.setMediaItem(mediaItem, sanitizedSeekMs)
                         mediaController.playWhenReady = shouldStartPlaying
                         mediaController.prepare()
                         if (shouldStartPlaying) {
@@ -1063,10 +1263,14 @@ class AudioPlaybackController @Inject constructor(
                                 )
                             )
                             val updatedMetaMap = current.trackMetadataMap + (track.id to normalizedMeta)
+                            val ctrlDur = if (mediaController.currentMediaItem?.mediaId == track.id) {
+                                mediaController.duration.takeIf { d -> d > 0L }
+                            } else null
                             current.copy(
                                 isLoadingFile = false,
                                 activeMeta = normalizedMeta,
-                                durationMs = mediaController.duration.takeIf { d -> d > 0L } ?: normalizedMeta.durationMs,
+                                durationMs = ctrlDur ?: normalizedMeta.durationMs.takeIf { d -> d > 0L } ?: current.durationMs,
+                                positionMs = sanitizedSeekMs,
                                 trackMetadataMap = updatedMetaMap,
                                 errorMessage = null
                             )
@@ -1403,7 +1607,12 @@ class AudioPlaybackController @Inject constructor(
             desiredPlayWhenReady = true
             if (ctrl.playbackState == Player.STATE_IDLE) {
                 if (current.errorMessage != null) {
-                    playMusicTrack(track.id, initialSeekMs = current.positionMs)
+                    playMusicTrack(
+                        trackId = track.id,
+                        initialSeekMs = current.positionMs,
+                        fromErrorOrAuto = true,
+                        trigger = PlaybackTrigger.RETRY
+                    )
                     return
                 }
                 ctrl.prepare()
@@ -1414,6 +1623,17 @@ class AudioPlaybackController @Inject constructor(
         }
     }
 
+    fun retryActiveTrack() {
+        val current = _state.value
+        val track = current.activeMusicTrack ?: return
+        playMusicTrack(
+            trackId = track.id,
+            initialSeekMs = PlaybackGuard.sanitizeResumePosition(current.positionMs, current.durationMs),
+            fromErrorOrAuto = true,
+            trigger = PlaybackTrigger.RETRY
+        )
+    }
+
     fun seekTo(positionMs: Long) {
         val dur = _state.value.durationMs
         val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
@@ -1422,7 +1642,7 @@ class AudioPlaybackController @Inject constructor(
             ctrl.seekTo(clamped)
         }
         _state.update { it.copy(positionMs = clamped) }
-        persistLastPositionAsync(_state.value.activeMusicTrack?.id, clamped)
+        persistLastPositionAsync(_state.value.activeMusicTrack?.id, clamped, dur)
     }
 
     fun seekBy(deltaMs: Long) {
@@ -1450,7 +1670,9 @@ class AudioPlaybackController @Inject constructor(
             trackId = activeList[nextIdx].id,
             initialSeekMs = 0L,
             fromNaturalCompletion = false,
-            explicitSkip = true
+            explicitSkip = true,
+            fromErrorOrAuto = false,
+            trigger = PlaybackTrigger.NEXT
         )
     }
 
@@ -1475,7 +1697,14 @@ class AudioPlaybackController @Inject constructor(
                 seekTo(0L)
             }
             is PreviousTrackAction.JumpToIndex -> {
-                playMusicTrack(activeList[action.index].id, initialSeekMs = 0L)
+                playMusicTrack(
+                    trackId = activeList[action.index].id,
+                    initialSeekMs = 0L,
+                    fromNaturalCompletion = false,
+                    explicitSkip = false,
+                    fromErrorOrAuto = false,
+                    trigger = PlaybackTrigger.PREV
+                )
             }
         }
     }
@@ -1484,7 +1713,10 @@ class AudioPlaybackController @Inject constructor(
         val cur = _state.value
         val ctrl = controller
         val activeList = cur.effectiveQueue
-        if (activeList.isEmpty()) return
+        if (activeList.isEmpty()) {
+            isAutoAdvancing = false
+            return
+        }
         val activeIdx = cur.activeMusicTrack?.id?.let { id -> activeList.indexOfFirst { it.id == id } } ?: 0
         val nextIdx = MusicQueueEngine.computeNextIndex(
             currentIndex = activeIdx.coerceAtLeast(0),
@@ -1501,14 +1733,16 @@ class AudioPlaybackController @Inject constructor(
                     positionMs = cur.durationMs.takeIf { it > 0L } ?: cur.positionMs,
                     durationMs = cur.durationMs.takeIf { it > 0L } ?: finished.durationMs,
                     fromNaturalCompletion = true,
-                    explicitSkip = false
+                    explicitSkip = false,
+                    fromErrorOrAuto = false
                 )
             }
+            isAutoAdvancing = false
             desiredPlayWhenReady = false
             ctrl?.seekTo(0L)
             ctrl?.pause()
             _state.update { it.copy(isPlaying = false, positionMs = 0L) }
-            persistLastPositionAsync(cur.activeMusicTrack?.id, 0L)
+            persistLastPositionAsync(cur.activeMusicTrack?.id, 0L, cur.durationMs)
         } else if (cur.repeatMode == RepeatMode.ONE && nextIdx == activeIdx && ctrl != null &&
             ctrl.currentMediaItem?.mediaId == cur.activeMusicTrack?.id
         ) {
@@ -1518,10 +1752,13 @@ class AudioPlaybackController @Inject constructor(
                     positionMs = cur.durationMs.takeIf { it > 0L } ?: cur.positionMs,
                     durationMs = cur.durationMs.takeIf { it > 0L } ?: finished.durationMs,
                     fromNaturalCompletion = true,
-                    explicitSkip = false
+                    explicitSkip = false,
+                    fromErrorOrAuto = false
                 )
-                recordTrackPlayStartInternal(finished.id)
+                recordTrackPlayStartInternal(finished.id, isManualSelect = false, isReplay = true)
             }
+            lastEndedGeneration = -1L
+            isAutoAdvancing = false
             ctrl.seekTo(0L)
             ctrl.play()
         } else {
@@ -1529,7 +1766,9 @@ class AudioPlaybackController @Inject constructor(
                 trackId = activeList[nextIdx].id,
                 initialSeekMs = 0L,
                 fromNaturalCompletion = true,
-                explicitSkip = false
+                explicitSkip = false,
+                fromErrorOrAuto = false,
+                trigger = PlaybackTrigger.AUTO_END
             )
         }
     }
@@ -1731,29 +1970,6 @@ class AudioPlaybackController @Inject constructor(
             val insertIdx = if (activeIdx >= 0) (activeIdx + 1).coerceAtMost(currentIds.size) else 0
             currentIds.add(insertIdx, trackId)
 
-            controller?.let { ctrl ->
-                runCatching {
-                    val existingMediaIdx = findMediaItemIndex(ctrl, trackId)
-                    val targetMediaIdx = if (activeId != null) {
-                        (findMediaItemIndex(ctrl, activeId) + 1).coerceIn(0, ctrl.mediaItemCount)
-                    } else {
-                        0
-                    }
-                    if (existingMediaIdx >= 0) {
-                        val dest = if (existingMediaIdx < targetMediaIdx) {
-                            (targetMediaIdx - 1).coerceAtLeast(0)
-                        } else {
-                            targetMediaIdx.coerceAtMost(ctrl.mediaItemCount - 1)
-                        }
-                        ctrl.moveMediaItem(existingMediaIdx, dest)
-                    } else {
-                        buildMedia3QueueItem(track)?.let { item ->
-                            ctrl.addMediaItem(targetMediaIdx, item)
-                        }
-                    }
-                }
-            }
-
             _state.update { it.copy(clearedUpcomingIds = it.clearedUpcomingIds - trackId) }
             latestSession = latestSession.copy(queueOrder = currentIds)
             shuffleOrder = emptyList()
@@ -1771,19 +1987,6 @@ class AudioPlaybackController @Inject constructor(
             val existingIdx = currentIds.indexOf(trackId)
             if (existingIdx >= 0) currentIds.removeAt(existingIdx)
             currentIds.add(trackId)
-
-            controller?.let { ctrl ->
-                runCatching {
-                    val existingMediaIdx = findMediaItemIndex(ctrl, trackId)
-                    if (existingMediaIdx >= 0 && ctrl.mediaItemCount > 1) {
-                        ctrl.moveMediaItem(existingMediaIdx, ctrl.mediaItemCount - 1)
-                    } else if (existingMediaIdx < 0) {
-                        buildMedia3QueueItem(track)?.let { item ->
-                            ctrl.addMediaItem(item)
-                        }
-                    }
-                }
-            }
 
             _state.update { it.copy(clearedUpcomingIds = it.clearedUpcomingIds - trackId) }
             latestSession = latestSession.copy(queueOrder = currentIds)
@@ -1899,14 +2102,6 @@ class AudioPlaybackController @Inject constructor(
             val current = _state.value
             val byId = current.musicQueue.associateBy { it.id }
             val restoredTracks = restoredIds.mapNotNull { byId[it] }
-            controller?.let { ctrl ->
-                runCatching {
-                    val items = restoredTracks.take(MAX_MEDIA3_WINDOW_AFTER).mapNotNull(::buildMedia3QueueItem)
-                    if (items.isNotEmpty()) {
-                        ctrl.addMediaItems(items)
-                    }
-                }
-            }
             _state.update {
                 it.copy(
                     clearedUpcomingIds = prevClearedIds,
@@ -1973,10 +2168,12 @@ class AudioPlaybackController @Inject constructor(
         }
         scope.launch {
             preferencesStore.updateSession { session ->
+                val updatedPlaylists = session.playlists.map { pl ->
+                    if (pl.id == playlistId && trackId !in pl.trackIds) pl.copy(trackIds = pl.trackIds + trackId) else pl
+                }
                 session.copy(
-                    playlists = session.playlists.map { pl ->
-                        if (pl.id == playlistId && trackId !in pl.trackIds) pl.copy(trackIds = pl.trackIds + trackId) else pl
-                    }
+                    playlists = updatedPlaylists,
+                    trackStats = MusicRecommendationEngine.recordPlaylistSave(session.trackStats, listOf(trackId))
                 )
             }
         }
@@ -2054,6 +2251,20 @@ class AudioPlaybackController @Inject constructor(
         }
     }
 
+    fun recordSearchHits(query: String, matchedTrackIds: List<String>) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2 || matchedTrackIds.isEmpty()) return
+        scope.launch {
+            preferencesStore.updateSession { s ->
+                val nextTerms = (listOf(trimmed) + s.aiSearchTerms.filterNot { it.equals(trimmed, ignoreCase = true) }).take(25)
+                s.copy(
+                    aiSearchTerms = nextTerms,
+                    trackStats = MusicRecommendationEngine.recordSearchHits(s.trackStats, matchedTrackIds)
+                )
+            }
+        }
+    }
+
     fun pickAiRecommendedSong() {
         val cur = _state.value
         if (cur.isPickingAiSong) return
@@ -2064,96 +2275,174 @@ class AudioPlaybackController @Inject constructor(
         _state.update { it.copy(isPickingAiSong = true, errorMessage = null) }
 
         scope.launch {
-            val nowMs = System.currentTimeMillis()
-            val timeBucket = MusicRecommendationEngine.currentTimeBucket(nowMs)
-            val snapshot = preferencesStore.getSnapshot()
-            val queue = _state.value.musicQueue
-            val currentTrackId = _state.value.activeMusicTrack?.id
-            val scored = MusicRecommendationEngine.scoreCandidates(
-                tracks = queue,
-                statsMap = snapshot.trackStats,
-                recentPickIds = snapshot.recentAiPickIds,
-                currentTrackId = currentTrackId,
-                nowMs = nowMs,
-                timeBucket = timeBucket
-            )
-            // Keep brief polish delay for offline mode so the picking animation feels intentional
-            val startMs = nowMs
-            val pickResult: AiTrackRecommendation? = if (snapshot.aiOnlineModeEnabled && scored.size > 1) {
-                val favorites = queue.filter { it.isFavorite }
-                val recentlySkipped = queue.filter {
-                    val st = snapshot.trackStats[it.id]
-                    st != null && st.skipCount > 0 && st.lastSkippedAtMs > 0L
-                }.sortedByDescending { snapshot.trackStats[it.id]?.lastSkippedAtMs ?: 0L }
+            try {
+                val nowMs = System.currentTimeMillis()
+                val timeBucket = MusicRecommendationEngine.currentTimeBucket(nowMs)
+                val snapshot = preferencesStore.getSnapshot()
+                val queue = _state.value.musicQueue
+                val activeTrack = _state.value.activeMusicTrack
+                val currentTrackId = activeTrack?.id
 
-                val onlineRes = onlineAiRecommender.pickOnline(
-                    candidates = scored,
-                    favorites = favorites,
-                    recentlySkipped = recentlySkipped,
-                    timeBucket = timeBucket
+                val moodPlaylist = MusicRecommendationEngine.generateMoodAutoPlaylist(
+                    tracks = queue,
+                    statsMap = snapshot.trackStats,
+                    recentPickIds = snapshot.recentAiPickIds,
+                    anchorTrack = activeTrack,
+                    nowMs = nowMs,
+                    timeBucket = timeBucket,
+                    maxTracks = 12
                 )
-                onlineRes.getOrElse { err ->
-                    val fallbackOffline = MusicRecommendationEngine.pickOffline(
+                if (moodPlaylist == null || moodPlaylist.orderedTrackIds.isEmpty()) {
+                    _state.update {
+                        it.copy(
+                            isPickingAiSong = false,
+                            statusBanner = "Not enough songs available to build a mix"
+                        )
+                    }
+                    return@launch
+                }
+
+                // Optionally let Gemini pick a featured track/reason when Online AI mode is enabled.
+                var displayReason = moodPlaylist.reason
+                val scored = if (snapshot.aiOnlineModeEnabled && queue.size > 1) {
+                    MusicRecommendationEngine.scoreCandidates(
                         tracks = queue,
                         statsMap = snapshot.trackStats,
                         recentPickIds = snapshot.recentAiPickIds,
                         currentTrackId = currentTrackId,
                         nowMs = nowMs,
+                        timeBucket = timeBucket,
+                        anchorTrack = activeTrack
+                    )
+                } else emptyList()
+
+                if (snapshot.aiOnlineModeEnabled && scored.size > 1) {
+                    val favorites = queue.filter { it.isFavorite }
+                    val recentlySkipped = queue.filter {
+                        val st = snapshot.trackStats[it.id]
+                        st != null && st.skipCount > 0 && st.lastSkippedAtMs > 0L
+                    }.sortedByDescending { snapshot.trackStats[it.id]?.lastSkippedAtMs ?: 0L }
+
+                    val onlineRes = onlineAiRecommender.pickOnline(
+                        candidates = scored,
+                        favorites = favorites,
+                        recentlySkipped = recentlySkipped,
                         timeBucket = timeBucket
                     )
-                    _state.update {
-                        it.copy(statusBanner = "Online AI unavailable (${err.localizedMessage ?: "error"}) — used offline taste pick")
+                    onlineRes.onSuccess { onlinePick ->
+                        displayReason = onlinePick.reason
+                    }.onFailure { err ->
+                        Log.w(TAG, "Online AI pick fallback to offline mood mix: ${err.localizedMessage}")
                     }
-                    fallbackOffline
                 }
-            } else {
-                MusicRecommendationEngine.pickOffline(
-                    tracks = queue,
-                    statsMap = snapshot.trackStats,
-                    recentPickIds = snapshot.recentAiPickIds,
-                    currentTrackId = currentTrackId,
-                    nowMs = nowMs,
-                    timeBucket = timeBucket
+
+                val elapsed = System.currentTimeMillis() - nowMs
+                if (elapsed < 380L) {
+                    delay(380L - elapsed)
+                }
+
+                // Avoid duplicate playlist names cleanly
+                val existingNames = snapshot.playlists.map { it.name.lowercase() }.toSet()
+                var playlistName = moodPlaylist.name
+                var suffix = 2
+                while (playlistName.lowercase() in existingNames && suffix < 50) {
+                    playlistName = "${moodPlaylist.name} ($suffix)"
+                    suffix++
+                }
+                val newPlaylist = MusicPlaylist(
+                    id = "pl_ai_${UUID.randomUUID()}",
+                    name = playlistName,
+                    trackIds = moodPlaylist.orderedTrackIds,
+                    createdAtMs = nowMs,
+                    moodLabel = moodPlaylist.moodLabel,
+                    seedTrackId = moodPlaylist.anchorTrackId,
+                    isAiGenerated = true
                 )
-            }
 
-            val elapsed = System.currentTimeMillis() - startMs
-            if (elapsed < 420L) {
-                delay(420L - elapsed)
-            }
+                val upcomingIds = moodPlaylist.orderedTrackIds.filter { it != currentTrackId }
+                val baseOrder = if (currentTrackId != null) {
+                    val remaining = snapshot.queueOrder.filterNot { it == currentTrackId || it in upcomingIds }
+                    (listOf(currentTrackId) + upcomingIds + remaining).distinct()
+                } else {
+                    val remaining = snapshot.queueOrder.filterNot { it in upcomingIds }
+                    (moodPlaylist.orderedTrackIds + remaining).distinct()
+                }
+                val firstPickId = upcomingIds.firstOrNull() ?: moodPlaylist.orderedTrackIds.first()
+                val updatedPicks = MusicRecommendationEngine.appendRecentAiPick(
+                    existingPicks = snapshot.recentAiPickIds,
+                    pickedId = firstPickId
+                )
 
-            if (pickResult == null) {
-                _state.update { it.copy(isPickingAiSong = false, statusBanner = "No other songs available to pick") }
-                return@launch
-            }
-
-            val updatedPicks = MusicRecommendationEngine.appendRecentAiPick(
-                existingPicks = snapshot.recentAiPickIds,
-                pickedId = pickResult.trackId
-            )
-            preferencesStore.updateSession { s ->
-                s.copy(
+                preferencesStore.updateSession { s ->
+                    s.copy(
+                        playlists = listOf(newPlaylist) + s.playlists,
+                        queueOrder = baseOrder,
+                        recentAiPickIds = updatedPicks,
+                        lastAiPickReason = displayReason,
+                        lastAiPlaylistId = newPlaylist.id,
+                        lastAiPlaylistMood = moodPlaylist.moodLabel,
+                        trackStats = MusicRecommendationEngine.recordPlaylistSave(s.trackStats, moodPlaylist.orderedTrackIds)
+                    )
+                }
+                latestSession = latestSession.copy(
+                    playlists = listOf(newPlaylist) + latestSession.playlists.filterNot { it.id == newPlaylist.id },
+                    queueOrder = baseOrder,
                     recentAiPickIds = updatedPicks,
-                    lastAiPickReason = pickResult.reason
+                    lastAiPickReason = displayReason,
+                    lastAiPlaylistId = newPlaylist.id,
+                    lastAiPlaylistMood = moodPlaylist.moodLabel
                 )
+                shuffleOrder = emptyList()
+                rebuildLibraryAndState(applyColdStartRestore = false)
+
+                _state.update {
+                    it.copy(
+                        isPickingAiSong = false,
+                        aiPickReason = displayReason,
+                        recentAiPickIds = updatedPicks,
+                        clearedUpcomingIds = it.clearedUpcomingIds - moodPlaylist.orderedTrackIds.toSet(),
+                        lastCreatedAiPlaylistName = newPlaylist.name,
+                        lastCreatedAiPlaylistMood = moodPlaylist.moodLabel,
+                        lastCreatedAiPlaylistTrackCount = newPlaylist.trackIds.size,
+                        lastCreatedAiPlaylistId = newPlaylist.id,
+                        statusBanner = if (activeTrack != null) {
+                            "Queued \"${newPlaylist.name}\" (${newPlaylist.trackIds.size} songs) after current track"
+                        } else {
+                            "Created \"${newPlaylist.name}\" (${newPlaylist.trackIds.size} songs)"
+                        }
+                    )
+                }
+
+                // Keep the currently playing song playing seamlessly! Only start playback if nothing is loaded/playing.
+                if (activeTrack == null || (!_state.value.isPlaying && !_state.value.isLoadingFile && !_state.value.isBuffering && _state.value.positionMs == 0L)) {
+                    playMusicTrack(
+                        trackId = if (activeTrack != null) firstPickId else moodPlaylist.orderedTrackIds.first(),
+                        initialSeekMs = 0L,
+                        fromNaturalCompletion = false,
+                        explicitSkip = false,
+                        fromErrorOrAuto = false,
+                        trigger = PlaybackTrigger.AI_PICK
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e(TAG, "AI Pick For Me failed", t)
+                _state.update {
+                    it.copy(
+                        isPickingAiSong = false,
+                        errorMessage = "Could not build mood playlist: ${t.localizedMessage ?: "unexpected error"}"
+                    )
+                }
             }
-            _state.update {
-                it.copy(
-                    isPickingAiSong = false,
-                    aiPickReason = pickResult.reason,
-                    recentAiPickIds = updatedPicks
-                )
-            }
-            playMusicTrack(
-                trackId = pickResult.trackId,
-                initialSeekMs = 0L,
-                fromNaturalCompletion = false,
-                explicitSkip = false
-            )
         }
     }
 
-    private fun recordTrackPlayStartInternal(trackId: String) {
+    private fun recordTrackPlayStartInternal(
+        trackId: String,
+        isManualSelect: Boolean = false,
+        isReplay: Boolean = false
+    ) {
         val nowMs = System.currentTimeMillis()
         scope.launch {
             preferencesStore.updateSession { s ->
@@ -2161,7 +2450,9 @@ class AudioPlaybackController @Inject constructor(
                     trackStats = MusicRecommendationEngine.recordPlayStart(
                         statsMap = s.trackStats,
                         trackId = trackId,
-                        nowMs = nowMs
+                        nowMs = nowMs,
+                        isManualSelect = isManualSelect,
+                        isReplay = isReplay
                     )
                 )
             }
@@ -2173,14 +2464,16 @@ class AudioPlaybackController @Inject constructor(
         positionMs: Long,
         durationMs: Long,
         fromNaturalCompletion: Boolean,
-        explicitSkip: Boolean
+        explicitSkip: Boolean,
+        fromErrorOrAuto: Boolean = false
     ) {
         val fraction = when {
             fromNaturalCompletion -> 1.0f
             durationMs > 0L -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             else -> 0f
         }
-        val wasSkipped = !fromNaturalCompletion && explicitSkip && fraction < 0.35f
+        val wasSkipped = !fromNaturalCompletion && explicitSkip && !fromErrorOrAuto &&
+            fraction < 0.35f && positionMs < MusicRecommendationEngine.MEANINGFUL_LISTEN_MS
         val nowMs = System.currentTimeMillis()
         scope.launch {
             preferencesStore.updateSession { s ->
@@ -2190,7 +2483,9 @@ class AudioPlaybackController @Inject constructor(
                         trackId = track.id,
                         listenFraction = fraction,
                         wasSkipped = wasSkipped,
-                        nowMs = nowMs
+                        nowMs = nowMs,
+                        listenedMs = positionMs,
+                        fromErrorOrAuto = fromErrorOrAuto
                     )
                 )
             }
@@ -2451,6 +2746,9 @@ class AudioPlaybackController @Inject constructor(
 
     fun stopPlayback(clearSelection: Boolean = false) {
         playRequestGeneration++
+        lastEndedGeneration = -1L
+        isAutoAdvancing = false
+        consecutiveFailureCount = 0
         desiredPlayWhenReady = false
         retryTrackId = null
         retryAttemptCount = 0
@@ -2528,12 +2826,13 @@ class AudioPlaybackController @Inject constructor(
         }
     }
 
-    private fun persistLastPositionAsync(trackId: String?, positionMs: Long) {
+    private fun persistLastPositionAsync(trackId: String?, positionMs: Long, durationMs: Long = _state.value.durationMs) {
+        val sanitized = PlaybackGuard.sanitizeResumePosition(positionMs, durationMs)
         scope.launch {
             preferencesStore.updateSession { s ->
                 s.copy(
                     lastTrackId = trackId,
-                    lastPositionMs = positionMs.coerceAtLeast(0L)
+                    lastPositionMs = sanitized
                 )
             }
         }
@@ -2617,9 +2916,13 @@ class AudioPlaybackController @Inject constructor(
                         )
                     }
                     val now = System.currentTimeMillis()
+                    if (pos >= 2_000L && consecutiveFailureCount > 0) {
+                        consecutiveFailureCount = 0
+                        _state.update { it.copy(consecutivePlaybackFailures = 0) }
+                    }
                     if (now - lastPersistedPositionTickMs >= 2_500L) {
                         lastPersistedPositionTickMs = now
-                        persistLastPositionAsync(activeId, pos)
+                        persistLastPositionAsync(activeId, pos, dur)
                     }
                 }
                 delay(350L)

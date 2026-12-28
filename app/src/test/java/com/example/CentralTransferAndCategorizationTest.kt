@@ -253,7 +253,7 @@ class CentralTransferAndCategorizationTest {
     }
 
     @Test
-    fun shareSheet_noChannelSavesLocallyAndMarksTransferCompletedAndHandlesEmptyFile(): Unit = runTest {
+    fun shareSheet_noChannelQueuesLocallyAsPendingAndHandlesEmptyFile(): Unit = runTest {
         val manager = buildImportManager(selectedChannelId = null)
         val validPdf = createTempFileWithBytes("local_only.pdf", "%PDF-1.5\nContent".toByteArray())
         val emptyFile = createTempFileWithBytes("empty.pdf", ByteArray(0))
@@ -264,15 +264,26 @@ class CentralTransferAndCategorizationTest {
         }
         val result = manager.importFromIntent(intent)
         assertEquals(1, result.importedCount)
+        assertEquals(1, result.queuedForUploadCount)
+        assertEquals(false, result.hasConfiguredChannel)
         assertEquals(1, result.failedCount)
+
+        val importedEntity = result.importedFiles.single()
+        assertEquals(0L, importedEntity.telegramMessageId)
+        assertEquals(SyncStatus.PENDING.name, importedEntity.syncStatus)
+
+        val pendingUploads = db.pendingUploadDao().getActionableUploads()
+        assertEquals(1, pendingUploads.size)
+        assertEquals(SyncStatus.PENDING.name, pendingUploads.single().status)
 
         val transfers = db.transferRecordDao().getAllTransfers()
         assertEquals(2, transfers.size)
-        val completed = transfers.firstOrNull { it.fileName == "local_only.pdf" }
+        val queued = transfers.firstOrNull { it.fileName == "local_only.pdf" }
         val failed = transfers.firstOrNull { it.fileName == "empty.pdf" }
-        assertNotNull(completed)
-        assertEquals(TransferStatus.COMPLETED.name, completed!!.status)
-        assertEquals("Documents", completed.destination)
+        assertNotNull(queued)
+        assertEquals(TransferStatus.PENDING.name, queued!!.status)
+        assertEquals(0L, queued.transferredBytes)
+        assertEquals("Documents", queued.destination)
         assertNotNull(failed)
         assertEquals(TransferStatus.FAILED.name, failed!!.status)
     }

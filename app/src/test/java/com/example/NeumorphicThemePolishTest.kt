@@ -18,8 +18,6 @@ import com.example.gallery.HomeScreen
 import com.example.gallery.SettingsScreen
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TelegramUserInfo
-import com.example.ui.theme.DayVaultPalette
-import com.example.ui.theme.LightNeumorphColors
 import com.example.ui.theme.MidnightDimNeumorphColors
 import com.example.ui.theme.MidnightDimVaultPalette
 import com.example.ui.theme.MusicNeumorphicTokens
@@ -70,14 +68,12 @@ class NeumorphicThemePolishTest {
 
     @Test
     fun lightAndDarkPalettes_matchExactNeumorphicTokens() {
-        // Light Theme exact hexes
-        assertEquals(Color(0xFFE6EAF2), DayVaultPalette.background)
-        assertEquals(Color(0xFFECEFF5), DayVaultPalette.surface)
-        assertEquals(Color(0xFFC3CCD9), DayVaultPalette.shadowDark)
-        assertEquals(Color(0xFFFFFFFF), DayVaultPalette.shadowLight)
-        assertEquals(Color(0xFF14213D), DayVaultPalette.text)
-        assertEquals(Color(0xFF475571), DayVaultPalette.mutedText)
-        assertEquals(Color(0xFF1D5EAA), DayVaultPalette.accent)
+        // Strictly 3 themes remain: Black (default), Midnight Dim, Soft Light
+        assertEquals(
+            listOf(ThemePreference.PURE_BLACK, ThemePreference.MIDNIGHT_DIM, ThemePreference.SOFT_LIGHT),
+            ThemePreference.entries
+        )
+        assertEquals(ThemePreference.PURE_BLACK, AppSettings().themePreference)
 
         // Midnight Dim exact hexes (replaces removed Dark Neumorphic)
         assertEquals(Color(0xFF1C1F26), MidnightDimVaultPalette.background)
@@ -135,23 +131,26 @@ class NeumorphicThemePolishTest {
         assertTrue(PureBlackVaultPalette.isFlat)
         assertTrue(PureBlackVaultPalette.isDark)
 
-        // Legacy Dark Neumorphic stored values migrate cleanly to Midnight Dim
+        // Legacy Dark Neumorphic stored values migrate cleanly to Midnight Dim;
+        // removed Light Neumorphic / System / blank / unknown migrate cleanly to Black.
         assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("DARK"))
         assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("DARK_NEUMORPHIC"))
         assertEquals(ThemePreference.MIDNIGHT_DIM, ThemePreference.fromStoredValue("GRAPHITE_DARK"))
         assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("PURE_BLACK"))
         assertEquals(ThemePreference.SOFT_LIGHT, ThemePreference.fromStoredValue("SOFT_LIGHT"))
-        assertEquals(ThemePreference.LIGHT, ThemePreference.fromStoredValue("LIGHT"))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("LIGHT"))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("LIGHT_NEUMORPHIC"))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("SYSTEM"))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue(null))
+        assertEquals(ThemePreference.PURE_BLACK, ThemePreference.fromStoredValue("UNKNOWN_THEME"))
 
         // Login & Music palettes stay aligned
-        assertEquals(DayVaultPalette.background, LightNeumorphColors.bg)
-        assertEquals(DayVaultPalette.surface, LightNeumorphColors.surface)
         assertEquals(MidnightDimVaultPalette.background, MidnightDimNeumorphColors.bg)
         assertEquals(MidnightDimVaultPalette.cardColor, MidnightDimNeumorphColors.surface)
         assertEquals(MidnightDimVaultPalette.shadowLight, MidnightDimNeumorphColors.shadowLight)
         assertEquals(SoftLightVaultPalette.background, SoftLightNeumorphColors.bg)
         assertEquals(PureBlackVaultPalette.background, PureBlackNeumorphColors.bg)
-        assertEquals(DayVaultPalette, MusicDayPalette)
+        assertEquals(SoftLightVaultPalette, MusicDayPalette)
         assertEquals(MidnightDimVaultPalette, MusicNightPalette)
         assertEquals(MidnightDimVaultPalette.shadowLight, MusicNeumorphicTokens.DarkShadowLight)
     }
@@ -215,7 +214,7 @@ class NeumorphicThemePolishTest {
     @Config(sdk = [36], qualifiers = "w320dp-h568dp")
     fun compactScreen_rendersMusicAndSettingsCleanlyWithAccessibleTouchTargets() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 MusicPlayerScreen(
                     playbackState = AudioPlaybackState(
                         activeTrack = sampleTrack,

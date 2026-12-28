@@ -178,15 +178,8 @@ class MainActivity : FragmentActivity() {
             }
 
             DisposableEffect(resolvedPalette, showLaunchSplash) {
-                val useDarkBars = if (showLaunchSplash) {
-                    if (resolvedPalette.isFlat) resolvedPalette.isDark else false
-                } else {
-                    resolvedPalette.isDark
-                }
-                val bgArgb = when {
-                    showLaunchSplash && !resolvedPalette.isFlat -> TeleVaultBrandColors.Background.toArgb()
-                    else -> resolvedPalette.background.toArgb()
-                }
+                val useDarkBars = resolvedPalette.isDark
+                val bgArgb = resolvedPalette.background.toArgb()
                 this@MainActivity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                     this@MainActivity.window.isNavigationBarContrastEnforced = false
@@ -502,7 +495,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     isInitialSyncing = syncState.isSyncing,
                                     onToggleTheme = {
                                         viewModel.setThemePreference(
-                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.MIDNIGHT_DIM
+                                            if (isDarkTheme) ThemePreference.SOFT_LIGHT else ThemePreference.PURE_BLACK
                                         )
                                     },
                                     onOpenViewer = { id ->
@@ -1630,7 +1623,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onBack = { navController.popBackStack() },
                                     onToggleTheme = {
                                         viewModel.setThemePreference(
-                                            if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.MIDNIGHT_DIM
+                                            if (isDarkTheme) ThemePreference.SOFT_LIGHT else ThemePreference.PURE_BLACK
                                         )
                                     },
                                     onPlayTrack = viewModel::playMusicTrack,

@@ -7,7 +7,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Shared design tokens for the TeleVault Music Player.
- * Reuses TeleVault's unified Light Neumorphic and Midnight Dim palettes.
+ * Reuses TeleVault's unified Black, Midnight Dim, and Soft Light palettes.
  */
 object MusicNeumorphicTokens {
     val RaisedOffset: Dp = 3.dp
@@ -18,16 +18,16 @@ object MusicNeumorphicTokens {
     val ArtRadius: Dp = 20.dp
     val ThumbnailRadius: Dp = 12.dp
 
-    val LightBase = NeumorphicColors.LightBackground
-    val LightSurface = NeumorphicColors.LightSurface
-    val LightShadowDark = NeumorphicColors.LightShadowDark
-    val LightShadowLight = NeumorphicColors.LightShadowLight
-    val LightText = NeumorphicColors.LightText
-    val LightMutedText = NeumorphicColors.LightMutedText
-    val LightAccent = NeumorphicColors.LightAccent
-    val LightOnAccent = NeumorphicColors.LightOnAccent
-    val LightTrackInactive = Color(0xFFC3CCD9)
-    val LightLavender = Color(0xFF2E78C9)
+    val LightBase = NeumorphicColors.SoftLightBackground
+    val LightSurface = NeumorphicColors.SoftLightCard
+    val LightShadowDark = NeumorphicColors.SoftLightShadow
+    val LightShadowLight = Color.Transparent
+    val LightText = NeumorphicColors.SoftLightText
+    val LightMutedText = NeumorphicColors.SoftLightSecondaryText
+    val LightAccent = NeumorphicColors.FlatAccent
+    val LightOnAccent = NeumorphicColors.FlatOnAccent
+    val LightTrackInactive = NeumorphicColors.SoftLightToggleTrack
+    val LightLavender = NeumorphicColors.FlatAccent
 
     val DarkBase = NeumorphicColors.MidnightDimBackground
     val DarkSurface = NeumorphicColors.MidnightDimCard
@@ -40,7 +40,7 @@ object MusicNeumorphicTokens {
     val DarkTrackInactive = NeumorphicColors.MidnightDimToggleTrack
     val DarkLavender = NeumorphicColors.FlatAccent
 
-    val LightPalette = DayVaultPalette
+    val LightPalette = SoftLightVaultPalette
     val DarkPalette = MidnightDimVaultPalette
 
     // Curated tonal gradients for deterministic album placeholder covers
@@ -61,6 +61,6 @@ object MusicNeumorphicTokens {
     fun colorScheme(isDark: Boolean): ColorScheme = if (isDark) {
         MidnightDimMaterialColorScheme
     } else {
-        DayMaterialColorScheme
+        SoftLightMaterialColorScheme
     }
 }

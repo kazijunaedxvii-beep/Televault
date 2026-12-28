@@ -73,7 +73,6 @@ class MusicFlatPlayerLogicTest {
     @Test
     fun musicFlatColorsFor_resolvesThemePreferences() {
         assertEquals(MusicFlatPalettes.SoftLight, musicFlatColorsFor(ThemePreference.SOFT_LIGHT, systemIsDark = true))
-        assertEquals(MusicFlatPalettes.SoftLight, musicFlatColorsFor(ThemePreference.LIGHT, systemIsDark = true))
         assertEquals(MusicFlatPalettes.MidnightDim, musicFlatColorsFor(ThemePreference.MIDNIGHT_DIM, systemIsDark = false))
         assertEquals(MusicFlatPalettes.PureBlack, musicFlatColorsFor(ThemePreference.PURE_BLACK, systemIsDark = false))
     }

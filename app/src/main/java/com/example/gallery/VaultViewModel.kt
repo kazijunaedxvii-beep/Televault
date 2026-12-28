@@ -208,16 +208,21 @@ class VaultViewModel @Inject constructor(
                 if (result.importedCount > 0) {
                     val categorySummary = SharedMediaImportManager.formatCategorySummary(result.categoryCounts)
                     val msg = buildString {
-                        append("Saved ${result.importedCount} file${if (result.importedCount == 1) "" else "s"}")
+                        append("Queued ${result.importedCount} file${if (result.importedCount == 1) "" else "s"}")
                         if (categorySummary.isNotBlank()) append(" ($categorySummary)")
+                        if (!result.hasConfiguredChannel) append(" • waiting for channel")
                         if (result.duplicateCount > 0) append(" • ${result.duplicateCount} duplicate")
                         if (result.failedCount > 0) append(" • ${result.failedCount} skipped")
                     }
                     _snackbarEvents.tryEmit(msg)
-                    if (settings.value.selectedChannelId != null) {
+                    if (result.queuedForUploadCount > 0) {
+                        // Always schedule the durable upload worker so queued items survive cold start
+                        // while Telegram client & DataStore finish initializing.
                         backupScheduler.triggerImmediateUpload(wifiOnly = false)
-                        launch(Dispatchers.IO) {
-                            runCatching { storageRepository.processPendingUploads() }
+                        if (result.hasConfiguredChannel) {
+                            launch(Dispatchers.IO) {
+                                runCatching { storageRepository.processPendingUploads() }
+                            }
                         }
                     }
                 } else if (result.duplicateCount > 0) {

@@ -54,53 +54,46 @@ enum class ThemePreference(
     val displayName: String,
     val description: String
 ) {
-    SYSTEM(
-        displayName = "System",
-        description = "Light Neumorphic or Midnight Dim"
-    ),
-    LIGHT(
-        displayName = "Light Neumorphic",
-        description = "Soft raised neumorphic look"
-    ),
-    SOFT_LIGHT(
-        displayName = "Soft Light",
-        description = "Clean flat white cards, soft shadow"
+    PURE_BLACK(
+        displayName = "Black",
+        description = "True black OLED, zero shadows"
     ),
     MIDNIGHT_DIM(
         displayName = "Midnight Dim",
         description = "Dim slate cards, subtle shadow"
     ),
-    PURE_BLACK(
-        displayName = "Pure Black",
-        description = "True black OLED, zero shadows"
+    SOFT_LIGHT(
+        displayName = "Soft Light",
+        description = "Clean flat white cards, soft shadow"
     );
 
-    fun resolve(systemIsDark: Boolean): ThemePreference = when (this) {
-        SYSTEM -> if (systemIsDark) MIDNIGHT_DIM else LIGHT
-        else -> this
-    }
+    fun resolve(@Suppress("UNUSED_PARAMETER") systemIsDark: Boolean): ThemePreference = this
 
-    fun isDarkResolvedNonCompose(systemIsDark: Boolean): Boolean = when (resolve(systemIsDark)) {
-        MIDNIGHT_DIM, PURE_BLACK -> true
-        LIGHT, SOFT_LIGHT, SYSTEM -> false
+    fun isDarkResolvedNonCompose(@Suppress("UNUSED_PARAMETER") systemIsDark: Boolean): Boolean = when (this) {
+        PURE_BLACK, MIDNIGHT_DIM -> true
+        SOFT_LIGHT -> false
     }
 
     companion object {
         /**
-         * Parses stored theme names and migrates legacy Dark Neumorphic ("DARK") users
-         * seamlessly to [MIDNIGHT_DIM] without crashing.
+         * Parses stored theme names and migrates removed themes ("LIGHT", "LIGHT_NEUMORPHIC",
+         * "SYSTEM") safely to [PURE_BLACK] and legacy Dark Neumorphic ("DARK") to [MIDNIGHT_DIM].
          */
         fun fromStoredValue(raw: String?): ThemePreference = when (raw?.trim()?.uppercase()) {
-            "DARK", "DARK_NEUMORPHIC", "GRAPHITE", "GRAPHITE_DARK", "MIDNIGHT_DIM" -> MIDNIGHT_DIM
             "PURE_BLACK", "BLACK", "AMOLED" -> PURE_BLACK
+            "DARK", "DARK_NEUMORPHIC", "GRAPHITE", "GRAPHITE_DARK", "MIDNIGHT_DIM" -> MIDNIGHT_DIM
             "SOFT_LIGHT" -> SOFT_LIGHT
-            "LIGHT", "LIGHT_NEUMORPHIC" -> LIGHT
-            "SYSTEM", null, "" -> SYSTEM
-            else -> SYSTEM
+            "LIGHT", "LIGHT_NEUMORPHIC", "SYSTEM", null, "" -> PURE_BLACK
+            else -> PURE_BLACK
         }
 
         fun isLegacyDarkValue(raw: String?): Boolean = when (raw?.trim()?.uppercase()) {
             "DARK", "DARK_NEUMORPHIC", "GRAPHITE", "GRAPHITE_DARK" -> true
+            else -> false
+        }
+
+        fun isLegacyLightOrSystemValue(raw: String?): Boolean = when (raw?.trim()?.uppercase()) {
+            "LIGHT", "LIGHT_NEUMORPHIC", "SYSTEM" -> true
             else -> false
         }
     }
@@ -117,25 +110,22 @@ fun ThemePreference.resolveCurrent(): ThemePreference =
 fun vaultPaletteFor(theme: ThemePreference, systemIsDark: Boolean): VaultGlassColors =
     when (theme.resolve(systemIsDark)) {
         ThemePreference.PURE_BLACK -> PureBlackVaultPalette
-        ThemePreference.SOFT_LIGHT -> SoftLightVaultPalette
         ThemePreference.MIDNIGHT_DIM -> MidnightDimVaultPalette
-        ThemePreference.LIGHT, ThemePreference.SYSTEM -> DayVaultPalette
+        ThemePreference.SOFT_LIGHT -> SoftLightVaultPalette
     }
 
 fun neumorphPaletteFor(theme: ThemePreference, systemIsDark: Boolean): NeumorphColors =
     when (theme.resolve(systemIsDark)) {
         ThemePreference.PURE_BLACK -> PureBlackNeumorphColors
-        ThemePreference.SOFT_LIGHT -> SoftLightNeumorphColors
         ThemePreference.MIDNIGHT_DIM -> MidnightDimNeumorphColors
-        ThemePreference.LIGHT, ThemePreference.SYSTEM -> LightNeumorphColors
+        ThemePreference.SOFT_LIGHT -> SoftLightNeumorphColors
     }
 
 fun materialColorSchemeFor(theme: ThemePreference, systemIsDark: Boolean): ColorScheme =
     when (theme.resolve(systemIsDark)) {
         ThemePreference.PURE_BLACK -> PureBlackMaterialColorScheme
-        ThemePreference.SOFT_LIGHT -> SoftLightMaterialColorScheme
         ThemePreference.MIDNIGHT_DIM -> MidnightDimMaterialColorScheme
-        ThemePreference.LIGHT, ThemePreference.SYSTEM -> DayMaterialColorScheme
+        ThemePreference.SOFT_LIGHT -> SoftLightMaterialColorScheme
     }
 
 val RobotoBoldFontFamily = FontFamily(
@@ -177,9 +167,9 @@ fun TeleVaultBrandLogo(
             TeleVaultLogoMark(
                 size = badgeSize,
                 showShadow = !isDarkTheme,
-                tileColor = TeleVaultBrandColors.Background,
-                darkShadowColor = TeleVaultBrandColors.ShadowDark,
-                lightShadowColor = TeleVaultBrandColors.ShadowLight
+                tileColor = colors.background,
+                darkShadowColor = colors.shadowDark,
+                lightShadowColor = colors.shadowLight
             )
         }
         if (showTitle) {
@@ -190,7 +180,7 @@ fun TeleVaultBrandLogo(
                 fontWeight = FontWeight.Bold,
                 fontSize = 22.sp,
                 letterSpacing = (-0.4).sp,
-                color = if (useFlatBadge || isDarkTheme) colors.text else TeleVaultBrandColors.Title,
+                color = colors.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -296,10 +286,9 @@ val VaultShapes = Shapes(
 
 /**
  * Single source of truth for TeleVault design tokens:
- * - Light Neumorphic (kept unchanged)
- * - Soft Light (flat white cards, soft shadow)
+ * - Black (default flat true black OLED, zero shadow)
  * - Midnight Dim (flat dim slate cards, subtle shadow)
- * - Pure Black (flat true black OLED, zero shadow)
+ * - Soft Light (flat white cards, soft shadow)
  */
 object TeleVaultTheme {
     object Radii {
@@ -332,20 +321,6 @@ object TeleVaultTheme {
         val PieTrackBlur: Dp = 7.dp
         val PieCentreOffset: Dp = 2.dp
         val PieCentreBlur: Dp = 4.dp
-    }
-
-    object Light {
-        val Background: Color = NeumorphicColors.LightBackground
-        val Surface: Color = NeumorphicColors.LightSurface
-        val Text: Color = NeumorphicColors.LightText
-        val MutedText: Color = NeumorphicColors.LightMutedText
-        val Accent: Color = NeumorphicColors.LightAccent
-        val OnAccent: Color = NeumorphicColors.LightOnAccent
-        val ShadowDark: Color = NeumorphicColors.LightShadowDark
-        val ShadowLight: Color = NeumorphicColors.LightShadowLight
-        val VideosColor: Color = NeumorphicColors.LightVideosColor
-        val DocsColor: Color = NeumorphicColors.LightDocsColor
-        val OthersColor: Color = NeumorphicColors.LightOthersColor
     }
 
     object SoftLight {
@@ -424,7 +399,7 @@ object TeleVaultTheme {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     operator fun invoke(
-        themePreference: ThemePreference = ThemePreference.SYSTEM,
+        themePreference: ThemePreference = ThemePreference.PURE_BLACK,
         @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
         content: @Composable () -> Unit
     ) {
@@ -681,7 +656,7 @@ fun SmokyBackdrop(
 
 @Composable
 fun SmokyGlassTheme(
-    themePreference: ThemePreference = ThemePreference.SYSTEM,
+    themePreference: ThemePreference = ThemePreference.PURE_BLACK,
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) = TeleVaultTheme(

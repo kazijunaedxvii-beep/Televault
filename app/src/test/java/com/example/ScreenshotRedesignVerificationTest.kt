@@ -55,7 +55,7 @@ class ScreenshotRedesignVerificationTest {
     ) {
         composeRule.setContent {
             CompositionLocalProvider(LocalAnimationsEnabled provides false) {
-                TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+                TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                     FilesScreen(
                         allFiles = files,
                         folders = folders,
@@ -157,7 +157,7 @@ class ScreenshotRedesignVerificationTest {
         val timeline = UnifiedGalleryMerger.buildTimelineData(unified)
         composeRule.setContent {
             CompositionLocalProvider(LocalAnimationsEnabled provides false) {
-                TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+                TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                     HomeScreen(
                         allFiles = emptyList(),
                         folders = emptyList(),
@@ -200,7 +200,7 @@ class ScreenshotRedesignVerificationTest {
     @Test
     fun recycleBinEmptyState_showsZeroItemsAndEmptyCardCopy() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 RecycleBinScreen(
                     deletedFiles = emptyList(),
                     onBack = {},
@@ -251,7 +251,7 @@ class ScreenshotRedesignVerificationTest {
     @Test
     fun overviewDonutChart_showsZeroStateAndPopulatedLegendPills() {
         composeRule.setContent {
-            TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
                 Home3DDonutChart(
                     data = HomeStorageChartCalculator.compute(emptyList()),
                     isDarkTheme = false

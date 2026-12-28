@@ -169,9 +169,7 @@ fun musicFlatColorsFor(
 ): MusicFlatColors = when (themePreference.resolve(systemIsDark)) {
     ThemePreference.PURE_BLACK -> MusicFlatPalettes.PureBlack
     ThemePreference.MIDNIGHT_DIM -> MusicFlatPalettes.MidnightDim
-    ThemePreference.SOFT_LIGHT,
-    ThemePreference.LIGHT,
-    ThemePreference.SYSTEM -> MusicFlatPalettes.SoftLight
+    ThemePreference.SOFT_LIGHT -> MusicFlatPalettes.SoftLight
 }
 
 val LocalMusicFlatColors = staticCompositionLocalOf<MusicFlatColors?> { null }

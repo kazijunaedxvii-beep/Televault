@@ -43,6 +43,8 @@ data class SharedImportResult(
     val importedCount: Int = 0,
     val duplicateCount: Int = 0,
     val failedCount: Int = 0,
+    val queuedForUploadCount: Int = 0,
+    val hasConfiguredChannel: Boolean = false,
     val importedFiles: List<CloudFileEntity> = emptyList(),
     val categoryCounts: Map<SharedFileCategory, Int> = emptyMap()
 )
@@ -115,6 +117,7 @@ class SharedMediaImportManager @Inject constructor(
         var imported = 0
         var duplicates = 0
         var failed = 0
+        var queuedForUpload = 0
         val createdEntities = mutableListOf<CloudFileEntity>()
         val categoryCounts = LinkedHashMap<SharedFileCategory, Int>()
 
@@ -277,6 +280,10 @@ class SharedMediaImportManager @Inject constructor(
                         sanitizedName
                     }
                     val destFile = File(sharedImportsDir, "${internalId}_$finalName")
+                    val vaultRootPrefix = sharedImportsDir.canonicalPath + File.separator
+                    if (!destFile.canonicalPath.startsWith(vaultRootPrefix)) {
+                        throw SecurityException("Unsafe shared filename resolved outside vault directory")
+                    }
                     if (!partFile.renameTo(destFile)) {
                         partFile.copyTo(destFile, overwrite = true)
                         partFile.delete()
@@ -310,13 +317,15 @@ class SharedMediaImportManager @Inject constructor(
                         mediaWidth = extracted.width,
                         mediaHeight = extracted.height,
                         durationSeconds = extracted.durationSeconds,
-                        syncStatus = if (selectedChannelId != null) SyncStatus.PENDING.name else SyncStatus.SYNCED.name,
+                        // Always mark newly shared local files NOT backed up until Telegram confirms upload.
+                        syncStatus = SyncStatus.PENDING.name,
                         ocrText = extracted.extractedTextOrSummary,
                         aiLabels = extracted.tags,
                         exifSummary = extracted.exifSummary
                     )
 
-                    // Persist each file independently so a later failure never rolls back earlier imports.
+                    // Persist local DB record + pending upload + transfer row independently per file
+                    // BEFORE triggering network upload (survives cold start while Telegram initializes).
                     cloudFileDao.upsert(entity)
 
                     val shareIdempKey = TransferMetadataHelper.shareIntentIdempotencyKey(
@@ -324,71 +333,47 @@ class SharedMediaImportManager @Inject constructor(
                         sha256 = copyResult.sha256
                     )
 
-                    if (selectedChannelId != null) {
-                        val pending = PendingUploadEntity(
-                            uploadId = uploadId,
-                            sourceUri = Uri.fromFile(destFile).toString(),
-                            stagedFilePath = destFile.absolutePath,
-                            thumbnailPath = extracted.thumbnailPath,
-                            originalFilename = finalName,
+                    val pending = PendingUploadEntity(
+                        uploadId = uploadId,
+                        sourceUri = Uri.fromFile(destFile).toString(),
+                        stagedFilePath = destFile.absolutePath,
+                        thumbnailPath = extracted.thumbnailPath,
+                        originalFilename = finalName,
+                        mimeType = detected.mimeType,
+                        fileSize = copyResult.bytesCopied,
+                        sha256Hash = copyResult.sha256,
+                        relativePath = categoryFolder,
+                        mediaWidth = extracted.width,
+                        mediaHeight = extracted.height,
+                        durationSeconds = extracted.durationSeconds,
+                        status = SyncStatus.PENDING.name,
+                        ocrText = extracted.extractedTextOrSummary,
+                        exifSummary = extracted.exifSummary
+                    )
+                    pendingUploadDao.upsert(pending)
+                    transferRecordDao.upsert(
+                        TransferRecordEntity(
+                            transferId = transferId,
+                            fileInternalId = internalId,
+                            fileName = finalName,
                             mimeType = detected.mimeType,
-                            fileSize = copyResult.bytesCopied,
-                            sha256Hash = copyResult.sha256,
-                            relativePath = categoryFolder,
-                            mediaWidth = extracted.width,
-                            mediaHeight = extracted.height,
-                            durationSeconds = extracted.durationSeconds,
-                            status = SyncStatus.PENDING.name,
-                            ocrText = extracted.extractedTextOrSummary,
-                            exifSummary = extracted.exifSummary
+                            direction = TransferDirection.UPLOAD.name,
+                            totalBytes = copyResult.bytesCopied,
+                            transferredBytes = 0L,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.PENDING.name,
+                            errorMessage = null,
+                            createdAt = now + index,
+                            updatedAt = System.currentTimeMillis(),
+                            source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
+                            destination = categoryLabel.displayLabel,
+                            category = categoryLabel.name,
+                            sourceUri = uri.toString(),
+                            localOutputPath = destFile.absolutePath,
+                            idempotencyKey = shareIdempKey
                         )
-                        pendingUploadDao.upsert(pending)
-                        transferRecordDao.upsert(
-                            TransferRecordEntity(
-                                transferId = transferId,
-                                fileInternalId = internalId,
-                                fileName = finalName,
-                                mimeType = detected.mimeType,
-                                direction = TransferDirection.UPLOAD.name,
-                                totalBytes = copyResult.bytesCopied,
-                                transferredBytes = 0L,
-                                speedBytesPerSec = 0L,
-                                status = TransferStatus.PENDING.name,
-                                errorMessage = null,
-                                createdAt = now + index,
-                                updatedAt = System.currentTimeMillis(),
-                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
-                                destination = categoryLabel.displayLabel,
-                                category = categoryLabel.name,
-                                sourceUri = uri.toString(),
-                                localOutputPath = destFile.absolutePath,
-                                idempotencyKey = shareIdempKey
-                            )
-                        )
-                    } else {
-                        transferRecordDao.upsert(
-                            TransferRecordEntity(
-                                transferId = transferId,
-                                fileInternalId = internalId,
-                                fileName = finalName,
-                                mimeType = detected.mimeType,
-                                direction = TransferDirection.UPLOAD.name,
-                                totalBytes = copyResult.bytesCopied,
-                                transferredBytes = copyResult.bytesCopied,
-                                speedBytesPerSec = 0L,
-                                status = TransferStatus.COMPLETED.name,
-                                errorMessage = null,
-                                createdAt = now + index,
-                                updatedAt = System.currentTimeMillis(),
-                                source = TransferMetadataHelper.SOURCE_SHARE_SHEET,
-                                destination = categoryLabel.displayLabel,
-                                category = categoryLabel.name,
-                                sourceUri = uri.toString(),
-                                localOutputPath = destFile.absolutePath,
-                                idempotencyKey = shareIdempKey
-                            )
-                        )
-                    }
+                    )
+                    queuedForUpload++
 
                     createdEntities.add(entity)
                     categoryCounts[detected.category] = (categoryCounts[detected.category] ?: 0) + 1
@@ -429,6 +414,8 @@ class SharedMediaImportManager @Inject constructor(
             importedCount = imported,
             duplicateCount = duplicates,
             failedCount = failed,
+            queuedForUploadCount = queuedForUpload,
+            hasConfiguredChannel = selectedChannelId != null,
             importedFiles = createdEntities,
             categoryCounts = categoryCounts
         )

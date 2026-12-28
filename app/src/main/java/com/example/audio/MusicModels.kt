@@ -58,7 +58,12 @@ data class TrackListeningStats(
     val skipCount: Int = 0,
     val lastSkippedAtMs: Long = 0L,
     val lastPlayedAtMs: Long = 0L,
-    val timeOfDayCounts: Map<TimeOfDayBucket, Int> = emptyMap()
+    val timeOfDayCounts: Map<TimeOfDayBucket, Int> = emptyMap(),
+    val meaningfulListenCount: Int = 0,
+    val manualSelectCount: Int = 0,
+    val replayCount: Int = 0,
+    val playlistSaveCount: Int = 0,
+    val searchHitCount: Int = 0
 ) {
     val averageCompletionRate: Float
         get() = if (completionSamples <= 0) 0f
@@ -181,7 +186,10 @@ data class MusicPlaylist(
     val id: String,
     val name: String,
     val trackIds: List<String> = emptyList(),
-    val createdAtMs: Long = 0L
+    val createdAtMs: Long = 0L,
+    val moodLabel: String? = null,
+    val seedTrackId: String? = null,
+    val isAiGenerated: Boolean = false
 )
 
 @Serializable
@@ -203,7 +211,10 @@ data class PersistedMusicSession(
     val equalizerPreset: String = "Flat",
     val equalizerEnabled: Boolean = false,
     val metadataRecoveryVersion: Int = 0,
-    val playlists: List<MusicPlaylist> = emptyList()
+    val playlists: List<MusicPlaylist> = emptyList(),
+    val aiSearchTerms: List<String> = emptyList(),
+    val lastAiPlaylistId: String? = null,
+    val lastAiPlaylistMood: String? = null
 )
 
 sealed interface PreviousTrackAction {

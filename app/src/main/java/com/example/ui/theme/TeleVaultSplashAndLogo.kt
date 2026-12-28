@@ -471,15 +471,15 @@ fun TeleVaultSplashScreen(
 
     val density = LocalDensity.current
     val themeColors = TeleVaultTheme.colors
-    val splashBg = if (themeColors.isFlat) themeColors.background else TeleVaultBrandColors.Background
-    val splashCircleFill = if (themeColors.isFlat) themeColors.cardColor else TeleVaultBrandColors.Background
-    val splashTitleColor = if (themeColors.isFlat) themeColors.text else TeleVaultBrandColors.Title
-    val splashTaglineColor = if (themeColors.isFlat) themeColors.mutedText else TeleVaultBrandColors.Tagline
-    val splashBarTrack = if (themeColors.isFlat) themeColors.toggleTrackColor else TeleVaultBrandColors.BarTrack
-    val splashBarFill = if (themeColors.isFlat) themeColors.accent else TeleVaultBrandColors.BarFill
+    val splashBg = themeColors.background
+    val splashCircleFill = themeColors.cardColor
+    val splashTitleColor = themeColors.text
+    val splashTaglineColor = themeColors.mutedText
+    val splashBarTrack = themeColors.toggleTrackColor
+    val splashBarFill = themeColors.accent
     val splashShadowStyle = themeColors.shadowStyle
-    val splashShadowDark = if (themeColors.isFlat) themeColors.shadowDark else TeleVaultBrandColors.ShadowDark
-    val splashShadowLight = if (themeColors.isFlat) Color.Transparent else TeleVaultBrandColors.ShadowLight
+    val splashShadowDark = themeColors.shadowDark
+    val splashShadowLight = Color.Transparent
 
     BoxWithConstraints(
         contentAlignment = Alignment.Center,
@@ -745,26 +745,12 @@ fun TeleVaultSplashScreen(
 
             Spacer(modifier = Modifier.height(32.dp * refScale))
 
-            // 4. 140x6 loading bar adapting smoothly to Light Neumorphic and flat themes (0.8-3.4s)
+            // 4. 140x6 loading bar adapting smoothly to active flat theme (0.8-3.4s)
             Box(
                 modifier = Modifier
                     .size(width = barWidth, height = barHeight)
                     .clip(CircleShape)
                     .background(splashBarTrack)
-                    .then(
-                        if (!themeColors.isFlat) {
-                            Modifier.neuPressed(
-                                shape = CircleShape,
-                                fillColor = TeleVaultBrandColors.Background,
-                                shadowOffset = 1.5.dp * refScale,
-                                blurRadius = 3.dp * refScale,
-                                lightShadowColor = TeleVaultBrandColors.ShadowLight,
-                                darkShadowColor = TeleVaultBrandColors.ShadowDark
-                            )
-                        } else {
-                            Modifier
-                        }
-                    )
                     .testTag("televault_splash_progress")
             ) {
                 if (barProgress > 0f) {

@@ -63,21 +63,6 @@ data class NeumorphColors(
     val mutedSurface: Color = if (isFlat) surface else bg
 )
 
-val LightNeumorphColors = NeumorphColors(
-    bg = NeumorphicColors.LightBackground,
-    surface = NeumorphicColors.LightSurface,
-    text = NeumorphicColors.LightText,
-    muted = NeumorphicColors.LightMutedText,
-    shadowLight = NeumorphicColors.LightShadowLight,
-    shadowDark = NeumorphicColors.LightShadowDark,
-    accent = NeumorphicColors.LightAccent,
-    button = NeumorphicColors.LightAccent,
-    buttonText = NeumorphicColors.LightOnAccent,
-    error = Color(0xFFC93B3B),
-    isFlat = false,
-    shadowStyle = SurfaceShadowStyle.NEUMORPHIC
-)
-
 val SoftLightNeumorphColors = NeumorphColors(
     bg = NeumorphicColors.SoftLightBackground,
     surface = NeumorphicColors.SoftLightCard,
@@ -126,22 +111,21 @@ val PureBlackNeumorphColors = NeumorphColors(
     mutedSurface = NeumorphicColors.PureBlackMutedSurface
 )
 
-val LocalNeumorphColors = staticCompositionLocalOf { LightNeumorphColors }
+val LocalNeumorphColors = staticCompositionLocalOf { PureBlackNeumorphColors }
 
 @Composable
 fun TeleVaultNeumorphTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkTheme) MidnightDimNeumorphColors else LightNeumorphColors
+    val palette = if (darkTheme) PureBlackNeumorphColors else SoftLightNeumorphColors
     CompositionLocalProvider(LocalNeumorphColors provides palette, content = content)
 }
 
 /**
  * Raised container surface:
- * - Light Neumorphic: dual soft neumorphic shadow (unchanged).
  * - Soft Light / Midnight Dim: flat clean card with single soft/subtle bottom drop shadow.
- * - Pure Black: flat clean card with zero shadow.
+ * - Black (Pure Black): flat clean card with zero shadow.
  */
 fun Modifier.neumorphRaised(
     cornerRadius: Dp = 20.dp,
@@ -221,8 +205,7 @@ fun Modifier.neumorphRaised(
 
 /**
  * Inset surface:
- * - Light Neumorphic: clipped inner dual shadows (unchanged).
- * - Flat themes (Soft Light / Midnight Dim / Pure Black): clean flat muted surface fill.
+ * - Flat themes (Black / Midnight Dim / Soft Light): clean flat muted surface fill.
  */
 fun Modifier.neumorphInset(
     cornerRadius: Dp = 20.dp,

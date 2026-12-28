@@ -111,15 +111,15 @@ object TransfersPalette {
     val DarkTrack = Color(0xFF2B303C)
     val DarkPausedProgress = Color(0xFF6B7382)
 
-    // Light Neumorphic theme (kept unchanged)
-    val LightBackground = Color(0xFFE6EAF2)
-    val LightText = Color(0xFF14213D)
-    val LightSecondary = Color(0xFF475571)
-    val LightAccent = Color(0xFF1D5EAA)
+    // Soft Light flat theme
+    val LightBackground = Color(0xFFEEF1F6)
+    val LightText = Color(0xFF1A1C20)
+    val LightSecondary = Color(0xFF44474F)
+    val LightAccent = Color(0xFF4E95E7)
     val LightError = Color(0xFFB3261E)
-    val LightShadowDark = Color(0xFFC3CCD9)
-    val LightShadowLight = Color(0xFFFFFFFF)
-    val LightTrack = Color(0xFFD5DCE6)
+    val LightShadowDark = Color(0x1C1A1C20)
+    val LightShadowLight = Color.Transparent
+    val LightTrack = Color(0xFFE3E7EE)
     val LightPausedProgress = Color(0xFF7D8798)
 }
 

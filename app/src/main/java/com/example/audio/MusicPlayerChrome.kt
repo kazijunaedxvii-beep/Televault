@@ -620,7 +620,7 @@ fun MusicSmallRaisedIconButton(
 }
 
 /**
- * Side navigation drawer adapting smoothly to Light Neumorphic and flat themes:
+ * Side navigation drawer adapting smoothly to Black, Midnight Dim, and Soft Light themes:
  * Top: circular cover art + current song title & artist.
  * Items: Library (inset pill when selected), Folders, Playing queue, Equalizer, Scan media, Settings, About, Donate.
  * No TeleVault+ upgrade banner, no premium or locked features.

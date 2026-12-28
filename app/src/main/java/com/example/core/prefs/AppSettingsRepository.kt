@@ -34,7 +34,7 @@ data class AppSettings(
     val selectedMediaBucketIds: Set<String> = emptySet(),
     val lastBackupTimestamp: Long = 0L,
     val backupExcludePatterns: String = "",
-    val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    val themePreference: ThemePreference = ThemePreference.PURE_BLACK,
     val dynamicColor: Boolean = false,
     val lastSyncTimestamp: Long = 0L,
     val lastSyncedMessageId: Long = 0L,
@@ -200,8 +200,13 @@ class AppSettingsRepository @Inject constructor(
     suspend fun migrateLegacyThemeIfNeeded() {
         context.dataStore.edit { prefs ->
             val raw = prefs[Keys.THEME_PREFERENCE]
-            if (ThemePreference.isLegacyDarkValue(raw)) {
-                prefs[Keys.THEME_PREFERENCE] = ThemePreference.MIDNIGHT_DIM.name
+            when {
+                ThemePreference.isLegacyDarkValue(raw) -> {
+                    prefs[Keys.THEME_PREFERENCE] = ThemePreference.MIDNIGHT_DIM.name
+                }
+                ThemePreference.isLegacyLightOrSystemValue(raw) -> {
+                    prefs[Keys.THEME_PREFERENCE] = ThemePreference.PURE_BLACK.name
+                }
             }
         }
     }

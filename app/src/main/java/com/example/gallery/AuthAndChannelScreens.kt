@@ -830,7 +830,7 @@ fun BeginnerSetupGuideDialog(onDismiss: () -> Unit) {
 @Preview(showBackground = true, backgroundColor = 0xFFE6EBF2)
 @Composable
 fun TelegramAuthScreenLightPreview() {
-    TeleVaultTheme(themePreference = ThemePreference.LIGHT) {
+    TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
         TelegramAuthScreen(
             authState = TelegramAuthState.WaitPhoneNumber(),
             isBusy = false,
