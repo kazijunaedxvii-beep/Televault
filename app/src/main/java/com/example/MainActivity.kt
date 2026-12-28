@@ -1589,6 +1589,23 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val musicRoute = entry.toRoute<MusicPlayerRoute>()
                                 val playbackState by viewModel.audioPlaybackState.collectAsStateWithLifecycle()
                                 val allFiles: List<CloudFileEntity> by viewModel.allFiles.collectAsStateWithLifecycle()
+                                val transferRecords by viewModel.transferRecords.collectAsStateWithLifecycle()
+                                val activeDownloadProgress: Float? = remember(playbackState.activeMusicTrack?.id, transferRecords) {
+                                    val activeId = playbackState.activeMusicTrack?.id ?: return@remember null
+                                    val rec = transferRecords.firstOrNull { r ->
+                                        r.fileInternalId == activeId &&
+                                            r.direction == com.example.database.TransferDirection.DOWNLOAD.name &&
+                                            (r.status == com.example.database.TransferStatus.PENDING.name ||
+                                                r.status == com.example.database.TransferStatus.INITIALIZING.name ||
+                                                r.status == com.example.database.TransferStatus.ACTIVE.name ||
+                                                r.status == com.example.database.TransferStatus.RETRYING.name)
+                                    } ?: return@remember null
+                                    if (rec.totalBytes > 0L) {
+                                        (rec.transferredBytes.toFloat() / rec.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                }
                                 val musicFiles: List<CloudFileEntity> = remember(allFiles) {
                                     CloudFileClassifier.partitionOthersSection(allFiles).musicFiles
                                 }
@@ -1642,7 +1659,16 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onDownloadTrack = { id -> viewModel.downloadMusicTracks(listOf(id)) },
                                     onDownloadTracks = viewModel::downloadMusicTracks,
                                     onDeleteTracks = viewModel::deleteMusicTracksBulk,
-                                    onRescanMetadata = viewModel::scanMusicMedia
+                                    onRescanMetadata = viewModel::scanMusicMedia,
+                                    onPlayNext = viewModel::playMusicTrackNext,
+                                    onAddToQueue = viewModel::addMusicTrackToQueue,
+                                    onSetFavoritesOnly = viewModel::setMusicFavoritesOnlyFilter,
+                                    themePreference = settings.themePreference,
+                                    activeDownloadProgress = activeDownloadProgress,
+                                    onMoveUpcoming = viewModel::moveUpcomingMusicTrack,
+                                    onRemoveUpcoming = viewModel::removeUpcomingMusicTrack,
+                                    onClearUpcoming = viewModel::clearUpcomingMusicQueue,
+                                    onUndoClearUpcoming = viewModel::undoClearUpcomingMusicQueue
                                 )
                             }
 

@@ -55,6 +55,7 @@ fragment = "1.5.7"
 haze = "1.1.1"
 mlkitFaceDetection = "16.1.7"
 litert = "1.1.1"
+paletteKtx = "1.0.0"
 
 
 [libraries]
@@ -134,6 +135,7 @@ androidx-documentfile = { group = "androidx.documentfile", name = "documentfile"
 haze = { group = "dev.chrisbanes.haze", name = "haze", version.ref = "haze" }
 mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
 
 
 [plugins]

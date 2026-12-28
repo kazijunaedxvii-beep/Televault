@@ -1849,6 +1849,34 @@ class VaultViewModel @Inject constructor(
         audioPlaybackController.toggleFavoritesOnlyFilter()
     }
 
+    fun setMusicFavoritesOnlyFilter(enabled: Boolean) {
+        audioPlaybackController.setFavoritesOnlyFilter(enabled)
+    }
+
+    fun playMusicTrackNext(trackId: String) {
+        audioPlaybackController.playTrackNext(trackId)
+    }
+
+    fun addMusicTrackToQueue(trackId: String) {
+        audioPlaybackController.addTrackToQueue(trackId)
+    }
+
+    fun moveUpcomingMusicTrack(trackId: String, targetTrackId: String) {
+        audioPlaybackController.moveUpcomingTrack(trackId, targetTrackId)
+    }
+
+    fun removeUpcomingMusicTrack(trackId: String) {
+        audioPlaybackController.removeUpcomingTrack(trackId)
+    }
+
+    fun clearUpcomingMusicQueue() {
+        audioPlaybackController.clearUpcomingQueue()
+    }
+
+    fun undoClearUpcomingMusicQueue() {
+        audioPlaybackController.undoClearUpcomingQueue()
+    }
+
     fun createMusicPlaylist(name: String) {
         audioPlaybackController.createPlaylist(name)
     }

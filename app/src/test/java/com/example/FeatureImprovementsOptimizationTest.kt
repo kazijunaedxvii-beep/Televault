@@ -235,8 +235,8 @@ class FeatureImprovementsOptimizationTest {
 
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithText("Midnight Horizon").fetchSemanticsNodes().isNotEmpty())
-        composeRule.onNodeWithText("Solar Drift • Starlight Echoes").assertIsDisplayed()
-        assertTrue(composeRule.onAllNodesWithText("3:34", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Solar Drift", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("MP3 · 3:34", substring = true).fetchSemanticsNodes().isNotEmpty())
 
         // Tapping the track row plays it directly and opens Now Playing with zero intermediate menus
         composeRule.onNodeWithTag("library_song_card_track_101").performClick()

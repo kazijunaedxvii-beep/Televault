@@ -87,11 +87,21 @@ data class AudioPlaybackState(
     val aiOnlineModeEnabled: Boolean = false,
     val recentAiPickIds: List<String> = emptyList(),
     val equalizerState: EqualizerState = EqualizerState(),
-    val playlists: List<MusicPlaylist> = emptyList()
+    val playlists: List<MusicPlaylist> = emptyList(),
+    val isScanningLibrary: Boolean = false,
+    val clearedUpcomingIds: Set<String> = emptySet(),
+    val canUndoClearUpcoming: Boolean = false
 ) {
     val hasActiveTrack: Boolean get() = activeMusicTrack != null || activeTrack != null
-    val canSkipNext: Boolean get() = musicQueue.size > 1 && activeIndex in musicQueue.indices
-    val canSkipPrevious: Boolean get() = musicQueue.isNotEmpty() && activeIndex in musicQueue.indices
+    val effectiveQueue: List<MusicTrack>
+        get() = if (clearedUpcomingIds.isEmpty()) {
+            musicQueue
+        } else {
+            val activeId = activeMusicTrack?.id
+            musicQueue.filter { it.id == activeId || it.id !in clearedUpcomingIds }
+        }
+    val canSkipNext: Boolean get() = effectiveQueue.size > 1 && activeIndex in musicQueue.indices
+    val canSkipPrevious: Boolean get() = effectiveQueue.isNotEmpty() && activeIndex in musicQueue.indices
 }
 
 @Singleton
@@ -136,6 +146,7 @@ class AudioPlaybackController @Inject constructor(
     private var metadataRecoveryStarted = false
     private var shuffleOrder: List<Int> = emptyList()
     private var lastPersistedPositionTickMs: Long = 0L
+    private var clearedUpcomingSnapshot: Pair<List<String>, Set<String>>? = null
 
     @Volatile
     private var desiredPlayWhenReady: Boolean = false
@@ -216,6 +227,25 @@ class AudioPlaybackController @Inject constructor(
             }
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) return
+            val cur = _state.value
+            if (cur.isLoadingFile) return
+            val activeId = cur.activeMusicTrack?.id ?: return
+            if (mediaItem == null || mediaItem.mediaId != activeId) {
+                if (cur.repeatMode == RepeatMode.ONE) {
+                    playMusicTrack(
+                        trackId = activeId,
+                        initialSeekMs = 0L,
+                        fromNaturalCompletion = true,
+                        explicitSkip = false
+                    )
+                } else {
+                    handleTrackCompleted()
+                }
+            }
+        }
+
         @OptIn(UnstableApi::class)
         override fun onPlayerError(error: PlaybackException) {
             val activeTrack = _state.value.activeMusicTrack
@@ -291,7 +321,7 @@ class AudioPlaybackController @Inject constructor(
     init {
         transportBridge.onSkipNext = { seekToNext() }
         transportBridge.onSkipPrevious = { seekToPrevious() }
-        transportBridge.canSkipQueue = { _state.value.musicQueue.size > 1 }
+        transportBridge.canSkipQueue = { _state.value.effectiveQueue.size > 1 }
         transportBridge.onAudioSessionIdChanged = { sessionId ->
             scope.launch {
                 equalizerController.attachToSession(
@@ -1011,6 +1041,10 @@ class AudioPlaybackController @Inject constructor(
                         }
                         val shouldStartPlaying = desiredPlayWhenReady
                         mediaController.setMediaItem(mediaItem, initialSeekMs.coerceAtLeast(0L))
+                        syncMedia3SurroundingItems(
+                            mediaController = mediaController,
+                            activeTrackId = track.id
+                        )
                         mediaController.playWhenReady = shouldStartPlaying
                         mediaController.prepare()
                         if (shouldStartPlaying) {
@@ -1401,17 +1435,19 @@ class AudioPlaybackController @Inject constructor(
 
     fun seekToNext() {
         val cur = _state.value
-        if (cur.musicQueue.isEmpty()) return
+        val activeList = cur.effectiveQueue
+        if (activeList.isEmpty()) return
+        val activeIdx = cur.activeMusicTrack?.id?.let { id -> activeList.indexOfFirst { it.id == id } } ?: 0
         val nextIdx = MusicQueueEngine.computeNextIndex(
-            currentIndex = cur.activeIndex,
-            queueSize = cur.musicQueue.size,
-            shuffleEnabled = cur.shuffleEnabled,
+            currentIndex = activeIdx.coerceAtLeast(0),
+            queueSize = activeList.size,
+            shuffleEnabled = cur.shuffleEnabled && cur.clearedUpcomingIds.isEmpty(),
             repeatMode = cur.repeatMode,
             fromTrackCompletion = false,
             shuffleOrder = shuffleOrder
         ) ?: return
         playMusicTrack(
-            trackId = cur.musicQueue[nextIdx].id,
+            trackId = activeList[nextIdx].id,
             initialSeekMs = 0L,
             fromNaturalCompletion = false,
             explicitSkip = true
@@ -1420,14 +1456,16 @@ class AudioPlaybackController @Inject constructor(
 
     fun seekToPrevious() {
         val cur = _state.value
-        if (cur.musicQueue.isEmpty()) return
+        val activeList = cur.effectiveQueue
+        if (activeList.isEmpty()) return
+        val activeIdx = cur.activeMusicTrack?.id?.let { id -> activeList.indexOfFirst { it.id == id } } ?: 0
         val livePos = controller?.takeIf { it.mediaItemCount > 0 }?.currentPosition ?: cur.positionMs
         when (
             val action = MusicQueueEngine.computePreviousAction(
                 currentPositionMs = livePos,
-                currentIndex = cur.activeIndex,
-                queueSize = cur.musicQueue.size,
-                shuffleEnabled = cur.shuffleEnabled,
+                currentIndex = activeIdx.coerceAtLeast(0),
+                queueSize = activeList.size,
+                shuffleEnabled = cur.shuffleEnabled && cur.clearedUpcomingIds.isEmpty(),
                 repeatMode = cur.repeatMode,
                 shuffleOrder = shuffleOrder
             )
@@ -1437,7 +1475,7 @@ class AudioPlaybackController @Inject constructor(
                 seekTo(0L)
             }
             is PreviousTrackAction.JumpToIndex -> {
-                playMusicTrack(cur.musicQueue[action.index].id, initialSeekMs = 0L)
+                playMusicTrack(activeList[action.index].id, initialSeekMs = 0L)
             }
         }
     }
@@ -1445,11 +1483,13 @@ class AudioPlaybackController @Inject constructor(
     private fun handleTrackCompleted() {
         val cur = _state.value
         val ctrl = controller
-        if (cur.musicQueue.isEmpty()) return
+        val activeList = cur.effectiveQueue
+        if (activeList.isEmpty()) return
+        val activeIdx = cur.activeMusicTrack?.id?.let { id -> activeList.indexOfFirst { it.id == id } } ?: 0
         val nextIdx = MusicQueueEngine.computeNextIndex(
-            currentIndex = cur.activeIndex,
-            queueSize = cur.musicQueue.size,
-            shuffleEnabled = cur.shuffleEnabled,
+            currentIndex = activeIdx.coerceAtLeast(0),
+            queueSize = activeList.size,
+            shuffleEnabled = cur.shuffleEnabled && cur.clearedUpcomingIds.isEmpty(),
             repeatMode = cur.repeatMode,
             fromTrackCompletion = true,
             shuffleOrder = shuffleOrder
@@ -1469,7 +1509,9 @@ class AudioPlaybackController @Inject constructor(
             ctrl?.pause()
             _state.update { it.copy(isPlaying = false, positionMs = 0L) }
             persistLastPositionAsync(cur.activeMusicTrack?.id, 0L)
-        } else if (cur.repeatMode == RepeatMode.ONE && nextIdx == cur.activeIndex && ctrl != null) {
+        } else if (cur.repeatMode == RepeatMode.ONE && nextIdx == activeIdx && ctrl != null &&
+            ctrl.currentMediaItem?.mediaId == cur.activeMusicTrack?.id
+        ) {
             cur.activeMusicTrack?.let { finished ->
                 recordTrackListenOutcomeInternal(
                     track = finished,
@@ -1484,7 +1526,7 @@ class AudioPlaybackController @Inject constructor(
             ctrl.play()
         } else {
             playMusicTrack(
-                trackId = cur.musicQueue[nextIdx].id,
+                trackId = activeList[nextIdx].id,
                 initialSeekMs = 0L,
                 fromNaturalCompletion = true,
                 explicitSkip = false
@@ -1571,13 +1613,18 @@ class AudioPlaybackController @Inject constructor(
     fun setQueueAndPlay(orderedTrackIds: List<String>, startTrackId: String) {
         val requestGeneration = ++playRequestGeneration
         scope.launch {
+            clearedUpcomingSnapshot = null
+            _state.update { it.copy(clearedUpcomingIds = emptySet(), canUndoClearUpcoming = false) }
             if (orderedTrackIds.isNotEmpty()) {
                 val distinctOrder = orderedTrackIds.distinct()
+                val newOrder = distinctOrder + latestSession.queueOrder.filterNot { it in distinctOrder }
+                latestSession = latestSession.copy(queueOrder = newOrder)
+                shuffleOrder = emptyList()
+                rebuildLibraryAndState(applyColdStartRestore = false)
                 preferencesStore.updateSession { s ->
                     val remaining = s.queueOrder.filterNot { it in distinctOrder }
                     s.copy(queueOrder = distinctOrder + remaining)
                 }
-                rebuildLibraryAndState(applyColdStartRestore = false)
             }
             if (playRequestGeneration != requestGeneration) return@launch
             playMusicTrack(startTrackId, initialSeekMs = 0L)
@@ -1591,11 +1638,282 @@ class AudioPlaybackController @Inject constructor(
         }
     }
 
-    fun toggleFavoritesOnlyFilter() {
-        val next = !_state.value.favoritesOnlyFilter
-        _state.update { it.copy(favoritesOnlyFilter = next) }
+    fun setFavoritesOnlyFilter(enabled: Boolean) {
+        _state.update { it.copy(favoritesOnlyFilter = enabled) }
         scope.launch {
-            preferencesStore.updateSession { it.copy(favoritesOnlyFilter = next) }
+            preferencesStore.updateSession { it.copy(favoritesOnlyFilter = enabled) }
+        }
+    }
+
+    fun toggleFavoritesOnlyFilter() {
+        setFavoritesOnlyFilter(!_state.value.favoritesOnlyFilter)
+    }
+
+    private fun buildMedia3QueueItem(track: MusicTrack): MediaItem? {
+        val cloud = track.cloudFile
+        val cloudFileId = cloud?.telegramFileId
+        val uri = when {
+            !track.offlineFilePath.isNullOrBlank() -> Uri.fromFile(File(track.offlineFilePath))
+            !track.contentUriString.isNullOrBlank() -> Uri.parse(track.contentUriString)
+            cloud != null && cloudFileId != null && !cloud.isClientEncrypted ->
+                TdLibVideoDataSource.buildCloudStreamUri(
+                    fileId = cloudFileId,
+                    internalId = cloud.internalId,
+                    fileSize = cloud.fileSize
+                )
+            else -> return null
+        }
+        val meta = MediaMetadata.Builder()
+            .setTitle(track.displayTitle)
+            .setArtist(track.displayArtist)
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(uri)
+            .setMediaMetadata(meta)
+            .build()
+    }
+
+    /**
+     * Keeps a bounded window of the real Media3 player playlist mirrored with the active queue
+     * around the currently loaded item without interrupting playback or exceeding Binder limits.
+     */
+    private fun syncMedia3SurroundingItems(
+        mediaController: MediaController,
+        activeTrackId: String
+    ) {
+        val activeList = _state.value.effectiveQueue
+        if (activeList.size <= 1) return
+        val activeIdx = activeList.indexOfFirst { it.id == activeTrackId }
+        if (activeIdx < 0) return
+        runCatching {
+            val beforeStart = (activeIdx - MAX_MEDIA3_WINDOW_BEFORE).coerceAtLeast(0)
+            val afterEnd = (activeIdx + 1 + MAX_MEDIA3_WINDOW_AFTER).coerceAtMost(activeList.size)
+            val before = if (beforeStart < activeIdx) {
+                activeList.subList(beforeStart, activeIdx).mapNotNull(::buildMedia3QueueItem)
+            } else {
+                emptyList()
+            }
+            val after = if (activeIdx + 1 < afterEnd) {
+                activeList.subList(activeIdx + 1, afterEnd).mapNotNull(::buildMedia3QueueItem)
+            } else {
+                emptyList()
+            }
+            if (before.isNotEmpty()) {
+                mediaController.addMediaItems(0, before)
+            }
+            if (after.isNotEmpty()) {
+                mediaController.addMediaItems(after)
+            }
+        }
+    }
+
+    private fun findMediaItemIndex(ctrl: MediaController, trackId: String): Int {
+        for (i in 0 until ctrl.mediaItemCount) {
+            if (ctrl.getMediaItemAt(i).mediaId == trackId) return i
+        }
+        return -1
+    }
+
+    fun playTrackNext(trackId: String) {
+        scope.launch {
+            val current = _state.value
+            val track = current.musicQueue.firstOrNull { it.id == trackId } ?: return@launch
+            val activeId = current.activeMusicTrack?.id
+            if (activeId == trackId) {
+                _state.update { it.copy(statusBanner = "\"${track.displayTitle}\" is already playing") }
+                return@launch
+            }
+            val currentIds = current.musicQueue.map { it.id }.toMutableList()
+            val existingIdx = currentIds.indexOf(trackId)
+            if (existingIdx >= 0) currentIds.removeAt(existingIdx)
+            val activeIdx = if (activeId != null) currentIds.indexOf(activeId) else -1
+            val insertIdx = if (activeIdx >= 0) (activeIdx + 1).coerceAtMost(currentIds.size) else 0
+            currentIds.add(insertIdx, trackId)
+
+            controller?.let { ctrl ->
+                runCatching {
+                    val existingMediaIdx = findMediaItemIndex(ctrl, trackId)
+                    val targetMediaIdx = if (activeId != null) {
+                        (findMediaItemIndex(ctrl, activeId) + 1).coerceIn(0, ctrl.mediaItemCount)
+                    } else {
+                        0
+                    }
+                    if (existingMediaIdx >= 0) {
+                        val dest = if (existingMediaIdx < targetMediaIdx) {
+                            (targetMediaIdx - 1).coerceAtLeast(0)
+                        } else {
+                            targetMediaIdx.coerceAtMost(ctrl.mediaItemCount - 1)
+                        }
+                        ctrl.moveMediaItem(existingMediaIdx, dest)
+                    } else {
+                        buildMedia3QueueItem(track)?.let { item ->
+                            ctrl.addMediaItem(targetMediaIdx, item)
+                        }
+                    }
+                }
+            }
+
+            _state.update { it.copy(clearedUpcomingIds = it.clearedUpcomingIds - trackId) }
+            latestSession = latestSession.copy(queueOrder = currentIds)
+            shuffleOrder = emptyList()
+            rebuildLibraryAndState(applyColdStartRestore = false)
+            _state.update { it.copy(statusBanner = "Playing \"${track.displayTitle}\" next") }
+            preferencesStore.updateSession { s -> s.copy(queueOrder = currentIds) }
+        }
+    }
+
+    fun addTrackToQueue(trackId: String) {
+        scope.launch {
+            val current = _state.value
+            val track = current.musicQueue.firstOrNull { it.id == trackId } ?: return@launch
+            val currentIds = current.musicQueue.map { it.id }.toMutableList()
+            val existingIdx = currentIds.indexOf(trackId)
+            if (existingIdx >= 0) currentIds.removeAt(existingIdx)
+            currentIds.add(trackId)
+
+            controller?.let { ctrl ->
+                runCatching {
+                    val existingMediaIdx = findMediaItemIndex(ctrl, trackId)
+                    if (existingMediaIdx >= 0 && ctrl.mediaItemCount > 1) {
+                        ctrl.moveMediaItem(existingMediaIdx, ctrl.mediaItemCount - 1)
+                    } else if (existingMediaIdx < 0) {
+                        buildMedia3QueueItem(track)?.let { item ->
+                            ctrl.addMediaItem(item)
+                        }
+                    }
+                }
+            }
+
+            _state.update { it.copy(clearedUpcomingIds = it.clearedUpcomingIds - trackId) }
+            latestSession = latestSession.copy(queueOrder = currentIds)
+            shuffleOrder = emptyList()
+            rebuildLibraryAndState(applyColdStartRestore = false)
+            _state.update { it.copy(statusBanner = "Added \"${track.displayTitle}\" to queue") }
+            preferencesStore.updateSession { s -> s.copy(queueOrder = currentIds) }
+        }
+    }
+
+    /**
+     * Reorders an upcoming track in the real Media3 player playlist (`moveMediaItem`)
+     * and persists the new queue order so it survives app restart.
+     */
+    fun moveUpcomingTrack(trackId: String, targetTrackId: String) {
+        if (trackId == targetTrackId) return
+        scope.launch {
+            val current = _state.value
+            val currentIds = current.musicQueue.map { it.id }.toMutableList()
+            val fromIdx = currentIds.indexOf(trackId)
+            val toIdx = currentIds.indexOf(targetTrackId)
+            if (fromIdx < 0 || toIdx < 0) return@launch
+            val activeId = current.activeMusicTrack?.id
+            if (trackId == activeId || targetTrackId == activeId) return@launch
+
+            val moved = currentIds.removeAt(fromIdx)
+            currentIds.add(toIdx, moved)
+
+            controller?.let { ctrl ->
+                runCatching {
+                    val fromMedia = findMediaItemIndex(ctrl, trackId)
+                    val toMedia = findMediaItemIndex(ctrl, targetTrackId)
+                    if (fromMedia >= 0 && toMedia >= 0 && fromMedia != toMedia) {
+                        ctrl.moveMediaItem(fromMedia, toMedia)
+                    }
+                }
+            }
+
+            latestSession = latestSession.copy(queueOrder = currentIds)
+            shuffleOrder = emptyList()
+            rebuildLibraryAndState(applyColdStartRestore = false)
+            preferencesStore.updateSession { s -> s.copy(queueOrder = currentIds) }
+        }
+    }
+
+    /**
+     * Removes an upcoming track from the real Media3 player playlist (`removeMediaItems`)
+     * without deleting the user's cloud or device file.
+     */
+    fun removeUpcomingTrack(trackId: String) {
+        scope.launch {
+            val current = _state.value
+            val activeId = current.activeMusicTrack?.id
+            if (trackId == activeId) return@launch
+
+            controller?.let { ctrl ->
+                runCatching {
+                    val mediaIdx = findMediaItemIndex(ctrl, trackId)
+                    if (mediaIdx >= 0) {
+                        ctrl.removeMediaItems(mediaIdx, mediaIdx + 1)
+                    }
+                }
+            }
+
+            _state.update { it.copy(clearedUpcomingIds = it.clearedUpcomingIds + trackId) }
+        }
+    }
+
+    /**
+     * Clears upcoming items only from the real Media3 player playlist (`removeMediaItems`),
+     * preserving the currently playing song and earlier items, and saving a snapshot for one-tap Undo.
+     */
+    fun clearUpcomingQueue() {
+        scope.launch {
+            val current = _state.value
+            val activeId = current.activeMusicTrack?.id ?: return@launch
+            val activeList = current.effectiveQueue
+            val activeIdx = activeList.indexOfFirst { it.id == activeId }
+            val upcoming = if (activeIdx >= 0 && activeIdx + 1 < activeList.size) {
+                activeList.subList(activeIdx + 1, activeList.size)
+            } else {
+                emptyList()
+            }
+            if (upcoming.isEmpty()) return@launch
+
+            val upcomingIds = upcoming.map { it.id }
+            clearedUpcomingSnapshot = upcomingIds to current.clearedUpcomingIds
+
+            controller?.let { ctrl ->
+                runCatching {
+                    val activeMediaIdx = findMediaItemIndex(ctrl, activeId)
+                    if (activeMediaIdx >= 0 && ctrl.mediaItemCount > activeMediaIdx + 1) {
+                        ctrl.removeMediaItems(activeMediaIdx + 1, ctrl.mediaItemCount)
+                    }
+                }
+            }
+
+            _state.update {
+                it.copy(
+                    clearedUpcomingIds = it.clearedUpcomingIds + upcomingIds,
+                    canUndoClearUpcoming = true,
+                    statusBanner = "Cleared ${upcomingIds.size} upcoming song${if (upcomingIds.size == 1) "" else "s"}"
+                )
+            }
+        }
+    }
+
+    fun undoClearUpcomingQueue() {
+        val snapshot = clearedUpcomingSnapshot ?: return
+        val (restoredIds, prevClearedIds) = snapshot
+        clearedUpcomingSnapshot = null
+        scope.launch {
+            val current = _state.value
+            val byId = current.musicQueue.associateBy { it.id }
+            val restoredTracks = restoredIds.mapNotNull { byId[it] }
+            controller?.let { ctrl ->
+                runCatching {
+                    val items = restoredTracks.take(MAX_MEDIA3_WINDOW_AFTER).mapNotNull(::buildMedia3QueueItem)
+                    if (items.isNotEmpty()) {
+                        ctrl.addMediaItems(items)
+                    }
+                }
+            }
+            _state.update {
+                it.copy(
+                    clearedUpcomingIds = prevClearedIds,
+                    canUndoClearUpcoming = false,
+                    statusBanner = "Restored ${restoredTracks.size} upcoming song${if (restoredTracks.size == 1) "" else "s"}"
+                )
+            }
         }
     }
 
@@ -1685,12 +2003,17 @@ class AudioPlaybackController @Inject constructor(
 
     fun scanMediaLibrary() {
         val currentCloud = latestCloudTracks
-        _state.update { it.copy(statusBanner = "Scanning music library...") }
+        _state.update { it.copy(isScanningLibrary = true, statusBanner = "Scanning music library...") }
         prefetchMetadataForTracks(currentCloud, forceRefresh = true)
         scope.launch {
             delay(450L)
             val count = _state.value.musicQueue.size
-            _state.update { it.copy(statusBanner = "Found $count song${if (count == 1) "" else "s"}") }
+            _state.update {
+                it.copy(
+                    isScanningLibrary = false,
+                    statusBanner = "Found $count song${if (count == 1) "" else "s"}"
+                )
+            }
         }
     }
 
@@ -2312,16 +2635,18 @@ class AudioPlaybackController @Inject constructor(
     private fun scheduleNextTrackPrebuffer() {
         val current = _state.value
         val activeId = current.activeMusicTrack?.id ?: return
-        if (!current.isPlaying || current.isBuffering || current.musicQueue.size < 2) return
+        val activeList = current.effectiveQueue
+        if (!current.isPlaying || current.isBuffering || activeList.size < 2) return
+        val activeIdx = activeList.indexOfFirst { it.id == activeId }.takeIf { it >= 0 } ?: return
         val nextIdx = MusicQueueEngine.computeNextIndex(
-            currentIndex = current.activeIndex,
-            queueSize = current.musicQueue.size,
-            shuffleEnabled = current.shuffleEnabled,
+            currentIndex = activeIdx,
+            queueSize = activeList.size,
+            shuffleEnabled = current.shuffleEnabled && current.clearedUpcomingIds.isEmpty(),
             repeatMode = current.repeatMode,
             fromTrackCompletion = false,
             shuffleOrder = shuffleOrder
         ) ?: return
-        val nextCloud = current.musicQueue.getOrNull(nextIdx)?.cloudFile ?: return
+        val nextCloud = activeList.getOrNull(nextIdx)?.cloudFile ?: return
         if (nextCloud.internalId == activeId || nextCloud.isOfflinePinned || nextCloud.isClientEncrypted) return
 
         nextTrackPrebufferJob?.cancel()
@@ -2359,6 +2684,8 @@ class AudioPlaybackController @Inject constructor(
         private const val TAG = "AudioPlaybackCtrl"
         private const val NEXT_TRACK_PREBUFFER_DELAY_MS = 2_500L
         private const val NEXT_TRACK_PREBUFFER_BYTES = 512L * 1024L
+        private const val MAX_MEDIA3_WINDOW_BEFORE = 10
+        private const val MAX_MEDIA3_WINDOW_AFTER = 25
     }
 }
 

@@ -37,10 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.ui.theme.LocalAnimationsEnabled
-import com.example.ui.theme.NeuDialog
-import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.TeleVaultMotion
-import com.example.ui.theme.TeleVaultTheme
+import com.example.ui.theme.ThemePreference
 
 /**
  * Restored previous Music Player host:
@@ -80,10 +78,19 @@ fun RestoredMusicPlayerScreen(
     onDownloadTrack: (String) -> Unit = {},
     onDownloadTracks: (List<String>) -> Unit = {},
     onDeleteTracks: (List<String>) -> Unit = {},
-    onRescanMetadata: () -> Unit = {}
+    onRescanMetadata: () -> Unit = {},
+    onPlayNext: (String) -> Unit = {},
+    onAddToQueue: (String) -> Unit = {},
+    onSetFavoritesOnly: ((Boolean) -> Unit)? = null,
+    themePreference: ThemePreference? = null,
+    activeDownloadProgress: Float? = null,
+    onOpenQueue: (() -> Unit)? = null,
+    onMoveUpcoming: (trackId: String, targetTrackId: String) -> Unit = { _, _ -> },
+    onRemoveUpcoming: (String) -> Unit = {},
+    onClearUpcoming: () -> Unit = {},
+    onUndoClearUpcoming: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val colors = TeleVaultTheme.colors
     var askedNotificationOnce by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -116,6 +123,7 @@ fun RestoredMusicPlayerScreen(
         }
     }
     var showEqualizer by rememberSaveable { mutableStateOf(false) }
+    var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var detailsTrack by remember { mutableStateOf<MusicTrack?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<MusicTrack?>(null) }
 
@@ -123,51 +131,57 @@ fun RestoredMusicPlayerScreen(
     val activeTrack = playbackState.activeMusicTrack
     val liveMetaMap = playbackState.trackMetadataMap
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background)
-    ) {
-        AnimatedContent(
-            targetState = showNowPlaying,
-            transitionSpec = {
-                if (!animationsEnabled) {
-                    EnterTransition.None togetherWith ExitTransition.None
-                } else if (targetState) {
-                    (slideInHorizontally(tween(TeleVaultMotion.FolderSlideMs, easing = TeleVaultMotion.DefaultEasing)) { it / 3 } +
-                        fadeIn(tween(TeleVaultMotion.FolderFadeMs, easing = TeleVaultMotion.DefaultEasing))) togetherWith
-                        fadeOut(tween(140, easing = TeleVaultMotion.DefaultEasing))
+    MusicFlatTheme(themePreference = themePreference) {
+        val flat = currentMusicFlatColors()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(flat.background)
+        ) {
+            AnimatedContent(
+                targetState = showNowPlaying,
+                transitionSpec = {
+                    if (!animationsEnabled) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else if (targetState) {
+                        (slideInHorizontally(tween(TeleVaultMotion.FolderSlideMs, easing = TeleVaultMotion.DefaultEasing)) { it / 3 } +
+                            fadeIn(tween(TeleVaultMotion.FolderFadeMs, easing = TeleVaultMotion.DefaultEasing))) togetherWith
+                            fadeOut(tween(140, easing = TeleVaultMotion.DefaultEasing))
+                    } else {
+                        fadeIn(tween(160, easing = TeleVaultMotion.DefaultEasing)) togetherWith
+                            (slideOutHorizontally(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing)) { it / 3 } +
+                                fadeOut(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing)))
+                    }
+                },
+                label = "restored_music_player_host"
+            ) { nowPlayingOpen ->
+                if (!nowPlayingOpen) {
+                    MusicLibraryScreen(
+                        playbackState = playbackState,
+                        onBackToNowPlaying = onBack,
+                        onOpenNowPlaying = { showNowPlaying = true },
+                        onPlayTrackFromList = { orderedIds, startId ->
+                            ensureNotificationPermission()
+                            onSetQueueAndPlay(orderedIds, startId)
+                            showNowPlaying = true
+                        },
+                        onTogglePlayPause = {
+                            ensureNotificationPermission()
+                            onTogglePlayPause()
+                        },
+                        onToggleFavorite = onToggleFavorite,
+                        onSelectSortMode = onSelectSortMode,
+                        onToggleFavoritesOnly = onToggleFavoritesOnly,
+                        onAddSongs = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+                        onDownloadSelected = onDownloadTracks,
+                        onDeleteSelected = onDeleteTracks,
+                        onRescanMetadata = onRescanMetadata,
+                        onNext = onNext,
+                        onPlayNext = onPlayNext,
+                        onAddToQueue = onAddToQueue,
+                        onSetFavoritesOnly = onSetFavoritesOnly
+                    )
                 } else {
-                    fadeIn(tween(160, easing = TeleVaultMotion.DefaultEasing)) togetherWith
-                        (slideOutHorizontally(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing)) { it / 3 } +
-                            fadeOut(tween(TeleVaultMotion.BackSlideOutMs, easing = TeleVaultMotion.DefaultEasing)))
-                }
-            },
-            label = "restored_music_player_host"
-        ) { nowPlayingOpen ->
-            if (!nowPlayingOpen) {
-                MusicLibraryScreen(
-                    playbackState = playbackState,
-                    onBackToNowPlaying = onBack,
-                    onOpenNowPlaying = { showNowPlaying = true },
-                    onPlayTrackFromList = { orderedIds, startId ->
-                        ensureNotificationPermission()
-                        onSetQueueAndPlay(orderedIds, startId)
-                        showNowPlaying = true
-                    },
-                    onTogglePlayPause = {
-                        ensureNotificationPermission()
-                        onTogglePlayPause()
-                    },
-                    onToggleFavorite = onToggleFavorite,
-                    onSelectSortMode = onSelectSortMode,
-                    onToggleFavoritesOnly = onToggleFavoritesOnly,
-                    onAddSongs = { audioPickerLauncher.launch(arrayOf("audio/*")) },
-                    onDownloadSelected = onDownloadTracks,
-                    onDeleteSelected = onDeleteTracks,
-                    onRescanMetadata = onRescanMetadata
-                )
-            } else {
                 BackHandler {
                     if (initialShowNowPlaying) onBack() else showNowPlaying = false
                 }
@@ -213,9 +227,27 @@ fun RestoredMusicPlayerScreen(
                     onDismissAiReason = onDismissAiReason,
                     onDownloadTrack = activeTrack?.let { target ->
                         { onDownloadTrack(target.id) }
-                    }
+                    },
+                    downloadProgress = activeDownloadProgress,
+                    onOpenQueue = onOpenQueue ?: { showQueueSheet = true }
                 )
             }
+        }
+
+        if (showQueueSheet) {
+            MusicQueueBottomSheet(
+                playbackState = playbackState,
+                onDismiss = { showQueueSheet = false },
+                onPlayTrack = { id ->
+                    ensureNotificationPermission()
+                    onPlayTrack(id)
+                    showQueueSheet = false
+                },
+                onMoveUpcoming = onMoveUpcoming,
+                onRemoveUpcoming = onRemoveUpcoming,
+                onClearUpcoming = onClearUpcoming,
+                onUndoClearUpcoming = onUndoClearUpcoming
+            )
         }
 
         if (showEqualizer) {
@@ -244,39 +276,52 @@ fun RestoredMusicPlayerScreen(
         }
 
         deleteConfirmTrack?.let { target ->
-            NeuDialog(
+            MusicFlatDialog(
                 onDismissRequest = { deleteConfirmTrack = null },
                 title = "Remove from Player?"
             ) {
                 Text(
-                    text = "Remove \"${target.title}\" from your music queue? Your device files and TeleVault cloud files will NOT be deleted.",
-                    fontFamily = RobotoBoldFontFamily,
-                    fontSize = 13.sp,
-                    color = colors.mutedText
+                    text = "Remove \"${target.displayTitle}\" from your music queue? Your device files and TeleVault cloud files will NOT be deleted.",
+                    fontFamily = ManropeFontFamily,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                    fontSize = 14.sp,
+                    color = flat.muted
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(18.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    MusicNeuPillButton(
+                    MusicFlatPillButton(
                         onClick = { deleteConfirmTrack = null },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Cancel", fontFamily = RobotoBoldFontFamily, color = colors.text)
+                        Text(
+                            "Cancel",
+                            fontFamily = ManropeFontFamily,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            color = flat.text
+                        )
                     }
-                    MusicNeuPillButton(
+                    MusicFlatPillButton(
                         onClick = {
                             onRemoveFromPlayer(target.id)
                             deleteConfirmTrack = null
                         },
-                        isAccent = false,
+                        containerColor = flat.danger,
+                        borderColor = androidx.compose.ui.graphics.Color.Transparent,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Remove", fontFamily = RobotoBoldFontFamily, color = colors.errorTint)
+                        Text(
+                            "Remove",
+                            fontFamily = ManropeFontFamily,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            color = androidx.compose.ui.graphics.Color.White
+                        )
                     }
                 }
             }
         }
+    }
     }
 }

@@ -187,6 +187,7 @@ dependencies {
   implementation(libs.haze)
   implementation(libs.mlkit.face.detection)
   implementation(libs.litert)
+  implementation(libs.androidx.palette.ktx)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
