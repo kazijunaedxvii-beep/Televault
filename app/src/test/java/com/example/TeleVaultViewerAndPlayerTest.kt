@@ -60,10 +60,10 @@ class TeleVaultViewerAndPlayerTest {
         assertEquals(Color(0xFF21252E), TeleVaultTheme.Night.GlassFill)
         assertEquals(Color.Transparent, TeleVaultTheme.Night.GlassBorder)
 
-        assertEquals(Color(0xFFE6EAF2), TeleVaultTheme.Day.Canvas)
-        assertEquals(Color(0xFF14213D), TeleVaultTheme.Day.Content)
-        assertEquals(Color(0xFF1D5EAA), TeleVaultTheme.Day.Accent)
-        assertEquals(Color(0xFFECEFF5), TeleVaultTheme.Day.GlassFill)
+        assertEquals(Color(0xFFEEF1F6), TeleVaultTheme.Day.Canvas)
+        assertEquals(Color(0xFF1A1C20), TeleVaultTheme.Day.Content)
+        assertEquals(Color(0xFF4E95E7), TeleVaultTheme.Day.Accent)
+        assertEquals(Color(0xFFFFFFFF), TeleVaultTheme.Day.GlassFill)
         assertEquals(Color.Transparent, TeleVaultTheme.Day.GlassBorder)
 
         assertEquals(0.dp, TeleVaultTheme.GlassBorderWidth)

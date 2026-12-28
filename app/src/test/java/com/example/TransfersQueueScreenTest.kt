@@ -143,13 +143,13 @@ class TransfersQueueScreenTest {
         assertEquals(Color(0x3D090B0F), TransfersPalette.DarkShadowDark)
         assertEquals(Color.Transparent, TransfersPalette.DarkShadowLight)
 
-        assertEquals(Color(0xFFE6EAF2), TransfersPalette.LightBackground)
-        assertEquals(Color(0xFF14213D), TransfersPalette.LightText)
-        assertEquals(Color(0xFF475571), TransfersPalette.LightSecondary)
-        assertEquals(Color(0xFF1D5EAA), TransfersPalette.LightAccent)
+        assertEquals(Color(0xFFEEF1F6), TransfersPalette.LightBackground)
+        assertEquals(Color(0xFF1A1C20), TransfersPalette.LightText)
+        assertEquals(Color(0xFF44474F), TransfersPalette.LightSecondary)
+        assertEquals(Color(0xFF4E95E7), TransfersPalette.LightAccent)
         assertEquals(Color(0xFFB3261E), TransfersPalette.LightError)
-        assertEquals(Color(0xFFC3CCD9), TransfersPalette.LightShadowDark)
-        assertEquals(Color(0xFFFFFFFF), TransfersPalette.LightShadowLight)
+        assertEquals(Color(0x1C1A1C20), TransfersPalette.LightShadowDark)
+        assertEquals(Color.Transparent, TransfersPalette.LightShadowLight)
     }
 
     @Test

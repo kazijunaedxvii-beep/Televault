@@ -88,6 +88,7 @@ import com.example.database.SyncStatus
 import com.example.database.TransferDirection
 import com.example.database.TransferRecordEntity
 import com.example.database.TransferStatus
+import com.example.ui.theme.NeumorphicColors
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.SurfaceShadowStyle
 import com.example.ui.theme.TeleVaultTheme
@@ -98,28 +99,29 @@ import kotlin.math.roundToInt
 
 /**
  * Exact colors and shadow specs matching the TeleVault Transfers mockups.
+ * Shared theme tokens delegate directly to [NeumorphicColors] as the single source of truth.
  */
 object TransfersPalette {
     // Midnight Dim dark tokens (replaces removed Dark Neumorphic)
-    val DarkBackground = Color(0xFF1C1F26)
-    val DarkText = Color(0xFFF2F3F7)
-    val DarkSecondary = Color(0xFFC9CCD4)
-    val DarkAccent = Color(0xFF4E95E7)
+    val DarkBackground = NeumorphicColors.MidnightDimBackground
+    val DarkText = NeumorphicColors.MidnightDimText
+    val DarkSecondary = NeumorphicColors.MidnightDimSecondaryText
+    val DarkAccent = NeumorphicColors.FlatAccent
     val DarkError = Color(0xFFFF8A80)
-    val DarkShadowDark = Color(0x3D090B0F)
+    val DarkShadowDark = NeumorphicColors.MidnightDimShadow
     val DarkShadowLight = Color.Transparent
-    val DarkTrack = Color(0xFF2B303C)
+    val DarkTrack = NeumorphicColors.MidnightDimMutedSurface
     val DarkPausedProgress = Color(0xFF6B7382)
 
     // Soft Light flat theme
-    val LightBackground = Color(0xFFEEF1F6)
-    val LightText = Color(0xFF1A1C20)
-    val LightSecondary = Color(0xFF44474F)
-    val LightAccent = Color(0xFF4E95E7)
+    val LightBackground = NeumorphicColors.SoftLightBackground
+    val LightText = NeumorphicColors.SoftLightText
+    val LightSecondary = NeumorphicColors.SoftLightSecondaryText
+    val LightAccent = NeumorphicColors.FlatAccent
     val LightError = Color(0xFFB3261E)
-    val LightShadowDark = Color(0x1C1A1C20)
+    val LightShadowDark = NeumorphicColors.SoftLightShadow
     val LightShadowLight = Color.Transparent
-    val LightTrack = Color(0xFFE3E7EE)
+    val LightTrack = NeumorphicColors.SoftLightMutedSurface
     val LightPausedProgress = Color(0xFF7D8798)
 }
 
