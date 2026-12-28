@@ -810,7 +810,6 @@ class VaultViewModel @Inject constructor(
         }
         viewModelScope.launch(Dispatchers.IO) {
             tdLibGateway.connectionStatus
-                .distinctUntilChanged()
                 .collect { status ->
                     if (status == ConnectionStatus.READY) {
                         val snap = settingsRepository.getSnapshot()
