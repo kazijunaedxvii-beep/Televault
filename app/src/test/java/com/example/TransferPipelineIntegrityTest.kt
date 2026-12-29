@@ -3,6 +3,8 @@ package com.example
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -57,9 +59,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetworkCapabilities
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -89,11 +94,11 @@ class TransferPipelineIntegrityTest {
         private val msgIdCounter = AtomicLong(1000L)
         private val fileIdCounter = AtomicInteger(500)
 
-        val uploadedRecords = mutableListOf<TelegramMessageRecord>()
-        val expiredFileIds = mutableSetOf<Int>()
-        val downloadablePayloads = mutableMapOf<Int, ByteArray>()
-        val freshMessageOverrides = mutableMapOf<Pair<Long, Long>, TelegramMessageRecord>()
-        var failUploadsWith: Throwable? = null
+        val uploadedRecords = CopyOnWriteArrayList<TelegramMessageRecord>()
+        val expiredFileIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+        val downloadablePayloads = ConcurrentHashMap<Int, ByteArray>()
+        val freshMessageOverrides = ConcurrentHashMap<Pair<Long, Long>, TelegramMessageRecord>()
+        @Volatile var failUploadsWith: Throwable? = null
 
         fun setConnectionStatus(status: ConnectionStatus) {
             _connectionStatus.value = status
@@ -187,6 +192,7 @@ class TransferPipelineIntegrityTest {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val netCaps = ShadowNetworkCapabilities.newInstance()
         Shadows.shadowOf(netCaps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(netCaps).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         Shadows.shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, netCaps)
 
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
@@ -252,6 +258,23 @@ class TransferPipelineIntegrityTest {
 
     private fun createSourceFile(name: String, content: ByteArray): File {
         return File(tempDir, name).apply { writeBytes(content) }
+    }
+
+    private fun createValidJpegBytes(): ByteArray {
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        return try {
+            for (y in 0 until 16) {
+                for (x in 0 until 16) {
+                    bitmap.setPixel(x, y, if (x < 8) Color.rgb(220, 40, 40) else Color.rgb(40, 90, 220))
+                }
+            }
+            ByteArrayOutputStream().use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) { "Failed to encode test JPEG" }
+                out.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test
@@ -328,7 +351,7 @@ class TransferPipelineIntegrityTest {
 
         val photo = createSourceFile(
             "trip.jpg",
-            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+            createValidJpegBytes()
         )
         val video = createSourceFile(
             "clip.mp4",

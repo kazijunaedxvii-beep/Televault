@@ -101,7 +101,7 @@ class GalleryBugFixesTest {
 
     @Test
     fun mediaPreloadManager_hasExpandedThumbQueueAndBoundedWorkers() {
-        assertEquals(3, MediaPreloadManager.THUMB_WORKER_COUNT)
+        assertEquals(6, MediaPreloadManager.THUMB_WORKER_COUNT)
         assertTrue(MediaPreloadManager.MAX_PENDING_THUMBS >= 128)
     }
 

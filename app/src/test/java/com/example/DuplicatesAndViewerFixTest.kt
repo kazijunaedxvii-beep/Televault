@@ -1,6 +1,8 @@
 package com.example
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.compose.ui.text.font.FontWeight
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -48,7 +50,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
@@ -64,6 +68,10 @@ class DuplicatesAndViewerFixTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val netCaps = ShadowNetworkCapabilities.newInstance()
+        Shadows.shadowOf(netCaps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, netCaps)
         db = Room.inMemoryDatabaseBuilder(context, CloudDatabase::class.java)
             .allowMainThreadQueries()
             .build()

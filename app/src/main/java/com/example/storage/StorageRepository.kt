@@ -1883,7 +1883,9 @@ class StorageRepository @Inject constructor(
     }
 
     private class PauseRequestedException : Exception("Backup paused by user")
-    private class NetworkOfflineException : Exception("Waiting for network connection to resume upload")
+    private class NetworkOfflineException(
+        message: String = "Waiting for network connection to resume upload"
+    ) : Exception(message)
 
     private data class PreparedUpload(
         val file: File,
@@ -3187,7 +3189,7 @@ class StorageRepository @Inject constructor(
         }
 
         if (!isNetworkAvailable(wifiOnly = false)) {
-            val offlineErr = NetworkOfflineException()
+            val offlineErr = NetworkOfflineException("Waiting for network connection to resume download")
             if (trackInTransfers) {
                 recordDownloadFailure(dlTransferId, entity, internalId, offlineErr, now)
             }
