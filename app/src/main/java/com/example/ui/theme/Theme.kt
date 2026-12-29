@@ -129,23 +129,13 @@ fun materialColorSchemeFor(theme: ThemePreference, systemIsDark: Boolean): Color
     }
 
 /**
- * Unified app-wide Roboto font family backed by explicit static TTF resources
- * in `res/font/` so OEM system font skins never alter TeleVault typography.
+ * Unified app-wide Roboto font family backed by Android's native SansSerif (system Roboto)
+ * across all weights (Light/300, Normal/400, Medium/500, SemiBold/600, Bold/700).
  */
-val RobotoFontFamily = FontFamily(
-    Font(resId = R.font.roboto_light, weight = FontWeight.Thin),
-    Font(resId = R.font.roboto_light, weight = FontWeight.ExtraLight),
-    Font(resId = R.font.roboto_light, weight = FontWeight.Light),
-    Font(resId = R.font.roboto_regular, weight = FontWeight.Normal),
-    Font(resId = R.font.roboto_medium, weight = FontWeight.Medium),
-    Font(resId = R.font.roboto_bold, weight = FontWeight.SemiBold),
-    Font(resId = R.font.roboto_bold, weight = FontWeight.Bold),
-    Font(resId = R.font.roboto_bold, weight = FontWeight.ExtraBold),
-    Font(resId = R.font.roboto_bold, weight = FontWeight.Black)
-)
+val RobotoFontFamily: FontFamily = FontFamily.SansSerif
 
 /**
- * Bold-pinned Roboto family using the exact same static `roboto_bold.ttf`
+ * Bold-pinned Roboto family using the bundled `roboto_bold.ttf`
  * so existing callers that omit an explicit `fontWeight` stay Roboto Bold
  * with zero synthetic bolding.
  */
@@ -158,12 +148,7 @@ val RobotoBoldFontFamily = FontFamily(
     Font(resId = R.font.roboto_bold, weight = FontWeight.Black)
 )
 
-val RobotoLightFontFamily = FontFamily(
-    Font(resId = R.font.roboto_light, weight = FontWeight.Thin),
-    Font(resId = R.font.roboto_light, weight = FontWeight.ExtraLight),
-    Font(resId = R.font.roboto_light, weight = FontWeight.Light),
-    Font(resId = R.font.roboto_light, weight = FontWeight.Normal)
-)
+val RobotoLightFontFamily: FontFamily = FontFamily.SansSerif
 
 @Composable
 fun TeleVaultBrandLogo(

@@ -6,7 +6,7 @@
         <item name="android:statusBarColor">@color/televault_window_splash_bg</item>
         <item name="android:navigationBarColor">@color/televault_window_splash_bg</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:fontFamily">@font/roboto_family</item>
+        <item name="android:fontFamily">sans-serif</item>
     </style>
 
     <style name="Theme.TeleVault.Starting" parent="Theme.SplashScreen">

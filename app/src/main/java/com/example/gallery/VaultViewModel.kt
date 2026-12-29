@@ -242,7 +242,7 @@ class VaultViewModel @Inject constructor(
             var totalBytes = 0L
             for ((idx, uri) in uris.withIndex()) {
                 runCatching {
-                    appContext.contentResolver.query(
+                    context.contentResolver.query(
                         uri,
                         arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE),
                         null,
@@ -267,7 +267,7 @@ class VaultViewModel @Inject constructor(
             if (firstName == "Shared file") {
                 uris.firstOrNull()?.lastPathSegment?.takeIf { it.isNotBlank() }?.let { firstName = it }
             }
-            val firstMime = runCatching { appContext.contentResolver.getType(uris.first()) }.getOrNull()
+            val firstMime = runCatching { context.contentResolver.getType(uris.first()) }.getOrNull()
             _pendingSharedImport.value = PendingSharedImport(
                 intent = intentSnapshot,
                 signature = signature,
