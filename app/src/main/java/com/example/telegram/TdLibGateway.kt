@@ -109,6 +109,14 @@ interface TdLibGateway {
 
     suspend fun cancelDownloadFile(fileId: Int): Result<Unit> = Result.success(Unit)
 
+    suspend fun cancelUploadFile(
+        chatId: Long,
+        messageId: Long,
+        fileId: Int? = null
+    ): Result<Unit> = Result.success(Unit)
+
+    suspend fun setNetworkType(networkType: TdNetworkType): Result<Unit> = Result.success(Unit)
+
     suspend fun resolveRemoteFileId(remoteFileId: String): Result<Int>
 
     suspend fun refreshRemoteFileId(remoteFileId: String): Result<Int> = resolveRemoteFileId(remoteFileId)

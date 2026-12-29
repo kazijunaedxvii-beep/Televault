@@ -19,6 +19,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.R
 import com.example.core.util.NotificationTextFormatter
+import com.example.core.util.withTransferWakeLocks
 import com.example.telegram.TelegramAuthManager
 import com.example.telegram.TelegramAuthState
 import dagger.assisted.Assisted
@@ -52,7 +53,9 @@ class TransferDownloadWorker @AssistedInject constructor(
             // Avoid ForegroundServiceStartNotAllowedException when invoked from restricted background.
         }
 
-        storageRepository.processPendingDownloads()
+        withTransferWakeLocks(applicationContext, "TeleVault:DownloadWorker") {
+            storageRepository.processPendingDownloads()
+        }
 
         val hasMoreActionable = storageRepository.hasActionableDownloads()
         return if (hasMoreActionable) {

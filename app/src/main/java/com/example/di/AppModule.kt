@@ -108,11 +108,22 @@ abstract class TelegramBindingModule {
     @Binds
     @Singleton
     abstract fun bindTdLibGateway(impl: RealTdLibClient): TdLibGateway
+
+    @Binds
+    @Singleton
+    abstract fun bindNetworkConnectivityMonitor(
+        impl: com.example.core.network.AndroidNetworkConnectivityMonitor
+    ): com.example.core.network.NetworkConnectivityMonitor
 }
 
 @Module
 @InstallIn(SingletonComponent::class)
 object NetworkModule {
+
+    @Provides
+    @Singleton
+    fun provideTdLibFileTransferCoordinator(): com.example.telegram.TdLibFileTransferCoordinator =
+        com.example.telegram.TdLibFileTransferCoordinator.shared
 
     @Provides
     @Singleton

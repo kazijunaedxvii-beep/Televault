@@ -8,6 +8,7 @@ import android.os.ProxyFileDescriptorCallback
 import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.OsConstants
+import com.example.telegram.TdLibFileTransferCoordinator
 import com.example.telegram.TdLibGateway
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -26,7 +27,8 @@ internal class TdLibPdfRangeReader(
     private val fileId: Int,
     initialKnownSize: Long,
     private val deleteTdLibTempOnRelease: Boolean = true,
-    private val timeoutMs: Long = DEFAULT_READ_TIMEOUT_MS
+    private val timeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
+    private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared
 ) {
     @Volatile
     private var resolvedSize: Long = initialKnownSize.coerceAtLeast(0L)
@@ -36,6 +38,9 @@ internal class TdLibPdfRangeReader(
 
     @Volatile
     private var released = false
+
+    @Volatile
+    private var streamRegistered = false
 
     private var raf: RandomAccessFile? = null
 
@@ -90,6 +95,10 @@ internal class TdLibPdfRangeReader(
 
     private fun ensureRangeAvailable(offset: Long, requested: Int, windowSize: Long): File {
         return runBlocking {
+            if (!streamRegistered) {
+                streamRegistered = true
+                transferCoordinator.beginStream(fileId)
+            }
             val neededEnd = offset + requested
             var status = tdLibGateway.getFileStatus(fileId).getOrNull()
             if (status != null) {
@@ -102,7 +111,8 @@ internal class TdLibPdfRangeReader(
                 return@runBlocking File(localPath)
             }
 
-            tdLibGateway.downloadFileRange(
+            transferCoordinator.requestStreamRange(
+                tdLibGateway = tdLibGateway,
                 fileId = fileId,
                 priority = 32,
                 offset = offset,
@@ -123,7 +133,8 @@ internal class TdLibPdfRangeReader(
                     val now = System.currentTimeMillis()
                     if (!status.isDownloadingActive && !status.isDownloadingCompleted && now - lastRetriggerMs >= 900L) {
                         lastRetriggerMs = now
-                        tdLibGateway.downloadFileRange(
+                        transferCoordinator.requestStreamRange(
+                            tdLibGateway = tdLibGateway,
                             fileId = fileId,
                             priority = 32,
                             offset = offset,
@@ -169,10 +180,15 @@ internal class TdLibPdfRangeReader(
             runCatching { raf?.close() }
             raf = null
         }
-        runBlocking {
-            runCatching { tdLibGateway.cancelDownloadFile(fileId) }
-            if (deleteTdLibTempOnRelease) {
-                runCatching { tdLibGateway.deleteTdLibFile(fileId) }
+        val shouldEnd = streamRegistered || deleteTdLibTempOnRelease
+        streamRegistered = false
+        if (shouldEnd) {
+            runBlocking {
+                transferCoordinator.endStream(
+                    tdLibGateway = tdLibGateway,
+                    fileId = fileId,
+                    deleteTempIfIdle = deleteTdLibTempOnRelease
+                )
             }
         }
     }

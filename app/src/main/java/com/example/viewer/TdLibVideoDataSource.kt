@@ -9,6 +9,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import com.example.telegram.TdLibFileStatus
+import com.example.telegram.TdLibFileTransferCoordinator
 import com.example.telegram.TdLibGateway
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -35,7 +36,8 @@ class TdLibVideoDataSource(
     private val fileId: Int,
     private val knownSize: Long,
     private val deleteTdLibTempOnClose: Boolean = true,
-    private val refreshFileId: (suspend () -> Int?)? = null
+    private val refreshFileId: (suspend () -> Int?)? = null,
+    private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -43,14 +45,16 @@ class TdLibVideoDataSource(
         private val fileId: Int,
         private val knownSize: Long,
         private val deleteTdLibTempOnClose: Boolean = true,
-        private val refreshFileId: (suspend () -> Int?)? = null
+        private val refreshFileId: (suspend () -> Int?)? = null,
+        private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource = TdLibVideoDataSource(
             tdLibGateway = tdLibGateway,
             fileId = fileId,
             knownSize = knownSize,
             deleteTdLibTempOnClose = deleteTdLibTempOnClose,
-            refreshFileId = refreshFileId
+            refreshFileId = refreshFileId,
+            transferCoordinator = transferCoordinator
         )
     }
 
@@ -58,6 +62,8 @@ class TdLibVideoDataSource(
 
     @Volatile
     private var activeFileId: Int = fileId
+    @Volatile
+    private var registeredStreamFileId: Int? = null
     private var refreshAttempted: Boolean = false
     private var currentUri: Uri? = null
     private var opened = false
@@ -97,6 +103,13 @@ class TdLibVideoDataSource(
         }
 
         val initialStatus = runBlocking {
+            if (registeredStreamFileId != activeFileId) {
+                registeredStreamFileId?.let { prevId ->
+                    transferCoordinator.endStream(tdLibGateway, prevId, deleteTempIfIdle = false)
+                }
+                transferCoordinator.beginStream(activeFileId)
+                registeredStreamFileId = activeFileId
+            }
             val statusResult = tdLibGateway.getFileStatus(activeFileId)
             val status = statusResult.getOrNull()
             if (statusResult.isFailure && !refreshAttempted && refreshFileId != null) {
@@ -113,7 +126,8 @@ class TdLibVideoDataSource(
                 }
             }
             val windowSize = computeWindowLimit(position)
-            val rangeRes = tdLibGateway.downloadFileRange(
+            val rangeRes = transferCoordinator.requestStreamRange(
+                tdLibGateway = tdLibGateway,
                 fileId = activeFileId,
                 priority = 32,
                 offset = position,
@@ -122,7 +136,8 @@ class TdLibVideoDataSource(
             if (rangeRes.isFailure && !refreshAttempted && refreshFileId != null) {
                 val refreshed = tryRefreshFileId(rangeRes.exceptionOrNull())
                 if (refreshed) {
-                    return@runBlocking tdLibGateway.downloadFileRange(
+                    return@runBlocking transferCoordinator.requestStreamRange(
+                        tdLibGateway = tdLibGateway,
                         fileId = activeFileId,
                         priority = 32,
                         offset = position,
@@ -174,7 +189,12 @@ class TdLibVideoDataSource(
         if (freshId != null && freshId > 0) {
             if (freshId != activeFileId) {
                 Log.i(TAG, "Refreshed TDLib fileId $activeFileId -> $freshId")
+                registeredStreamFileId?.let { prevId ->
+                    transferCoordinator.endStream(tdLibGateway, prevId, deleteTempIfIdle = false)
+                }
                 activeFileId = freshId
+                transferCoordinator.beginStream(freshId)
+                registeredStreamFileId = freshId
                 verifiedRanges.clear()
                 verifiedFile = null
                 localPath = ""
@@ -300,7 +320,8 @@ class TdLibVideoDataSource(
                     val stillNeedsFetch = (curStatus == null || !curStatus.isDownloadingCompleted) &&
                         verifiedBytesAt(nextStart) == 0L
                     if (stillNeedsFetch) {
-                        tdLibGateway.downloadFileRange(
+                        transferCoordinator.requestStreamRange(
+                            tdLibGateway = tdLibGateway,
                             fileId = activeFileId,
                             priority = 32,
                             offset = nextStart,
@@ -392,7 +413,8 @@ class TdLibVideoDataSource(
                     if (needsRangeRequest) {
                         lastRetriggerMs = now
                         val limit = computeWindowLimit(position)
-                        val rangeRes = tdLibGateway.downloadFileRange(
+                        val rangeRes = transferCoordinator.requestStreamRange(
+                            tdLibGateway = tdLibGateway,
                             fileId = activeFileId,
                             priority = 32,
                             offset = position,
@@ -458,14 +480,16 @@ class TdLibVideoDataSource(
         currentUri = null
         runCatching { randomAccessFile?.close() }
         randomAccessFile = null
-        val targetFileId = activeFileId
-        if (deleteTdLibTempOnClose) {
+        val targetFileId = registeredStreamFileId ?: activeFileId
+        val wasRegistered = registeredStreamFileId != null
+        registeredStreamFileId = null
+        if (wasRegistered || deleteTdLibTempOnClose) {
             runBlocking {
-                runCatching { tdLibGateway.cancelDownloadFile(targetFileId) }
-                val status = runCatching { tdLibGateway.getFileStatus(targetFileId).getOrNull() }.getOrNull()
-                if (status != null && !status.isDownloadingCompleted) {
-                    runCatching { tdLibGateway.deleteTdLibFile(targetFileId) }
-                }
+                transferCoordinator.endStream(
+                    tdLibGateway = tdLibGateway,
+                    fileId = targetFileId,
+                    deleteTempIfIdle = deleteTdLibTempOnClose
+                )
             }
         }
         if (opened) {

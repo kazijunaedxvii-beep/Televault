@@ -45,7 +45,7 @@ class RealTdLibClient @Inject constructor(
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.CONNECTING)
     override val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
-    private val _updates = MutableSharedFlow<TdLibUpdateEvent>(extraBufferCapacity = 128)
+    private val _updates = MutableSharedFlow<TdLibUpdateEvent>(extraBufferCapacity = 512)
     override val updates: Flow<TdLibUpdateEvent> = _updates.asSharedFlow()
 
     private val messageCache = TtlAsyncCache<Pair<Long, Long>, TelegramMessageRecord?>(
@@ -266,21 +266,20 @@ class RealTdLibClient @Inject constructor(
         val local = file.local
         val remote = file.remote
         val expected = maxOf(file.expectedSize, file.size)
-        scope.launch {
-            _updates.emit(
-                TdLibUpdateEvent.FileProgress(
-                    fileId = file.id,
-                    remoteFileId = remote?.id ?: "",
-                    localPath = local?.path ?: "",
-                    downloadedSize = local?.downloadedSize ?: 0L,
-                    uploadedSize = remote?.uploadedSize ?: 0L,
-                    expectedSize = expected,
-                    isDownloadingActive = local?.isDownloadingActive ?: false,
-                    isDownloadingCompleted = local?.isDownloadingCompleted ?: false,
-                    isUploadingActive = remote?.isUploadingActive ?: false,
-                    isUploadingCompleted = remote?.isUploadingCompleted ?: false
-                )
-            )
+        val event = TdLibUpdateEvent.FileProgress(
+            fileId = file.id,
+            remoteFileId = remote?.id ?: "",
+            localPath = local?.path ?: "",
+            downloadedSize = local?.downloadedSize ?: 0L,
+            uploadedSize = remote?.uploadedSize ?: 0L,
+            expectedSize = expected,
+            isDownloadingActive = local?.isDownloadingActive ?: false,
+            isDownloadingCompleted = local?.isDownloadingCompleted ?: false,
+            isUploadingActive = remote?.isUploadingActive ?: false,
+            isUploadingCompleted = remote?.isUploadingCompleted ?: false
+        )
+        if (!_updates.tryEmit(event)) {
+            scope.launch { _updates.emit(event) }
         }
     }
 
@@ -885,6 +884,38 @@ class RealTdLibClient @Inject constructor(
 
     override suspend fun cancelDownloadFile(fileId: Int): Result<Unit> {
         return sendAsync(TdApi.CancelDownloadFile(fileId, false)).map { }
+    }
+
+    override suspend fun cancelUploadFile(
+        chatId: Long,
+        messageId: Long,
+        fileId: Int?
+    ): Result<Unit> {
+        if (fileId != null && fileId > 0) {
+            runCatching { sendAsync(TdApi.CancelPreliminaryUploadFile(fileId)) }
+        }
+        return if (chatId != 0L && messageId != 0L) {
+            sendAsync(
+                TdApi.DeleteMessages().apply {
+                    this.chatId = chatId
+                    this.messageIds = longArrayOf(messageId)
+                    this.revoke = true
+                }
+            ).map { }
+        } else {
+            Result.success(Unit)
+        }
+    }
+
+    override suspend fun setNetworkType(networkType: TdNetworkType): Result<Unit> {
+        val tdType = when (networkType) {
+            TdNetworkType.WIFI -> TdApi.NetworkTypeWiFi()
+            TdNetworkType.MOBILE -> TdApi.NetworkTypeMobile()
+            TdNetworkType.MOBILE_ROAMING -> TdApi.NetworkTypeMobileRoaming()
+            TdNetworkType.OTHER -> TdApi.NetworkTypeOther()
+            TdNetworkType.NONE -> TdApi.NetworkTypeNone()
+        }
+        return sendAsync(TdApi.SetNetworkType(tdType)).map { }
     }
 
     override suspend fun resolveRemoteFileId(remoteFileId: String): Result<Int> {

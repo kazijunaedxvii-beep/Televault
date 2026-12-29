@@ -10,6 +10,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.R
+import com.example.core.util.withTransferWakeLocks
 import com.example.storage.MediaRepository
 import com.example.storage.TransferManager
 import com.example.telegram.TelegramAuthManager
@@ -41,7 +42,9 @@ class SingleMediaBackupWorker @AssistedInject constructor(
 
         runCatching { setForeground(createForegroundInfo(mediaId)) }
 
-        val res = transferManager.performSingleItemBackup(mediaId, sourceUri)
+        val res = withTransferWakeLocks(applicationContext, "TeleVault:SingleMediaBackupWorker") {
+            transferManager.performSingleItemBackup(mediaId, sourceUri)
+        }
         return if (res.isSuccess) {
             Result.success()
         } else {

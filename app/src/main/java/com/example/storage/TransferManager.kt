@@ -8,13 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import com.example.core.network.AndroidNetworkConnectivityMonitor
+import com.example.core.network.NetworkConnectivityMonitor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
@@ -126,7 +126,8 @@ class TransferManager @Inject constructor(
     private val storageRepository: StorageRepository,
     private val deviceMediaRepository: DeviceMediaRepository,
     private val tdLibGateway: TdLibGateway,
-    private val settingsRepository: AppSettingsRepository
+    private val settingsRepository: AppSettingsRepository,
+    private val networkMonitor: NetworkConnectivityMonitor = AndroidNetworkConnectivityMonitor(context)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val shareCacheDir by lazy { File(context.cacheDir, "share_tmp").apply { mkdirs() } }
@@ -205,19 +206,8 @@ class TransferManager @Inject constructor(
         }
     }
 
-    fun isNetworkAvailable(requireUnmetered: Boolean = false): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return true
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        if (!hasInternet) return false
-        return if (requireUnmetered) {
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        } else {
-            true
-        }
-    }
+    fun isNetworkAvailable(requireUnmetered: Boolean = false): Boolean =
+        networkMonitor.isOnline(wifiOnly = requireUnmetered)
 
     fun hasEnoughDiskSpace(requiredBytes: Long): Boolean {
         if (requiredBytes <= 0L) return true

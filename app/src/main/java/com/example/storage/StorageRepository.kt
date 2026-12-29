@@ -5,16 +5,17 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.documentfile.provider.DocumentFile
 import androidx.exifinterface.media.ExifInterface
 import coil.imageLoader
+import com.example.core.network.AndroidNetworkConnectivityMonitor
+import com.example.core.network.NetworkConnectivityMonitor
 import com.example.core.prefs.AppSettingsRepository
 import com.example.core.security.KeystoreCryptoManager
 import com.example.core.util.CloudHiddenFilter
@@ -45,6 +46,7 @@ import com.example.gallery.DefaultMediaComparator
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.search.ContentIndexer
 import com.example.telegram.ConnectionStatus
+import com.example.telegram.TdLibFileTransferCoordinator
 import com.example.telegram.TdLibGateway
 import com.example.telegram.TdLibUpdateEvent
 import com.example.telegram.TelegramMessageRecord
@@ -69,6 +71,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -168,7 +171,9 @@ class StorageRepository @Inject constructor(
     private val settingsRepository: AppSettingsRepository,
     private val cryptoManager: KeystoreCryptoManager,
     private val contentIndexer: ContentIndexer,
-    private val tombstoneStore: DeletedMediaTombstoneStore
+    private val tombstoneStore: DeletedMediaTombstoneStore,
+    private val networkMonitor: NetworkConnectivityMonitor = AndroidNetworkConnectivityMonitor(context),
+    private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val indexPublishMutex = Mutex()
@@ -211,6 +216,12 @@ class StorageRepository @Inject constructor(
     private val _activeUploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val activeUploadProgress: StateFlow<Map<String, Float>> = _activeUploadProgress.asStateFlow()
 
+    private data class ActiveUploadMeta(
+        val chatId: Long,
+        val tempMessageId: Long,
+        val fileId: Int?
+    )
+
     private val speedTracker = TransferSpeedTracker()
     private val downloadFileIdToInternalId = ConcurrentHashMap<Int, String>()
     private val downloadDbThrottleMs = ConcurrentHashMap<String, Long>()
@@ -218,6 +229,8 @@ class StorageRepository @Inject constructor(
     private val uploadFileIdToMeta = ConcurrentHashMap<Int, Pair<String, Long>>()
     private val uploadDbThrottleMs = ConcurrentHashMap<String, Long>()
     private val activeUploadIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeUploadJobs = ConcurrentHashMap<String, Job>()
+    private val activeUploadCancelMeta = ConcurrentHashMap<String, ActiveUploadMeta>()
     private val pausedUploadIds = ConcurrentHashMap.newKeySet<String>()
     private val inFlightUploadHashes = ConcurrentHashMap.newKeySet<String>()
     private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Result<File>>>()
@@ -226,6 +239,13 @@ class StorageRepository @Inject constructor(
     private val activeDownloadFileIds = ConcurrentHashMap<String, Int>()
     private val inFlightThumbs = ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val activeThumbFileIds = ConcurrentHashMap<String, Int>()
+
+    @VisibleForTesting
+    internal var stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS
+    @VisibleForTesting
+    internal var stallCheckIntervalMs: Long = DEFAULT_STALL_CHECK_INTERVAL_MS
+    @VisibleForTesting
+    internal var retryBackoffBaseMs: Long = DEFAULT_RETRY_BACKOFF_BASE_MS
     private val apiMetadataSemaphore = Semaphore(3)
     private val thumbDownloadSemaphore = Semaphore(6)
     private val resolvedFileIdCache = ResolvedFileIdCache()
@@ -1146,21 +1166,41 @@ class StorageRepository @Inject constructor(
         return !info.lowMemory && info.availMem >= 24L * 1024L * 1024L
     }
 
-    fun isNetworkAvailable(wifiOnly: Boolean = false): Boolean {
-        if (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK) {
+    fun isNetworkAvailable(wifiOnly: Boolean = false): Boolean =
+        networkMonitor.isOnline(wifiOnly = wifiOnly)
+
+    private suspend fun syncTdLibNetworkType() {
+        runCatching {
+            tdLibGateway.setNetworkType(networkMonitor.currentTdNetworkType())
+        }
+    }
+
+    /**
+     * Checks live device connectivity via [NetworkConnectivityMonitor]. When Android reports an
+     * active internet connection while TDLib still holds a stale `WAITING_FOR_NETWORK` state,
+     * pushes `SetNetworkType` and gives TDLib a short wake window before classifying the transfer
+     * as offline, preventing false-positive `WAITING_FOR_NETWORK` stalls.
+     */
+    private suspend fun ensureNetworkAvailableForTransfer(wifiOnly: Boolean): Boolean {
+        if (!networkMonitor.isOnline(wifiOnly = wifiOnly)) {
             return false
         }
-        return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return true
-            val activeNetwork = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
-            if (wifiOnly && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return false
-            true
-        } catch (_: SecurityException) {
-            true
+        if (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK) {
+            syncTdLibNetworkType()
+            val deadline = System.currentTimeMillis() + TDLIB_WAKE_WAIT_MS
+            while (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK &&
+                System.currentTimeMillis() < deadline
+            ) {
+                delay(100L)
+                if (!networkMonitor.isOnline(wifiOnly = wifiOnly)) {
+                    return false
+                }
+            }
+            if (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK) {
+                return false
+            }
         }
+        return true
     }
 
     suspend fun hasActionableUploads(): Boolean = withContext(Dispatchers.IO) {
@@ -1339,7 +1379,9 @@ class StorageRepository @Inject constructor(
             val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
             val actionable = pendingUploadDao.getActionableUploads()
                 .filter { it.uploadId !in pausedUploadIds && it.status != SyncStatus.FAILED.name }
-            val concurrency = settings.maxConcurrentTransfers.coerceIn(1, 5)
+            // Keep upload queue bounded to max 2 active items so parallel sends don't saturate carrier
+            // sockets or starve concurrent downloads in the separate download queue.
+            val concurrency = settings.maxConcurrentTransfers.coerceIn(1, MAX_CONCURRENT_ACTIVE_UPLOADS)
             val semaphore = Semaphore(concurrency)
             val succeeded = AtomicInteger(0)
 
@@ -1347,6 +1389,7 @@ class StorageRepository @Inject constructor(
                 val jobs = actionable.map { item ->
                     async(Dispatchers.IO) {
                         if (!activeUploadIds.add(item.uploadId)) return@async
+                        activeUploadJobs[item.uploadId] = coroutineContext.job
                         try {
                             semaphore.withPermit {
                                 val ok = processSinglePendingUpload(
@@ -1358,6 +1401,8 @@ class StorageRepository @Inject constructor(
                                 if (ok) succeeded.incrementAndGet()
                             }
                         } finally {
+                            activeUploadJobs.remove(item.uploadId)
+                            activeUploadCancelMeta.remove(item.uploadId)
                             activeUploadIds.remove(item.uploadId)
                         }
                     }
@@ -1377,7 +1422,7 @@ class StorageRepository @Inject constructor(
         val currentSettings = settingsRepository.getSnapshot()
         if (currentSettings.backupPaused || item.uploadId in pausedUploadIds) return false
 
-        if (!isNetworkAvailable(wifiOnly = currentSettings.wifiOnlyBackup)) {
+        if (!ensureNetworkAvailableForTransfer(wifiOnly = currentSettings.wifiOnlyBackup)) {
             val waitMsg = if (currentSettings.wifiOnlyBackup) {
                 "Waiting for Wi-Fi connection"
             } else {
@@ -1640,207 +1685,227 @@ class StorageRepository @Inject constructor(
         )
         val caption = CloudMetadataCodec.encodeFileCaption(payload)
 
-        val tempMsgIdRef = AtomicLong(0L)
-        val fileIdRef = AtomicLong(0L)
-        val lastActivityMs = AtomicLong(System.currentTimeMillis())
-        val completionDeferred = CompletableDeferred<Result<TelegramMessageRecord>>()
+        var finalOutcome: Result<TelegramMessageRecord> = Result.failure(IllegalStateException("Upload did not run"))
+        var stallAttempt = 0
 
-        return coroutineScope {
-            val watcherJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                tdLibGateway.updates.collect { event ->
-                    when (event) {
-                        is TdLibUpdateEvent.FileProgress -> {
-                            val targetFileId = fileIdRef.get()
-                            if (targetFileId != 0L && event.fileId.toLong() == targetFileId) {
-                                lastActivityMs.set(System.currentTimeMillis())
-                            }
-                        }
-                        is TdLibUpdateEvent.MessageSendSucceeded -> {
-                            val expectedId = tempMsgIdRef.get()
-                            if (expectedId != 0L &&
-                                (event.oldMessageId == expectedId || event.message.messageId == expectedId)
-                            ) {
-                                completionDeferred.complete(Result.success(event.message))
-                            }
-                        }
-                        is TdLibUpdateEvent.MessageSendFailed -> {
-                            val expectedId = tempMsgIdRef.get()
-                            if (expectedId != 0L && event.oldMessageId == expectedId) {
-                                completionDeferred.complete(
-                                    Result.failure(IllegalStateException(event.errorMessage))
-                                )
-                            }
-                        }
-                        else -> Unit
-                    }
-                }
+        while (true) {
+            val attemptPaused = settingsRepository.getSnapshot().backupPaused || activeItem.uploadId in pausedUploadIds
+            if (attemptPaused) {
+                finalOutcome = Result.failure(PauseRequestedException())
+                break
             }
-
-            val sendResult = try {
-                tdLibGateway.uploadDocumentMessage(
-                    chatId = channelId,
-                    localFilePath = activeItem.stagedFilePath,
-                    thumbnailPath = activeItem.thumbnailPath,
-                    caption = caption
+            val wifiOnlyAttempt = settingsRepository.getSnapshot().wifiOnlyBackup
+            if (!ensureNetworkAvailableForTransfer(wifiOnly = wifiOnlyAttempt)) {
+                finalOutcome = Result.failure(
+                    NetworkOfflineException(
+                        if (wifiOnlyAttempt) "Waiting for Wi-Fi connection" else "Waiting for network connection to resume upload"
+                    )
                 )
-            } catch (t: Throwable) {
-                watcherJob.cancel()
-                Result.failure(t)
+                break
             }
 
-            val finalOutcome: Result<TelegramMessageRecord> = sendResult.fold(
-                onSuccess = { initialMsg ->
-                    val updatedPending = activeItem.copy(
-                        tempMessageId = initialMsg.messageId,
-                        telegramFileId = initialMsg.fileId,
-                        status = SyncStatus.UPLOADING.name
-                    )
-                    initialMsg.fileId?.let { fid ->
-                        uploadFileIdToMeta[fid] = activeItem.uploadId to activeItem.fileSize
-                    }
-                    updateActiveUploadProgress(
-                        activeItem.uploadId,
-                        if (activeItem.fileSize > 0L) (activeItem.bytesUploaded.toFloat() / activeItem.fileSize.toFloat()).coerceIn(0f, 1f) else 0f
-                    )
-                    pendingUploadDao.upsert(updatedPending)
+            val tempMsgIdRef = AtomicLong(0L)
+            val fileIdRef = AtomicLong(0L)
+            val uploadedBytesRef = AtomicLong(activeItem.bytesUploaded.coerceAtLeast(0L))
+            val lastHealthyMs = AtomicLong(System.currentTimeMillis())
+            val windowStartMs = AtomicLong(System.currentTimeMillis())
+            val windowStartBytes = AtomicLong(uploadedBytesRef.get())
+            val completionDeferred = CompletableDeferred<Result<TelegramMessageRecord>>()
 
-                    if (!initialMsg.isSending) {
-                        watcherJob.cancel()
-                        Result.success(initialMsg)
-                    } else {
-                        tempMsgIdRef.set(initialMsg.messageId)
-                        fileIdRef.set(initialMsg.fileId?.toLong() ?: 0L)
-                        lastActivityMs.set(System.currentTimeMillis())
-
-                        val alreadyPromoted = pendingUploadDao.findById(updatedPending.uploadId) == null
-                        if (alreadyPromoted) {
-                            watcherJob.cancel()
-                            Result.success(initialMsg.copy(isSending = false))
-                        } else {
-                            val stallWatchdog = launch {
-                                while (!completionDeferred.isCompleted) {
-                                    delay(2_000L)
-                                    if (settingsRepository.getSnapshot().backupPaused || updatedPending.uploadId in pausedUploadIds) {
-                                        completionDeferred.complete(
-                                            Result.failure(PauseRequestedException())
-                                        )
-                                        break
-                                    }
-                                    if (pendingUploadDao.findById(updatedPending.uploadId) == null) {
-                                        completionDeferred.complete(
-                                            Result.failure(CancellationException("Upload cancelled"))
-                                        )
-                                        break
-                                    }
-                                    val conn = tdLibGateway.connectionStatus.value
-                                    val idleMs = System.currentTimeMillis() - lastActivityMs.get()
-                                    if ((conn == ConnectionStatus.WAITING_FOR_NETWORK || conn == ConnectionStatus.CONNECTING) &&
-                                        idleMs > 30_000L
-                                    ) {
-                                        completionDeferred.complete(
-                                            Result.failure(NetworkOfflineException())
-                                        )
-                                        break
+            val attemptOutcome: Result<TelegramMessageRecord> = coroutineScope {
+                val watcherJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    tdLibGateway.updates.collect { event ->
+                        when (event) {
+                            is TdLibUpdateEvent.FileProgress -> {
+                                val targetFileId = fileIdRef.get()
+                                if (targetFileId != 0L && event.fileId.toLong() == targetFileId) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val prev = uploadedBytesRef.get()
+                                    val cur = maxOf(prev, event.uploadedSize)
+                                    uploadedBytesRef.set(cur)
+                                    if (event.isUploadingCompleted || cur > prev) {
+                                        val wStart = windowStartMs.get()
+                                        val wBytes = windowStartBytes.get()
+                                        val dt = nowMs - wStart
+                                        val dBytes = cur - wBytes
+                                        val throughputBps = if (dt >= 500L) (dBytes * 1000L) / dt else Long.MAX_VALUE
+                                        if (event.isUploadingCompleted || throughputBps >= STALL_MIN_BYTES_PER_SEC) {
+                                            lastHealthyMs.set(nowMs)
+                                            if (dt >= 1_000L) {
+                                                windowStartMs.set(nowMs)
+                                                windowStartBytes.set(cur)
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            try {
-                                completionDeferred.await()
-                            } finally {
-                                stallWatchdog.cancel()
-                                watcherJob.cancel()
+                            is TdLibUpdateEvent.MessageSendSucceeded -> {
+                                val expectedId = tempMsgIdRef.get()
+                                if (expectedId != 0L &&
+                                    (event.oldMessageId == expectedId || event.message.messageId == expectedId)
+                                ) {
+                                    completionDeferred.complete(Result.success(event.message))
+                                }
                             }
+                            is TdLibUpdateEvent.MessageSendFailed -> {
+                                val expectedId = tempMsgIdRef.get()
+                                if (expectedId != 0L && event.oldMessageId == expectedId) {
+                                    completionDeferred.complete(
+                                        Result.failure(IllegalStateException(event.errorMessage))
+                                    )
+                                }
+                            }
+                            else -> Unit
                         }
                     }
-                },
-                onFailure = { err ->
+                }
+
+                val sendResult = try {
+                    tdLibGateway.uploadDocumentMessage(
+                        chatId = channelId,
+                        localFilePath = activeItem.stagedFilePath,
+                        thumbnailPath = activeItem.thumbnailPath,
+                        caption = caption
+                    )
+                } catch (ce: CancellationException) {
                     watcherJob.cancel()
-                    Result.failure(err)
+                    throw ce
+                } catch (t: Throwable) {
+                    watcherJob.cancel()
+                    Result.failure(t)
                 }
-            )
 
-            val pausedOrOffline = finalOutcome.exceptionOrNull()
-            if (pausedOrOffline is CancellationException) {
-                clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
-                cleanupPendingTempArtifacts(activeItem)
-                speedTracker.remove("up_${activeItem.uploadId}")
-                return@coroutineScope false
-            }
-            if (pausedOrOffline is PauseRequestedException || pausedOrOffline is NetworkOfflineException) {
-                clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
-                cleanupPendingTempArtifacts(activeItem)
-                speedTracker.remove("up_${activeItem.uploadId}")
-                val latestBytes = maxOf(
-                    activeItem.bytesUploaded,
-                    pendingUploadDao.findById(activeItem.uploadId)?.bytesUploaded ?: 0L
-                ).coerceAtMost(activeItem.fileSize)
-                val isOffline = pausedOrOffline is NetworkOfflineException
-                val pauseMsg = if (activeItem.uploadId in pausedUploadIds) null else pausedOrOffline.message
-                pendingUploadDao.upsert(
-                    activeItem.copy(
-                        stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
-                        bytesUploaded = latestBytes,
-                        status = SyncStatus.PENDING.name,
-                        lastError = pauseMsg
-                    )
-                )
-                upsertUploadTransferPreservingMeta(
-                    transferId = "up_${activeItem.uploadId}",
-                    fileInternalId = activeItem.uploadId,
-                    fileName = activeItem.originalFilename,
-                    mimeType = activeItem.mimeType,
-                    totalBytes = activeItem.fileSize,
-                    transferredBytes = latestBytes,
-                    speedBytesPerSec = 0L,
-                    status = if (isOffline) TransferStatus.WAITING_FOR_NETWORK.name else TransferStatus.PAUSED.name,
-                    errorMessage = pauseMsg,
-                    createdAt = activeItem.createdAt,
-                    updatedAt = System.currentTimeMillis()
-                )
-                if (tracked != null) {
-                    backupTrackedFileDao.upsert(
-                        tracked.copy(
-                            status = BackupFileStatus.QUEUED.name,
-                            lastError = null,
-                            updatedAt = System.currentTimeMillis()
+                sendResult.fold(
+                    onSuccess = { initialMsg ->
+                        val updatedPending = activeItem.copy(
+                            tempMessageId = initialMsg.messageId,
+                            telegramFileId = initialMsg.fileId,
+                            status = SyncStatus.UPLOADING.name
                         )
-                    )
-                }
-                return@coroutineScope false
+                        initialMsg.fileId?.let { fid ->
+                            uploadFileIdToMeta[fid] = activeItem.uploadId to activeItem.fileSize
+                        }
+                        activeUploadCancelMeta[activeItem.uploadId] = ActiveUploadMeta(
+                            chatId = channelId,
+                            tempMessageId = initialMsg.messageId,
+                            fileId = initialMsg.fileId
+                        )
+                        updateActiveUploadProgress(
+                            activeItem.uploadId,
+                            if (activeItem.fileSize > 0L) (activeItem.bytesUploaded.toFloat() / activeItem.fileSize.toFloat()).coerceIn(0f, 1f) else 0f
+                        )
+                        pendingUploadDao.upsert(updatedPending)
+
+                        if (!initialMsg.isSending) {
+                            watcherJob.cancel()
+                            Result.success(initialMsg)
+                        } else {
+                            tempMsgIdRef.set(initialMsg.messageId)
+                            fileIdRef.set(initialMsg.fileId?.toLong() ?: 0L)
+                            val resetNow = System.currentTimeMillis()
+                            lastHealthyMs.set(resetNow)
+                            windowStartMs.set(resetNow)
+                            windowStartBytes.set(uploadedBytesRef.get())
+
+                            val alreadyPromoted = pendingUploadDao.findById(updatedPending.uploadId) == null
+                            if (alreadyPromoted) {
+                                watcherJob.cancel()
+                                Result.success(initialMsg.copy(isSending = false))
+                            } else {
+                                val checkInterval = stallCheckIntervalMs.coerceIn(40L, 2_000L)
+                                val stallWatchdog = launch {
+                                    while (!completionDeferred.isCompleted) {
+                                        delay(checkInterval)
+                                        if (settingsRepository.getSnapshot().backupPaused || updatedPending.uploadId in pausedUploadIds) {
+                                            completionDeferred.complete(Result.failure(PauseRequestedException()))
+                                            break
+                                        }
+                                        if (pendingUploadDao.findById(updatedPending.uploadId) == null) {
+                                            completionDeferred.complete(Result.failure(CancellationException("Upload cancelled")))
+                                            break
+                                        }
+                                        val nowMs = System.currentTimeMillis()
+                                        val curSettings = settingsRepository.getSnapshot()
+                                        if (!networkMonitor.isOnline(wifiOnly = curSettings.wifiOnlyBackup)) {
+                                            completionDeferred.complete(Result.failure(NetworkOfflineException()))
+                                            break
+                                        }
+
+                                        // Evaluate window rate against active bytes in DB or update events
+                                        val curFileId = fileIdRef.get().toInt().takeIf { it > 0 }
+                                        val polledBytes = maxOf(
+                                            uploadedBytesRef.get(),
+                                            pendingUploadDao.findById(updatedPending.uploadId)?.bytesUploaded ?: 0L
+                                        )
+                                        uploadedBytesRef.set(polledBytes)
+
+                                        val dtWindow = nowMs - windowStartMs.get()
+                                        val dWindowBytes = polledBytes - windowStartBytes.get()
+                                        if (dtWindow >= 1_000L) {
+                                            val rateBps = (dWindowBytes * 1000L) / dtWindow.coerceAtLeast(1L)
+                                            if (rateBps >= STALL_MIN_BYTES_PER_SEC) {
+                                                lastHealthyMs.set(nowMs)
+                                            }
+                                            windowStartMs.set(nowMs)
+                                            windowStartBytes.set(polledBytes)
+                                        }
+
+                                        val conn = tdLibGateway.connectionStatus.value
+                                        val stalledDuration = nowMs - lastHealthyMs.get()
+                                        val expectedTotal = activeItem.fileSize
+                                        val notYetUploaded = expectedTotal <= 0L || polledBytes < expectedTotal
+                                        if (stalledDuration >= stallTimeoutMs && notYetUploaded) {
+                                            if (conn == ConnectionStatus.WAITING_FOR_NETWORK && !networkMonitor.isOnline(wifiOnly = false)) {
+                                                completionDeferred.complete(Result.failure(NetworkOfflineException()))
+                                            } else {
+                                                Log.w(
+                                                    TAG,
+                                                    "Upload stall detected uploadId=${activeItem.uploadId} fileId=$curFileId tempMsg=${initialMsg.messageId} uploaded=$polledBytes/$expectedTotal conn=$conn stalledMs=$stalledDuration attempt=${stallAttempt + 1}"
+                                                )
+                                                completionDeferred.complete(
+                                                    Result.failure(StallRetryException("Upload stalled while network healthy"))
+                                                )
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                                try {
+                                    completionDeferred.await()
+                                } finally {
+                                    stallWatchdog.cancel()
+                                    watcherJob.cancel()
+                                }
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        watcherJob.cancel()
+                        Result.failure(err)
+                    }
+                )
             }
 
-            var itemSucceeded = false
-            finalOutcome.fold(
-                onSuccess = { confirmedMsg ->
-                    val latestPending = pendingUploadDao.findById(activeItem.uploadId) ?: activeItem.copy(
-                        tempMessageId = confirmedMsg.messageId,
-                        telegramFileId = confirmedMsg.fileId ?: activeItem.telegramFileId
-                    )
-                    promotePendingUpload(latestPending, confirmedMsg)
-                    itemSucceeded = true
-                },
-                onFailure = { err ->
-                    val rawMsg = err.message ?: "Upload failed"
-                    val rateLimitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(
-                        code = (err as? com.example.telegram.TdLibException)?.code ?: 0,
-                        message = rawMsg
-                    )
-                    val msg = if (rateLimitSec != null) {
-                        "Telegram rate limit — queued to retry after ${rateLimitSec}s"
-                    } else {
-                        rawMsg
-                    }
-                    val nextStatus = if (rateLimitSec != null) SyncStatus.PENDING.name else SyncStatus.FAILED.name
-                    val nextTransferStatus = if (rateLimitSec != null) TransferStatus.PAUSED.name else TransferStatus.FAILED.name
-                    clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
-                    cleanupPendingTempArtifacts(activeItem)
-                    speedTracker.remove("up_${activeItem.uploadId}")
+            activeUploadCancelMeta.remove(activeItem.uploadId)
+            val err = attemptOutcome.exceptionOrNull()
+            if (err is StallRetryException) {
+                val curTempMsg = tempMsgIdRef.get()
+                val curFid = fileIdRef.get().toInt().takeIf { it > 0 }
+                runCatching { tdLibGateway.cancelUploadFile(channelId, curTempMsg, curFid) }
+                clearActiveUploadProgress(activeItem.uploadId, curFid)
+                speedTracker.remove("up_${activeItem.uploadId}")
+                stallAttempt++
+                if (stallAttempt < MAX_STALL_RETRY_ATTEMPTS) {
+                    val keptBytes = maxOf(
+                        activeItem.bytesUploaded,
+                        uploadedBytesRef.get(),
+                        pendingUploadDao.findById(activeItem.uploadId)?.bytesUploaded ?: 0L
+                    ).coerceAtMost(activeItem.fileSize)
                     pendingUploadDao.upsert(
                         activeItem.copy(
-                            stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
-                            status = nextStatus,
-                            retryCount = activeItem.retryCount + 1,
-                            lastError = msg
+                            bytesUploaded = keptBytes,
+                            status = SyncStatus.PENDING.name,
+                            lastError = "Retrying after stall"
                         )
                     )
                     upsertUploadTransferPreservingMeta(
@@ -1849,40 +1914,162 @@ class StorageRepository @Inject constructor(
                         fileName = activeItem.originalFilename,
                         mimeType = activeItem.mimeType,
                         totalBytes = activeItem.fileSize,
-                        transferredBytes = activeItem.bytesUploaded,
+                        transferredBytes = keptBytes,
                         speedBytesPerSec = 0L,
-                        status = nextTransferStatus,
-                        errorMessage = msg,
+                        status = TransferStatus.RETRYING.name,
+                        errorMessage = "Retrying after stall",
                         createdAt = activeItem.createdAt,
                         updatedAt = System.currentTimeMillis()
                     )
-                    if (tracked != null) {
-                        backupTrackedFileDao.upsert(
-                            tracked.copy(
-                                status = if (rateLimitSec != null) BackupFileStatus.QUEUED.name else BackupFileStatus.FAILED.name,
-                                lastError = msg,
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        )
-                        backupHistoryDao.insert(
-                            BackupHistoryEntity(
-                                historyId = UUID.randomUUID().toString(),
-                                eventType = BackupEventType.FAILED.name,
-                                fileName = tracked.fileName,
-                                relativePath = tracked.relativePath,
-                                fileSize = tracked.fileSize,
-                                status = if (rateLimitSec != null) "RETRY_QUEUED" else "FAILED",
-                                detail = msg
-                            )
-                        )
-                    }
+                    syncTdLibNetworkType()
+                    val backoffMs = (retryBackoffBaseMs shl (stallAttempt - 1)).coerceAtMost(12_000L)
+                    delay(backoffMs)
+                    continue
+                } else {
+                    finalOutcome = Result.failure(
+                        IllegalStateException("Upload stalled after $MAX_STALL_RETRY_ATTEMPTS retry attempts")
+                    )
+                    break
                 }
-            )
-            itemSucceeded
+            }
+
+            if (err is PauseRequestedException || err is NetworkOfflineException || err is CancellationException) {
+                val curTempMsg = tempMsgIdRef.get()
+                val curFid = fileIdRef.get().toInt().takeIf { it > 0 }
+                runCatching { tdLibGateway.cancelUploadFile(channelId, curTempMsg, curFid) }
+            }
+            finalOutcome = attemptOutcome
+            break
         }
+
+        val pausedOrOffline = finalOutcome.exceptionOrNull()
+        if (pausedOrOffline is CancellationException) {
+            clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+            val pausedNow = activeItem.uploadId in pausedUploadIds ||
+                transferRecordDao.findById("up_${activeItem.uploadId}")?.status == TransferStatus.PAUSED.name
+            if (!pausedNow) {
+                cleanupPendingTempArtifacts(activeItem)
+            }
+            speedTracker.remove("up_${activeItem.uploadId}")
+            return false
+        }
+        if (pausedOrOffline is PauseRequestedException || pausedOrOffline is NetworkOfflineException) {
+            clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+            cleanupPendingTempArtifacts(activeItem)
+            speedTracker.remove("up_${activeItem.uploadId}")
+            val latestBytes = maxOf(
+                activeItem.bytesUploaded,
+                pendingUploadDao.findById(activeItem.uploadId)?.bytesUploaded ?: 0L
+            ).coerceAtMost(activeItem.fileSize)
+            val isOffline = pausedOrOffline is NetworkOfflineException
+            val pauseMsg = if (activeItem.uploadId in pausedUploadIds) null else pausedOrOffline.message
+            pendingUploadDao.upsert(
+                activeItem.copy(
+                    stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
+                    bytesUploaded = latestBytes,
+                    status = SyncStatus.PENDING.name,
+                    lastError = pauseMsg
+                )
+            )
+            upsertUploadTransferPreservingMeta(
+                transferId = "up_${activeItem.uploadId}",
+                fileInternalId = activeItem.uploadId,
+                fileName = activeItem.originalFilename,
+                mimeType = activeItem.mimeType,
+                totalBytes = activeItem.fileSize,
+                transferredBytes = latestBytes,
+                speedBytesPerSec = 0L,
+                status = if (isOffline) TransferStatus.WAITING_FOR_NETWORK.name else TransferStatus.PAUSED.name,
+                errorMessage = pauseMsg,
+                createdAt = activeItem.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+            if (tracked != null) {
+                backupTrackedFileDao.upsert(
+                    tracked.copy(
+                        status = BackupFileStatus.QUEUED.name,
+                        lastError = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            return false
+        }
+
+        var itemSucceeded = false
+        finalOutcome.fold(
+            onSuccess = { confirmedMsg ->
+                val latestPending = pendingUploadDao.findById(activeItem.uploadId) ?: activeItem.copy(
+                    tempMessageId = confirmedMsg.messageId,
+                    telegramFileId = confirmedMsg.fileId ?: activeItem.telegramFileId
+                )
+                promotePendingUpload(latestPending, confirmedMsg)
+                itemSucceeded = true
+            },
+            onFailure = { err ->
+                val rawMsg = err.message ?: "Upload failed"
+                val rateLimitSec = com.example.telegram.TdLibRateLimitParser.parseRetryAfterSeconds(
+                    code = (err as? com.example.telegram.TdLibException)?.code ?: 0,
+                    message = rawMsg
+                )
+                val msg = if (rateLimitSec != null) {
+                    "Telegram rate limit — queued to retry after ${rateLimitSec}s"
+                } else {
+                    rawMsg
+                }
+                val nextStatus = if (rateLimitSec != null) SyncStatus.PENDING.name else SyncStatus.FAILED.name
+                val nextTransferStatus = if (rateLimitSec != null) TransferStatus.PAUSED.name else TransferStatus.FAILED.name
+                clearActiveUploadProgress(activeItem.uploadId, activeItem.telegramFileId)
+                cleanupPendingTempArtifacts(activeItem)
+                speedTracker.remove("up_${activeItem.uploadId}")
+                pendingUploadDao.upsert(
+                    activeItem.copy(
+                        stagedFilePath = if (activeItem.sourceUri.isNotBlank()) "" else activeItem.stagedFilePath,
+                        status = nextStatus,
+                        retryCount = activeItem.retryCount + 1,
+                        lastError = msg
+                    )
+                )
+                upsertUploadTransferPreservingMeta(
+                    transferId = "up_${activeItem.uploadId}",
+                    fileInternalId = activeItem.uploadId,
+                    fileName = activeItem.originalFilename,
+                    mimeType = activeItem.mimeType,
+                    totalBytes = activeItem.fileSize,
+                    transferredBytes = activeItem.bytesUploaded,
+                    speedBytesPerSec = 0L,
+                    status = nextTransferStatus,
+                    errorMessage = msg,
+                    createdAt = activeItem.createdAt,
+                    updatedAt = System.currentTimeMillis()
+                )
+                if (tracked != null) {
+                    backupTrackedFileDao.upsert(
+                        tracked.copy(
+                            status = if (rateLimitSec != null) BackupFileStatus.QUEUED.name else BackupFileStatus.FAILED.name,
+                            lastError = msg,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    backupHistoryDao.insert(
+                        BackupHistoryEntity(
+                            historyId = UUID.randomUUID().toString(),
+                            eventType = BackupEventType.FAILED.name,
+                            fileName = tracked.fileName,
+                            relativePath = tracked.relativePath,
+                            fileSize = tracked.fileSize,
+                            status = if (rateLimitSec != null) "RETRY_QUEUED" else "FAILED",
+                            detail = msg
+                        )
+                    )
+                }
+            }
+        )
+        return itemSucceeded
     }
 
     private class PauseRequestedException : Exception("Backup paused by user")
+    private class StallRetryException(message: String) : Exception(message)
     private class NetworkOfflineException(
         message: String = "Waiting for network connection to resume upload"
     ) : Exception(message)
@@ -2388,7 +2575,11 @@ class StorageRepository @Inject constructor(
         val fileId = activeDownloadFileIds.remove(internalId)
         if (fileId != null) {
             downloadFileIdToInternalId.remove(fileId)
-            runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+            transferCoordinator.cancelFullDownloadIfNoStream(
+                tdLibGateway = tdLibGateway,
+                fileId = fileId,
+                deleteIncompleteFile = false
+            )
             val current = _activeDownloadProgress.value.toMutableMap()
             current.remove(fileId)
             _activeDownloadProgress.value = current
@@ -2401,7 +2592,8 @@ class StorageRepository @Inject constructor(
         transferRecordDao.findById(dlTransferId)?.let { rec ->
             if (rec.status == TransferStatus.ACTIVE.name ||
                 rec.status == TransferStatus.PENDING.name ||
-                rec.status == TransferStatus.INITIALIZING.name
+                rec.status == TransferStatus.INITIALIZING.name ||
+                rec.status == TransferStatus.RETRYING.name
             ) {
                 transferRecordDao.upsert(
                     rec.copy(
@@ -2424,7 +2616,11 @@ class StorageRepository @Inject constructor(
         if (fileId != null) {
             downloadFileIdToInternalId.remove(fileId)
             scope.launch {
-                runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+                transferCoordinator.cancelFullDownloadIfNoStream(
+                    tdLibGateway = tdLibGateway,
+                    fileId = fileId,
+                    deleteIncompleteFile = false
+                )
             }
             val current = _activeDownloadProgress.value.toMutableMap()
             if (current.remove(fileId) != null) {
@@ -2690,10 +2886,10 @@ class StorageRepository @Inject constructor(
 
     suspend fun processPendingDownloads() = downloadProcessingMutex.withLock {
         withContext(Dispatchers.IO) {
-            val semaphore = Semaphore(3)
+            val semaphore = Semaphore(MAX_CONCURRENT_ACTIVE_DOWNLOADS)
             val attemptedThisCall = HashSet<String>()
             while (true) {
-                if (!isNetworkAvailable()) {
+                if (!ensureNetworkAvailableForTransfer(wifiOnly = false)) {
                     val waiting = transferRecordDao.getAllTransfers().filter { rec ->
                         rec.direction == TransferDirection.DOWNLOAD.name &&
                             (rec.status == TransferStatus.PENDING.name || rec.status == TransferStatus.RETRYING.name)
@@ -3188,7 +3384,7 @@ class StorageRepository @Inject constructor(
             }
         }
 
-        if (!isNetworkAvailable(wifiOnly = false)) {
+        if (!ensureNetworkAvailableForTransfer(wifiOnly = false)) {
             val offlineErr = NetworkOfflineException("Waiting for network connection to resume download")
             if (trackInTransfers) {
                 recordDownloadFailure(dlTransferId, entity, internalId, offlineErr, now)
@@ -3291,46 +3487,17 @@ class StorageRepository @Inject constructor(
             )
         }
 
-        activeDownloadFileIds[entity.internalId] = activeFileId
-        downloadFileIdToInternalId[activeFileId] = entity.internalId
-        var downloadResult = tdLibGateway.downloadFile(activeFileId, priority = priority)
+        val coordinatedOutcome = downloadWithCoordinationAndWatchdog(
+            entity = entity,
+            initialFileId = activeFileId,
+            priority = priority,
+            trackInTransfers = trackInTransfers,
+            dlTransferId = dlTransferId,
+            createdAtHint = now
+        )
+        activeFileId = coordinatedOutcome.resolvedFileId
 
-        // If cached TDLib fileId or Telegram file reference expired, force-refresh from message & remoteFileId.
-        if (downloadResult.isFailure) {
-            val firstErr = downloadResult.exceptionOrNull()
-            Log.w(TAG, "Initial downloadFile failed for ${entity.internalId} (fileId=$activeFileId): ${firstErr?.message}")
-            val remoteRefreshedId = entity.telegramRemoteFileId?.let {
-                tdLibGateway.refreshRemoteFileId(it).getOrNull()
-            }
-            val messageRefreshed = if (entity.telegramMessageId > 0L) {
-                tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
-            } else null
-
-            val candidateId = messageRefreshed?.fileId
-                ?: remoteRefreshedId?.takeIf { it != activeFileId }
-                ?: messageRefreshed?.remoteFileId?.let { tdLibGateway.refreshRemoteFileId(it).getOrNull() }
-
-            if (messageRefreshed != null) {
-                cloudFileDao.updateTelegramHandles(
-                    internalId = entity.internalId,
-                    fileId = messageRefreshed.fileId ?: candidateId,
-                    remoteFileId = messageRefreshed.remoteFileId,
-                    thumbFileId = messageRefreshed.thumbnailFileId,
-                    thumbRemoteFileId = messageRefreshed.thumbnailRemoteFileId,
-                    fileSize = messageRefreshed.fileSize
-                )
-            }
-
-            if (candidateId != null) {
-                downloadFileIdToInternalId.remove(activeFileId)
-                activeFileId = candidateId
-                activeDownloadFileIds[entity.internalId] = activeFileId
-                downloadFileIdToInternalId[activeFileId] = entity.internalId
-                downloadResult = tdLibGateway.downloadFile(activeFileId, priority = priority)
-            }
-        }
-
-        val downloadedPath = downloadResult.getOrElse { err ->
+        val downloadedPath = coordinatedOutcome.result.getOrElse { err ->
             Log.e(TAG, "downloadFile failed permanently for ${entity.internalId} (${entity.originalFilename}): ${err.message}", err)
             if (trackInTransfers) {
                 recordDownloadFailure(dlTransferId, entity, internalId, err, now)
@@ -3516,6 +3683,375 @@ class StorageRepository @Inject constructor(
         return Result.success(target)
     }
 
+    private data class CoordinatedDownloadOutcome(
+        val resolvedFileId: Int,
+        val result: Result<String>
+    )
+
+    private suspend fun refreshDownloadFileId(entity: CloudFileEntity, currentFileId: Int): Int? {
+        val remoteRefreshedId = entity.telegramRemoteFileId?.let {
+            tdLibGateway.refreshRemoteFileId(it).getOrNull()
+        }
+        val messageRefreshed = if (entity.telegramMessageId > 0L) {
+            tdLibGateway.getMessageFresh(entity.telegramChannelId, entity.telegramMessageId).getOrNull()
+        } else null
+
+        val candidateId = messageRefreshed?.fileId
+            ?: remoteRefreshedId?.takeIf { it != currentFileId }
+            ?: messageRefreshed?.remoteFileId?.let { tdLibGateway.refreshRemoteFileId(it).getOrNull() }
+
+        if (messageRefreshed != null) {
+            cloudFileDao.updateTelegramHandles(
+                internalId = entity.internalId,
+                fileId = messageRefreshed.fileId ?: candidateId,
+                remoteFileId = messageRefreshed.remoteFileId,
+                thumbFileId = messageRefreshed.thumbnailFileId,
+                thumbRemoteFileId = messageRefreshed.thumbnailRemoteFileId,
+                fileSize = messageRefreshed.fileSize
+            )
+        }
+        return candidateId
+    }
+
+    /**
+     * Drives a full-file TDLib download under [TdLibFileTransferCoordinator] using event-driven
+     * `updateFile` progress + `getFileStatus` verification + stall detection (`< 5 KB/s` or 0 progress
+     * delta for [stallTimeoutMs] while network is healthy) and exponential backoff retries from
+     * TDLib's valid downloaded prefix.
+     */
+    private suspend fun downloadWithCoordinationAndWatchdog(
+        entity: CloudFileEntity,
+        initialFileId: Int,
+        priority: Int,
+        trackInTransfers: Boolean,
+        dlTransferId: String,
+        createdAtHint: Long
+    ): CoordinatedDownloadOutcome {
+        var activeFileId = initialFileId
+        var refreshedOnce = false
+        var stallAttempt = 0
+
+        activeDownloadFileIds[entity.internalId] = activeFileId
+        downloadFileIdToInternalId[activeFileId] = entity.internalId
+        transferCoordinator.beginFullDownload(activeFileId, priority)
+
+        try {
+            while (true) {
+                if (!ensureNetworkAvailableForTransfer(wifiOnly = false)) {
+                    return CoordinatedDownloadOutcome(
+                        resolvedFileId = activeFileId,
+                        result = Result.failure(NetworkOfflineException("Waiting for network connection to resume download"))
+                    )
+                }
+
+                // Re-assert continuous full-file download (offset=prefix, limit=0) so any prior stream
+                // range limit does not strand the download partway.
+                val preStatus = tdLibGateway.getFileStatus(activeFileId).getOrNull()
+                if (preStatus != null &&
+                    preStatus.isDownloadingCompleted &&
+                    preStatus.localPath.isNotBlank() &&
+                    File(preStatus.localPath).let { it.exists() && it.length() > 0L }
+                ) {
+                    return CoordinatedDownloadOutcome(activeFileId, Result.success(preStatus.localPath))
+                }
+                val resumeOffset = preStatus?.takeIf { it.downloadOffset == 0L }?.downloadedPrefixSize ?: 0L
+                transferCoordinator.ensureFullDownloadContinuous(
+                    tdLibGateway = tdLibGateway,
+                    fileId = activeFileId,
+                    priority = priority,
+                    offset = resumeOffset
+                )
+
+                val downloadedBytesRef = AtomicLong(resumeOffset)
+                val lastHealthyMs = AtomicLong(System.currentTimeMillis())
+                val windowStartMs = AtomicLong(System.currentTimeMillis())
+                val windowStartBytes = AtomicLong(resumeOffset)
+                val abortDeferred = CompletableDeferred<Throwable>()
+
+                val attemptResult: Result<String> = coroutineScope {
+                    val dlDeferred = async {
+                        tdLibGateway.downloadFile(activeFileId, priority = priority)
+                    }
+
+                    val progressWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                        tdLibGateway.updates.collect { event ->
+                            if (event is TdLibUpdateEvent.FileProgress && event.fileId == activeFileId) {
+                                val nowMs = System.currentTimeMillis()
+                                val prev = downloadedBytesRef.get()
+                                val cur = maxOf(prev, event.downloadedSize)
+                                downloadedBytesRef.set(cur)
+                                if (event.isDownloadingCompleted || cur > prev) {
+                                    val wStart = windowStartMs.get()
+                                    val wBytes = windowStartBytes.get()
+                                    val dt = nowMs - wStart
+                                    val dBytes = cur - wBytes
+                                    val rateBps = if (dt >= 500L) (dBytes * 1000L) / dt else Long.MAX_VALUE
+                                    if (event.isDownloadingCompleted || rateBps >= STALL_MIN_BYTES_PER_SEC) {
+                                        lastHealthyMs.set(nowMs)
+                                        if (dt >= 1_000L) {
+                                            windowStartMs.set(nowMs)
+                                            windowStartBytes.set(cur)
+                                        }
+                                    }
+                                }
+                                if (event.isDownloadingCompleted &&
+                                    event.localPath.isNotBlank() &&
+                                    File(event.localPath).let { it.exists() && it.length() > 0L }
+                                ) {
+                                    lastHealthyMs.set(nowMs)
+                                }
+                            }
+                        }
+                    }
+
+                    val checkInterval = stallCheckIntervalMs.coerceIn(40L, 2_000L)
+                    val watchdogJob = launch {
+                        while (dlDeferred.isActive) {
+                            delay(checkInterval)
+                            if (trackInTransfers) {
+                                val rec = transferRecordDao.findById(dlTransferId)
+                                if (rec?.status == TransferStatus.PAUSED.name) {
+                                    abortDeferred.complete(CancellationException("Download paused"))
+                                    break
+                                }
+                                if (rec?.status == TransferStatus.CANCELLED.name) {
+                                    abortDeferred.complete(CancellationException("Download cancelled"))
+                                    break
+                                }
+                            }
+                            if (!networkMonitor.isOnline(wifiOnly = false)) {
+                                abortDeferred.complete(
+                                    NetworkOfflineException("Waiting for network connection to resume download")
+                                )
+                                break
+                            }
+
+                            val status = tdLibGateway.getFileStatus(activeFileId).getOrNull()
+                            val nowMs = System.currentTimeMillis()
+                            if (status != null) {
+                                val verifiedCur = maxOf(
+                                    downloadedBytesRef.get(),
+                                    status.downloadedSize,
+                                    if (status.downloadOffset == 0L) status.downloadedPrefixSize else 0L
+                                )
+                                downloadedBytesRef.set(verifiedCur)
+
+                                val expectedTotal = maxOf(entity.fileSize, status.expectedSize, status.size)
+                                if (status.isDownloadingCompleted &&
+                                    status.localPath.isNotBlank() &&
+                                    File(status.localPath).let { it.exists() && it.length() > 0L }
+                                ) {
+                                    lastHealthyMs.set(nowMs)
+                                    // Give synchronous completion a short moment to deliver Result cleanly
+                                    delay(250L)
+                                    if (dlDeferred.isActive) {
+                                        abortDeferred.complete(CompletedViaStatusException(status.localPath))
+                                        break
+                                    }
+                                }
+
+                                // Recover automatically if a stream range request paused full download
+                                if (!status.isDownloadingCompleted &&
+                                    !status.isDownloadingActive &&
+                                    !transferCoordinator.hasActiveStream(activeFileId)
+                                ) {
+                                    val nextOffset = if (status.downloadOffset == 0L) status.downloadedPrefixSize else 0L
+                                    transferCoordinator.ensureFullDownloadContinuous(
+                                        tdLibGateway = tdLibGateway,
+                                        fileId = activeFileId,
+                                        priority = priority,
+                                        offset = nextOffset
+                                    )
+                                }
+
+                                if (trackInTransfers && verifiedCur > 0L && expectedTotal > 0L) {
+                                    val curProgress = _activeDownloadProgress.value.toMutableMap()
+                                    curProgress[activeFileId] = (verifiedCur.toFloat() / expectedTotal.toFloat()).coerceIn(0f, 1f)
+                                    _activeDownloadProgress.value = curProgress
+                                }
+
+                                val dtWindow = nowMs - windowStartMs.get()
+                                val dWindowBytes = verifiedCur - windowStartBytes.get()
+                                if (dtWindow >= 1_000L) {
+                                    val rateBps = (dWindowBytes * 1000L) / dtWindow.coerceAtLeast(1L)
+                                    if (rateBps >= STALL_MIN_BYTES_PER_SEC) {
+                                        lastHealthyMs.set(nowMs)
+                                    }
+                                    if (trackInTransfers && dWindowBytes > 0L) {
+                                        val lastWrite = downloadDbThrottleMs[dlTransferId] ?: 0L
+                                        if (nowMs - lastWrite >= 350L) {
+                                            downloadDbThrottleMs[dlTransferId] = nowMs
+                                            val computedSpeed = speedTracker.recordAndComputeBps(dlTransferId, verifiedCur, nowMs)
+                                            transferRecordDao.findById(dlTransferId)?.let { curRec ->
+                                                if (curRec.status == TransferStatus.ACTIVE.name || curRec.status == TransferStatus.INITIALIZING.name) {
+                                                    transferRecordDao.upsert(
+                                                        curRec.copy(
+                                                            transferredBytes = verifiedCur.coerceAtMost(expectedTotal.coerceAtLeast(verifiedCur)),
+                                                            totalBytes = maxOf(curRec.totalBytes, expectedTotal),
+                                                            speedBytesPerSec = computedSpeed,
+                                                            status = TransferStatus.ACTIVE.name,
+                                                            updatedAt = nowMs
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    windowStartMs.set(nowMs)
+                                    windowStartBytes.set(verifiedCur)
+                                }
+                            }
+
+                            val stalledMs = nowMs - lastHealthyMs.get()
+                            if (stalledMs >= stallTimeoutMs) {
+                                if (tdLibGateway.connectionStatus.value == ConnectionStatus.WAITING_FOR_NETWORK &&
+                                    !networkMonitor.isOnline(wifiOnly = false)
+                                ) {
+                                    abortDeferred.complete(
+                                        NetworkOfflineException("Waiting for network connection to resume download")
+                                    )
+                                } else {
+                                    Log.w(
+                                        TAG,
+                                        "Download stall detected internalId=${entity.internalId} fileId=$activeFileId bytes=${downloadedBytesRef.get()}/${entity.fileSize} conn=${tdLibGateway.connectionStatus.value} stalledMs=$stalledMs attempt=${stallAttempt + 1}"
+                                    )
+                                    abortDeferred.complete(
+                                        StallRetryException("Download stalled while network healthy")
+                                    )
+                                }
+                                break
+                            }
+                        }
+                    }
+
+                    val outcome = try {
+                        kotlinx.coroutines.selects.select<Result<String>> {
+                            dlDeferred.onAwait { res -> res }
+                            abortDeferred.onAwait { reason ->
+                                if (reason is CompletedViaStatusException) {
+                                    Result.success(reason.localPath)
+                                } else {
+                                    dlDeferred.cancel()
+                                    Result.failure(reason)
+                                }
+                            }
+                        }
+                    } finally {
+                        watchdogJob.cancel()
+                        progressWatcher.cancel()
+                        if (dlDeferred.isActive) dlDeferred.cancel()
+                    }
+                    outcome
+                }
+
+                val err = attemptResult.exceptionOrNull()
+                if (err is CancellationException || err is NetworkOfflineException) {
+                    transferCoordinator.cancelFullDownloadIfNoStream(
+                        tdLibGateway = tdLibGateway,
+                        fileId = activeFileId,
+                        deleteIncompleteFile = false
+                    )
+                    return CoordinatedDownloadOutcome(activeFileId, Result.failure(err))
+                }
+
+                if (err is StallRetryException) {
+                    stallAttempt++
+                    transferCoordinator.cancelFullDownloadIfNoStream(
+                        tdLibGateway = tdLibGateway,
+                        fileId = activeFileId,
+                        deleteIncompleteFile = false
+                    )
+                    if (stallAttempt < MAX_STALL_RETRY_ATTEMPTS) {
+                        if (trackInTransfers) {
+                            val curRec = transferRecordDao.findById(dlTransferId)
+                            transferRecordDao.upsert(
+                                TransferRecordEntity(
+                                    transferId = dlTransferId,
+                                    fileInternalId = entity.internalId,
+                                    fileName = entity.originalFilename,
+                                    mimeType = entity.mimeType,
+                                    direction = TransferDirection.DOWNLOAD.name,
+                                    totalBytes = entity.fileSize.coerceAtLeast(curRec?.totalBytes ?: 0L),
+                                    transferredBytes = maxOf(curRec?.transferredBytes ?: 0L, downloadedBytesRef.get()),
+                                    speedBytesPerSec = 0L,
+                                    status = TransferStatus.RETRYING.name,
+                                    errorMessage = "Retrying after stall",
+                                    createdAt = curRec?.createdAt ?: createdAtHint,
+                                    updatedAt = System.currentTimeMillis(),
+                                    source = curRec?.source?.ifBlank { TransferMetadataHelper.SOURCE_CLOUD } ?: TransferMetadataHelper.SOURCE_CLOUD,
+                                    destination = curRec?.destination.orEmpty(),
+                                    category = curRec?.category?.ifBlank { TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename).name }
+                                        ?: TransferMetadataHelper.resolveCategory(entity.mimeType, entity.originalFilename).name,
+                                    isKeepOffline = curRec?.isKeepOffline ?: false,
+                                    retryCount = (curRec?.retryCount ?: 0) + 1,
+                                    idempotencyKey = curRec?.idempotencyKey ?: TransferMetadataHelper.downloadIdempotencyKey(entity.internalId)
+                                )
+                            )
+                        }
+                        syncTdLibNetworkType()
+                        val candidateId = refreshDownloadFileId(entity, activeFileId)
+                        if (candidateId != null && candidateId != activeFileId) {
+                            transferCoordinator.endFullDownload(activeFileId)
+                            downloadFileIdToInternalId.remove(activeFileId)
+                            activeFileId = candidateId
+                            activeDownloadFileIds[entity.internalId] = activeFileId
+                            downloadFileIdToInternalId[activeFileId] = entity.internalId
+                            transferCoordinator.beginFullDownload(activeFileId, priority)
+                        }
+                        val backoffMs = (retryBackoffBaseMs shl (stallAttempt - 1)).coerceAtMost(12_000L)
+                        delay(backoffMs)
+                        if (trackInTransfers) {
+                            transferRecordDao.findById(dlTransferId)?.let { rec ->
+                                if (rec.status == TransferStatus.RETRYING.name) {
+                                    transferRecordDao.upsert(
+                                        rec.copy(
+                                            status = TransferStatus.ACTIVE.name,
+                                            errorMessage = null,
+                                            updatedAt = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    return CoordinatedDownloadOutcome(
+                        resolvedFileId = activeFileId,
+                        result = Result.failure(
+                            IllegalStateException("Download stalled after $MAX_STALL_RETRY_ATTEMPTS retry attempts")
+                        )
+                    )
+                }
+
+                // Expired fileId / remote ref refresh once on non-stall error
+                if (attemptResult.isFailure && !refreshedOnce) {
+                    refreshedOnce = true
+                    Log.w(TAG, "Initial downloadFile failed for ${entity.internalId} (fileId=$activeFileId): ${err?.message}")
+                    val candidateId = refreshDownloadFileId(entity, activeFileId)
+                    if (candidateId != null) {
+                        if (candidateId != activeFileId) {
+                            transferCoordinator.endFullDownload(activeFileId)
+                            downloadFileIdToInternalId.remove(activeFileId)
+                            activeFileId = candidateId
+                            activeDownloadFileIds[entity.internalId] = activeFileId
+                            downloadFileIdToInternalId[activeFileId] = entity.internalId
+                            transferCoordinator.beginFullDownload(activeFileId, priority)
+                        }
+                        continue
+                    }
+                }
+
+                return CoordinatedDownloadOutcome(activeFileId, attemptResult)
+            }
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                transferCoordinator.endFullDownload(activeFileId)
+            }
+        }
+    }
+
+    private class CompletedViaStatusException(val localPath: String) : Exception()
+
     private suspend fun resolveLiveTdLibFile(
         entity: CloudFileEntity,
         forceRefresh: Boolean = false
@@ -3589,13 +4125,15 @@ class StorageRepository @Inject constructor(
         val entity = cloudFileDao.getFileById(internalId) ?: return@withContext
         if (entity.isClientEncrypted || entity.isOfflinePinned) return@withContext
         val (liveFileId, resolvedSize) = resolveLiveTdLibFile(entity, forceRefresh = false) ?: return@withContext
+        if (transferCoordinator.hasActiveFullDownload(liveFileId)) return@withContext
         val status = tdLibGateway.getFileStatus(liveFileId).getOrNull()
         if (status != null && (status.isDownloadingCompleted || status.downloadedPrefixSize >= bytes)) {
             return@withContext
         }
         val limit = if (resolvedSize > 0L) minOf(bytes, resolvedSize) else bytes
         runCatching {
-            tdLibGateway.downloadFileRange(
+            transferCoordinator.requestStreamRange(
+                tdLibGateway = tdLibGateway,
                 fileId = liveFileId,
                 priority = 1,
                 offset = 0L,
@@ -4002,14 +4540,23 @@ class StorageRepository @Inject constructor(
             }
         }
 
-        val activeDlId = activeDownloadFileIds.remove(internalId)
+        val activeDlId = activeDownloadFileIds[internalId]
         val tdFileId = explicitTdLibFileId ?: activeDlId ?: entity?.telegramFileId
-        if (activeDownloadJobs.containsKey(internalId)) {
-            cancelActiveDownload(internalId)
-        }
-        if (tdFileId != null && (entity == null || !entity.isOfflinePinned)) {
-            runCatching { tdLibGateway.cancelDownloadFile(tdFileId) }
-            runCatching { tdLibGateway.deleteTdLibFile(tdFileId) }
+        val isTrackedOrActiveDownload = trackedDownloadIds.contains(internalId) ||
+            activeDownloadJobs.containsKey(internalId) ||
+            (tdFileId != null && transferCoordinator.hasActiveFullDownload(tdFileId))
+        if (!isTrackedOrActiveDownload) {
+            activeDownloadFileIds.remove(internalId)
+            if (activeDownloadJobs.containsKey(internalId)) {
+                cancelActiveDownload(internalId)
+            }
+            if (tdFileId != null && (entity == null || !entity.isOfflinePinned)) {
+                transferCoordinator.cancelFullDownloadIfNoStream(
+                    tdLibGateway = tdLibGateway,
+                    fileId = tdFileId,
+                    deleteIncompleteFile = true
+                )
+            }
         }
     }
 
@@ -5081,6 +5628,16 @@ class StorageRepository @Inject constructor(
     }
 
     suspend fun cancelPendingUpload(uploadId: String) = withContext(Dispatchers.IO) {
+        pausedUploadIds.remove(uploadId)
+        activeUploadIds.remove(uploadId)
+        val activeMeta = activeUploadCancelMeta.remove(uploadId)
+        if (activeMeta != null) {
+            runCatching {
+                tdLibGateway.cancelUploadFile(activeMeta.chatId, activeMeta.tempMessageId, activeMeta.fileId)
+            }
+        }
+        activeUploadJobs.remove(uploadId)?.cancel()
+
         val pending = pendingUploadDao.findById(uploadId)
             ?: pendingUploadDao.getActionableUploads().find { it.uploadId == uploadId }
         val existingRecord = transferRecordDao.findById("up_$uploadId")
@@ -5252,6 +5809,13 @@ class StorageRepository @Inject constructor(
                 )
             }
             clearActiveUploadProgress(uploadId, pending?.telegramFileId)
+            val cancelMeta = activeUploadCancelMeta.remove(uploadId)
+            if (cancelMeta != null) {
+                runCatching {
+                    tdLibGateway.cancelUploadFile(cancelMeta.chatId, cancelMeta.tempMessageId, cancelMeta.fileId)
+                }
+            }
+            activeUploadJobs.remove(uploadId)?.cancel()
         } else if (transferId.startsWith("dl_")) {
             val rec = transferRecordDao.findById(transferId)
             val internalId = rec?.fileInternalId ?: transferId.removePrefix("dl_")
@@ -5271,7 +5835,11 @@ class StorageRepository @Inject constructor(
             val fileId = activeDownloadFileIds.remove(internalId)
             if (fileId != null) {
                 downloadFileIdToInternalId.remove(fileId)
-                runCatching { tdLibGateway.cancelDownloadFile(fileId) }
+                transferCoordinator.cancelFullDownloadIfNoStream(
+                    tdLibGateway = tdLibGateway,
+                    fileId = fileId,
+                    deleteIncompleteFile = false
+                )
                 val current = _activeDownloadProgress.value.toMutableMap()
                 current.remove(fileId)
                 _activeDownloadProgress.value = current
@@ -5771,7 +6339,11 @@ class StorageRepository @Inject constructor(
         activeDownloadJobs.clear()
         activeDownloadFileIds.clear()
         downloadFileIdToInternalId.clear()
+        activeUploadJobs.values.forEach { it.cancel() }
+        activeUploadJobs.clear()
+        activeUploadCancelMeta.clear()
         activeUploadIds.clear()
+        transferCoordinator.clear()
         speedTracker.clear()
         downloadDbThrottleMs.clear()
         trackedDownloadIds.clear()
@@ -6101,6 +6673,14 @@ class StorageRepository @Inject constructor(
         private const val TAG = "StorageRepository"
         private const val MAX_IN_MEMORY_IMAGE_BYTES = 20L * 1024L * 1024L
         const val MAX_TELEGRAM_UPLOAD_BYTES = 2_000L * 1024L * 1024L
+        private const val MAX_CONCURRENT_ACTIVE_DOWNLOADS = 2
+        private const val MAX_CONCURRENT_ACTIVE_UPLOADS = 2
+        private const val DEFAULT_STALL_TIMEOUT_MS = 18_000L
+        private const val DEFAULT_STALL_CHECK_INTERVAL_MS = 2_000L
+        private const val DEFAULT_RETRY_BACKOFF_BASE_MS = 1_500L
+        private const val STALL_MIN_BYTES_PER_SEC = 5L * 1024L
+        private const val MAX_STALL_RETRY_ATTEMPTS = 4
+        private const val TDLIB_WAKE_WAIT_MS = 1_200L
         private const val INTENT_GALLERY = "GALLERY"
         private const val INTENT_OFFLINE = "OFFLINE"
         private const val INTENT_BOTH = "BOTH"

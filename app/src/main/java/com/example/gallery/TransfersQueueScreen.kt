@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -822,7 +823,7 @@ fun TransfersQueueScreen(
             // 3. Scrollable pill filter track: All / Uploads / Downloads / Completed / Failed
             item(key = "transfers_tabs_row") {
                 Spacer(Modifier.height(6.dp))
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp)
@@ -835,12 +836,16 @@ fun TransfersQueueScreen(
                         .padding(4.dp)
                         .testTag("transfers_tabs_row")
                 ) {
+                    val isCompactWidth = maxWidth < 400.dp
+                    val pillHorizontalPad = if (isCompactWidth) 11.dp else 13.dp
+                    val pillFontSize = if (isCompactWidth) 12.5.sp else 13.sp
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxSize()
                             .horizontalScroll(rememberScrollState())
+                            .padding(end = 2.dp)
                     ) {
                         TransfersTab.entries.forEach { tab ->
                             val selected = selectedTab == tab
@@ -857,16 +862,17 @@ fun TransfersQueueScreen(
                                     .clip(CircleShape)
                                     .background(if (selected) theme.accent else Color.Transparent)
                                     .clickable(role = Role.Tab, onClick = { selectedTab = tab })
-                                    .padding(horizontal = 16.dp)
+                                    .padding(horizontal = pillHorizontalPad)
                                     .testTag("transfers_tab_${tab.name.lowercase()}")
                             ) {
                                 Text(
                                     text = labelText,
                                     fontFamily = RobotoBoldFontFamily,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                                    fontSize = 13.5.sp,
+                                    fontSize = pillFontSize,
                                     color = if (selected) Color.White else theme.secondary,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -1299,7 +1305,12 @@ private fun TransferQueueRow(
         TransferRowState.ACTIVE_UPLOAD, TransferRowState.ACTIVE_DOWNLOAD, TransferRowState.RETRYING -> {
             val pair = TransfersQueueMapper.formatCompactPair(item.transferredBytes, item.totalBytes)
             val eta = TransfersQueueMapper.formatEta(item.remainingBytes, item.speedBytesPerSec)
-            val prefix = if (item.state == TransferRowState.RETRYING) "Retrying · " else ""
+            val prefix = if (item.state == TransferRowState.RETRYING) {
+                val reason = item.errorMessage?.takeIf { it.isNotBlank() } ?: "Retrying after stall"
+                "$reason · "
+            } else {
+                ""
+            }
             buildString {
                 append(prefix)
                 append(pair)

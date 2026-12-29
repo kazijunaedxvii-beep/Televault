@@ -12,6 +12,8 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.R
 import com.example.core.prefs.AppSettingsRepository
+import com.example.core.util.NotificationTextFormatter
+import com.example.core.util.withTransferWakeLocks
 import com.example.storage.StorageRepository
 import com.example.sync.ChannelSyncEngine
 import com.example.telegram.TelegramAuthManager
@@ -57,22 +59,25 @@ class BackupWorker @AssistedInject constructor(
             // Android 12/14/15 ForegroundServiceStartNotAllowedException when started from restricted bg state
         }
 
-        val hasAnySources = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
-        if ((anyAutoEnabled || forceScan) && hasAnySources) {
-            backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = forceScan)
-        }
+        val uploadRes = withTransferWakeLocks(applicationContext, "TeleVault:BackupWorker") {
+            val hasAnySources = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
+            if ((anyAutoEnabled || forceScan) && hasAnySources) {
+                backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = forceScan)
+            }
 
-        val uploadRes = storageRepository.processPendingUploads()
-        if (settings.lastSyncTimestamp == 0L) {
-            channelSyncEngine.reconstructFromChannelHistory()
-        }
+            val res = storageRepository.processPendingUploads()
+            if (settings.lastSyncTimestamp == 0L) {
+                channelSyncEngine.reconstructFromChannelHistory()
+            }
 
-        if (anyAutoEnabled && !settings.backupPaused && hasAnySources) {
-            backupScheduler.scheduleTreeContentTriggers(
-                folderUris = settings.backupFolderUris,
-                wifiOnly = settings.wifiOnlyBackup,
-                includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
-            )
+            if (anyAutoEnabled && !settings.backupPaused && hasAnySources) {
+                backupScheduler.scheduleTreeContentTriggers(
+                    folderUris = settings.backupFolderUris,
+                    wifiOnly = settings.wifiOnlyBackup,
+                    includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
+                )
+            }
+            res
         }
 
         val stillPending = storageRepository.hasActionableUploads()
@@ -153,7 +158,17 @@ class UploadNowWorker @AssistedInject constructor(
             return if (runAttemptCount < 6) Result.retry() else Result.failure()
         }
 
-        val res = storageRepository.processPendingUploads()
+        try {
+            setForeground(createForegroundInfo("Uploading files to Telegram cloud..."))
+        } catch (_: SecurityException) {
+            // Continue in background quota when foreground permission is restricted.
+        } catch (_: IllegalStateException) {
+            // Avoid ForegroundServiceStartNotAllowedException from restricted background starts.
+        }
+
+        val res = withTransferWakeLocks(applicationContext, "TeleVault:UploadNowWorker") {
+            storageRepository.processPendingUploads()
+        }
         val stillPending = storageRepository.hasActionableUploads()
         return when {
             res.isFailure || (stillPending && !settingsRepository.getSnapshot().backupPaused) -> {
@@ -161,6 +176,31 @@ class UploadNowWorker @AssistedInject constructor(
             }
             else -> Result.success()
         }
+    }
+
+    private fun createForegroundInfo(text: String): ForegroundInfo {
+        BackupWorker.ensureNotificationChannel(applicationContext)
+        val notification = NotificationCompat.Builder(applicationContext, BackupWorker.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_televault_notification)
+            .setContentTitle(NotificationTextFormatter.bold(applicationContext.getString(R.string.app_name)))
+            .setContentText(NotificationTextFormatter.bold(text))
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notification)
+        }
+    }
+
+    companion object {
+        private const val NOTIFICATION_ID = 4103
     }
 }
 

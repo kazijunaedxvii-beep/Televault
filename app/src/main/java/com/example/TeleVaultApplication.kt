@@ -20,9 +20,13 @@ import com.example.gallery.DeviceMediaThumbnailFetcher
 import com.example.gallery.DeviceMediaThumbnailKeyer
 import android.content.ComponentCallbacks2
 import coil.Coil
+import com.example.core.network.NetworkConnectivityMonitor
 import com.example.storage.MediaPreloadManager
 import com.example.storage.StorageRepository
+import com.example.telegram.TdLibGateway
+import com.example.telegram.TdNetworkType
 import com.example.viewer.ResilientImageDecoder
+import kotlinx.coroutines.flow.distinctUntilChanged
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +64,12 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
 
     @Inject
     lateinit var mediaPreloadManager: MediaPreloadManager
+
+    @Inject
+    lateinit var networkMonitor: NetworkConnectivityMonitor
+
+    @Inject
+    lateinit var tdLibGateway: TdLibGateway
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -104,33 +114,36 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
     }
 
     private fun registerTransferNetworkCallback() {
-        runCatching {
-            val connectivityManager = getSystemService(android.net.ConnectivityManager::class.java) ?: return
-            val request = android.net.NetworkRequest.Builder()
-                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager.registerNetworkCallback(
-                request,
-                object : android.net.ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: android.net.Network) {
-                        appScope.launch {
-                            val settings = settingsRepository.getSnapshot()
-                            if (settings.backupPaused) return@launch
-                            val (resumedUploads, resumedDownloads) = storageRepository.resumeNetworkWaitingTransfers()
-                            if (resumedDownloads || storageRepository.hasActionableDownloads()) {
-                                com.example.storage.TransferDownloadWorker.enqueue(this@TeleVaultApplication)
-                            }
-                            if (settings.selectedChannelId != null &&
-                                (resumedUploads || storageRepository.hasActionableUploads())
-                            ) {
-                                backupScheduler.triggerImmediateUpload(wifiOnly = false)
-                            }
-                        }
-                    }
+        appScope.launch {
+            runCatching {
+                tdLibGateway.setNetworkType(networkMonitor.currentTdNetworkType())
+            }
+        }
+        appScope.launch {
+            networkMonitor.networkTypeFlow
+                .distinctUntilChanged()
+                .collect { tdNetType ->
+                    runCatching { tdLibGateway.setNetworkType(tdNetType) }
                 }
-            )
-        }.onFailure { err ->
-            android.util.Log.w("TeleVaultApp", "Failed to register transfer connectivity callback", err)
+        }
+        appScope.launch {
+            networkMonitor.networkRegainEvents.collect { tdNetType ->
+                if (tdNetType == TdNetworkType.NONE) return@collect
+                runCatching { tdLibGateway.setNetworkType(tdNetType) }
+                val settings = settingsRepository.getSnapshot()
+                if (settings.backupPaused) return@collect
+                val (resumedUploads, resumedDownloads) = storageRepository.resumeNetworkWaitingTransfers()
+                if (resumedDownloads || storageRepository.hasActionableDownloads()) {
+                    com.example.storage.TransferDownloadWorker.enqueue(this@TeleVaultApplication)
+                    launch { storageRepository.processPendingDownloads() }
+                }
+                if (settings.selectedChannelId != null &&
+                    (resumedUploads || storageRepository.hasActionableUploads())
+                ) {
+                    backupScheduler.triggerImmediateUpload(wifiOnly = false)
+                    launch { storageRepository.processPendingUploads() }
+                }
+            }
         }
     }
 

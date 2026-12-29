@@ -37,6 +37,14 @@ enum class ConnectionStatus {
     WAITING_FOR_NETWORK
 }
 
+enum class TdNetworkType {
+    WIFI,
+    MOBILE,
+    MOBILE_ROAMING,
+    OTHER,
+    NONE
+}
+
 @Immutable
 data class TelegramUserInfo(
     val id: Long,
