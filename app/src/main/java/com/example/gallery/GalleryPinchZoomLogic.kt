@@ -102,6 +102,86 @@ object GalleryPinchZoomLogic {
         return pivot.coerceIn(0.12f, 0.88f)
     }
 
+    private val SETTLED_TILE_BUCKETS_PX = intArrayOf(240, 320, 360, 420, 560)
+
+    /**
+     * Computes a bucketed pixel decode target matched to the settled grid column width so
+     * 2-column grids render sharper thumbnails while 4-5 column grids save RAM and decode time.
+     * Kept separate from [computeSharedThumbnailBucketPx] to preserve existing contracts.
+     */
+    fun computeSettledTileBucketPx(containerWidthPx: Float, columnCount: Int): Int {
+        if (!containerWidthPx.isFinite() || containerWidthPx <= 0f) {
+            return SHARED_THUMB_BUCKET_PHONE_PX
+        }
+        val safeCols = clampColumns(columnCount)
+        val rawTilePx = containerWidthPx / safeCols.toFloat()
+        return SETTLED_TILE_BUCKETS_PX.firstOrNull { it >= rawTilePx }
+            ?: SETTLED_TILE_BUCKETS_PX.last()
+    }
+
+    /**
+     * Returns ordered resolution buckets to probe in Coil's memory cache when building a
+     * `placeholderMemoryCacheKey` during or after a column resize (`5 <-> 2`), ensuring
+     * zooming never flashes blank while a sharper decode finishes in the background.
+     */
+    fun buildPlaceholderTierCandidates(
+        containerWidthPx: Float,
+        activeColumns: Int,
+        previousColumns: Int?
+    ): List<Int> {
+        val ordered = LinkedHashSet<Int>(6)
+        val activeBucket = computeSettledTileBucketPx(containerWidthPx, activeColumns)
+        if (previousColumns != null) {
+            ordered.add(computeSettledTileBucketPx(containerWidthPx, previousColumns))
+        }
+        ordered.add(activeBucket)
+        ordered.add(computeSharedThumbnailBucketPx(containerWidthPx))
+        for (bucket in SETTLED_TILE_BUCKETS_PX) {
+            ordered.add(bucket)
+        }
+        return ordered.toList()
+    }
+
+    /** GPU-only proportional scale & crossfade transforms for dual-grid column morphs. */
+    data class DualMorphTransform(
+        val outgoingScale: Float,
+        val outgoingAlpha: Float,
+        val incomingScale: Float,
+        val incomingAlpha: Float
+    )
+
+    /**
+     * Computes synchronized reciprocal scale and crossfade values between [fromColumns] and
+     * [toColumns] at normalized progress [progress] in `[0f, 1f]` (no overshoot).
+     *
+     * At every progress frame, outgoing and incoming tile world sizes stay closely aligned:
+     * - `3 -> 2`: outgoing grows `1.0 -> 1.5` (fading out), incoming grows `0.667 -> 1.0` (fading in).
+     * - `2 -> 3`: outgoing shrinks `1.0 -> 0.667` (fading out), incoming shrinks `1.5 -> 1.0` (fading in).
+     */
+    fun computeDualMorphTransform(
+        fromColumns: Int,
+        toColumns: Int,
+        progress: Float,
+        outgoingStartScale: Float = 1f
+    ): DualMorphTransform {
+        val safeFrom = clampColumns(fromColumns).toFloat()
+        val safeTo = clampColumns(toColumns).toFloat()
+        val p = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 1f
+        val startOut = if (outgoingStartScale.isFinite() && outgoingStartScale > 0f) {
+            outgoingStartScale.coerceIn(0.8f, 1.25f)
+        } else {
+            1f
+        }
+        val targetOutScale = (safeFrom / safeTo).coerceIn(0.4f, 2.5f)
+        val startInScale = (safeTo / safeFrom).coerceIn(0.4f, 2.5f)
+        return DualMorphTransform(
+            outgoingScale = (startOut + (targetOutScale - startOut) * p).coerceIn(0.4f, 2.5f),
+            outgoingAlpha = (1f - p).coerceIn(0f, 1f),
+            incomingScale = (startInScale + (1f - startInScale) * p).coerceIn(0.4f, 2.5f),
+            incomingAlpha = p.coerceIn(0f, 1f)
+        )
+    }
+
     /**
      * Tracks two-finger pinch engagement, span touch-slop gating, and logarithmic column stepping
      * with hysteresis so accidental resting fingers never trigger zoom and boundary jitter never

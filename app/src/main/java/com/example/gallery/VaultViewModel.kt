@@ -1319,6 +1319,9 @@ class VaultViewModel @Inject constructor(
     fun peekMicroThumbnailBytes(file: CloudFileEntity): ByteArray? =
         mediaPreloadManager.peekMicroThumbnailBytes(file)
 
+    fun isThumbnailPermanentlyMissing(file: CloudFileEntity): Boolean =
+        mediaPreloadManager.isThumbnailPermanentlyMissing(file)
+
     fun setGalleryScrolling(isScrolling: Boolean) {
         channelSyncEngine.setGalleryScrolling(isScrolling)
     }

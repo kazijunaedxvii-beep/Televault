@@ -173,7 +173,7 @@ fun GalleryVerticalFastScrollbar(
             }
     }
 
-    val scrollFraction by remember(gridState, totalEntries) {
+    val scrollFractionState = remember(gridState, totalEntries) {
         derivedStateOf {
             GalleryFastScrollMath.computeScrollFraction(
                 firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -183,10 +183,6 @@ fun GalleryVerticalFastScrollbar(
                 canScrollForward = gridState.canScrollForward
             )
         }
-    }
-
-    val activeFraction = (if (isDragging) dragFraction else scrollFraction).let {
-        if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
     }
     val dragTargetFlow = remember { MutableStateFlow<Int?>(null) }
 
@@ -236,9 +232,17 @@ fun GalleryVerticalFastScrollbar(
     val thumbHeightPx = with(density) { thumbHeightDp.toPx() }.let {
         if (it.isFinite() && it > 0f) it else 1f
     }
-    val showHandle = isRecentlyActive || isDragging || gridState.isScrollInProgress
-    val showDatePill = (isDragging || (gridState.isScrollInProgress && gridState.canScrollBackward) || (showDatePillRecently && gridState.canScrollBackward)) &&
-        !dateLabel.isNullOrBlank()
+    val showHandle by remember(gridState) {
+        derivedStateOf { isRecentlyActive || isDragging || gridState.isScrollInProgress }
+    }
+    val showDatePill by remember(gridState) {
+        derivedStateOf {
+            (isDragging ||
+                (gridState.isScrollInProgress && gridState.canScrollBackward) ||
+                (showDatePillRecently && gridState.canScrollBackward)) &&
+                !dateLabel.isNullOrBlank()
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -336,7 +340,9 @@ fun GalleryVerticalFastScrollbar(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .graphicsLayer {
-                        val rawY = activeFraction * usableTravelPx
+                        val rawFraction = if (isDragging) dragFraction else scrollFractionState.value
+                        val clamped = if (rawFraction.isFinite()) rawFraction.coerceIn(0f, 1f) else 0f
+                        val rawY = clamped * usableTravelPx
                         translationY = if (rawY.isFinite()) rawY.coerceIn(0f, usableTravelPx) else 0f
                     }
                     .minimumInteractiveComponentSize()

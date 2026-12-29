@@ -51,6 +51,7 @@ fun CoverThumb(
     cacheKey: Any? = null,
     contentScale: ContentScale = ContentScale.Crop,
     smoothReveal: Boolean = false,
+    externalAlphaProvider: (() -> Float)? = null,
     onSuccess: ((AsyncImagePainter.State.Success) -> Unit)? = null,
     onError: (() -> Unit)? = null,
     placeholder: (@Composable BoxScope.() -> Unit)? = null,
@@ -143,12 +144,15 @@ fun CoverThumb(
                         modifier = Modifier
                             .fillMaxSize()
                             .then(
-                                if (smoothReveal && revealAlpha < 0.999f) {
-                                    Modifier.graphicsLayer {
+                                when {
+                                    externalAlphaProvider != null -> Modifier.graphicsLayer {
+                                        val a = externalAlphaProvider()
+                                        alpha = if (a.isFinite()) a.coerceIn(0f, 1f) else 1f
+                                    }
+                                    smoothReveal && revealAlpha < 0.999f -> Modifier.graphicsLayer {
                                         alpha = revealAlpha.coerceIn(0f, 1f)
                                     }
-                                } else {
-                                    Modifier
+                                    else -> Modifier
                                 }
                             )
                     )

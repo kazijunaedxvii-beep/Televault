@@ -181,6 +181,9 @@ class MediaPreloadManager @Inject constructor(
     fun peekMicroThumbnailBytes(file: CloudFileEntity): ByteArray? =
         storageRepository.peekMicroThumbnailBytes(file)
 
+    fun isThumbnailPermanentlyMissing(file: CloudFileEntity): Boolean =
+        storageRepository.isThumbnailPermanentlyMissing(file)
+
     private fun startThumbWorkersIfNeeded() {
         synchronized(thumbWorkerLock) {
             if (thumbWorkersStarted) return
