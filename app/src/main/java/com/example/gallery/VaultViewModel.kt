@@ -939,7 +939,8 @@ class VaultViewModel @Inject constructor(
                 val snap = settingsRepository.getSnapshot()
                 if (authState.value is TelegramAuthState.Ready &&
                     snap.selectedChannelId != null &&
-                    !syncState.value.isSyncing
+                    !syncState.value.isSyncing &&
+                    !channelSyncEngine.isGalleryScrolling()
                 ) {
                     channelSyncEngine.syncIncremental()
                 }
@@ -1310,8 +1311,24 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    val thumbnailReadyEvents = mediaPreloadManager.thumbnailReadyEvents
+
+    fun peekReadyThumbnailPath(internalId: String): String? =
+        mediaPreloadManager.peekReadyThumbnailPath(internalId)
+
+    fun peekMicroThumbnailBytes(file: CloudFileEntity): ByteArray? =
+        mediaPreloadManager.peekMicroThumbnailBytes(file)
+
+    fun setGalleryScrolling(isScrolling: Boolean) {
+        channelSyncEngine.setGalleryScrolling(isScrolling)
+    }
+
     fun ensureThumbnail(file: CloudFileEntity, priority: Int = com.example.storage.MediaPreloadManager.PRIORITY_VISIBLE_THUMB) {
         mediaPreloadManager.enqueueThumbnailPreload(file, priority)
+    }
+
+    fun cancelThumbnail(file: CloudFileEntity) {
+        mediaPreloadManager.cancelThumbnailForFile(file)
     }
 
     fun cancelLookaheadThumbnails() {

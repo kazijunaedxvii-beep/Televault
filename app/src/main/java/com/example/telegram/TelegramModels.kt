@@ -95,8 +95,54 @@ data class TelegramMessageRecord(
     val durationSeconds: Int = 0,
     val isSending: Boolean = false,
     val audioTitle: String? = null,
-    val audioPerformer: String? = null
-)
+    val audioPerformer: String? = null,
+    val minithumbnailBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TelegramMessageRecord) return false
+        return messageId == other.messageId &&
+            chatId == other.chatId &&
+            dateEpochSeconds == other.dateEpochSeconds &&
+            caption == other.caption &&
+            fileId == other.fileId &&
+            remoteFileId == other.remoteFileId &&
+            fileName == other.fileName &&
+            mimeType == other.mimeType &&
+            fileSize == other.fileSize &&
+            thumbnailFileId == other.thumbnailFileId &&
+            thumbnailRemoteFileId == other.thumbnailRemoteFileId &&
+            width == other.width &&
+            height == other.height &&
+            durationSeconds == other.durationSeconds &&
+            isSending == other.isSending &&
+            audioTitle == other.audioTitle &&
+            audioPerformer == other.audioPerformer &&
+            minithumbnailBytes.contentEquals(other.minithumbnailBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = messageId.hashCode()
+        result = 31 * result + chatId.hashCode()
+        result = 31 * result + dateEpochSeconds.hashCode()
+        result = 31 * result + caption.hashCode()
+        result = 31 * result + (fileId ?: 0)
+        result = 31 * result + (remoteFileId?.hashCode() ?: 0)
+        result = 31 * result + (fileName?.hashCode() ?: 0)
+        result = 31 * result + (mimeType?.hashCode() ?: 0)
+        result = 31 * result + fileSize.hashCode()
+        result = 31 * result + (thumbnailFileId ?: 0)
+        result = 31 * result + (thumbnailRemoteFileId?.hashCode() ?: 0)
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + durationSeconds
+        result = 31 * result + isSending.hashCode()
+        result = 31 * result + (audioTitle?.hashCode() ?: 0)
+        result = 31 * result + (audioPerformer?.hashCode() ?: 0)
+        result = 31 * result + (minithumbnailBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 data class ChannelHistoryPage(
     val records: List<TelegramMessageRecord>,

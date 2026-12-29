@@ -25,8 +25,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -221,6 +223,7 @@ import com.example.people.ui.SelectedPersonHeaderBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -298,6 +301,12 @@ fun GooglePhotosGalleryScreen(
     onOpenCloudViewer: (String) -> Unit = {},
     onRequestCloudThumb: (CloudFileEntity) -> Unit = {},
     onCancelLookaheadCloudThumbs: () -> Unit = {},
+    onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
+    onRetainCloudThumbKeys: (Set<String>) -> Unit = {},
+    onGalleryScrollingChanged: (Boolean) -> Unit = {},
+    thumbnailReadyEvents: SharedFlow<Pair<String, String>>? = null,
+    peekReadyThumbnailPath: (String) -> String? = { null },
+    peekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = { null },
     onOpenCloudAlbum: (String) -> Unit = {},
     onCreateCloudAlbum: (String) -> Unit = {},
     onDeleteCloudAlbum: (String) -> Unit = {},
@@ -630,6 +639,11 @@ fun GooglePhotosGalleryScreen(
     val onOpenCloudViewerRef = rememberUpdatedState(onOpenCloudViewer)
     val onRequestCloudThumbRef = rememberUpdatedState(onRequestCloudThumb)
     val onCancelLookaheadRef = rememberUpdatedState(onCancelLookaheadCloudThumbs)
+    val onCancelCloudThumbRef = rememberUpdatedState(onCancelCloudThumb)
+    val onRetainCloudThumbKeysRef = rememberUpdatedState(onRetainCloudThumbKeys)
+    val onGalleryScrollingChangedRef = rememberUpdatedState(onGalleryScrollingChanged)
+    val peekReadyThumbnailPathRef = rememberUpdatedState(peekReadyThumbnailPath)
+    val peekMicroThumbnailBytesRef = rememberUpdatedState(peekMicroThumbnailBytes)
     val activeBucketRef = rememberUpdatedState(if (activeSubTab == GallerySubTab.ALBUMS) selectedBucketFilter else null)
 
     val stableRequestCloudThumb: (CloudFileEntity) -> Unit = remember {
@@ -637,6 +651,21 @@ fun GooglePhotosGalleryScreen(
     }
     val stableCancelLookaheadCloudThumbs: () -> Unit = remember {
         { onCancelLookaheadRef.value() }
+    }
+    val stableCancelCloudThumb: (CloudFileEntity) -> Unit = remember {
+        { cloud -> onCancelCloudThumbRef.value(cloud) }
+    }
+    val stableRetainCloudThumbKeys: (Set<String>) -> Unit = remember {
+        { keys -> onRetainCloudThumbKeysRef.value(keys) }
+    }
+    val stableGalleryScrollingChanged: (Boolean) -> Unit = remember {
+        { scrolling -> onGalleryScrollingChangedRef.value(scrolling) }
+    }
+    val stablePeekReadyThumbnailPath: (String) -> String? = remember {
+        { id -> peekReadyThumbnailPathRef.value(id) }
+    }
+    val stablePeekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = remember {
+        { cloud -> peekMicroThumbnailBytesRef.value(cloud) }
     }
     val stableOnTileClick: (UnifiedGalleryItem) -> Unit = remember {
         { item ->
@@ -1299,6 +1328,12 @@ fun GooglePhotosGalleryScreen(
                         emptySubtitle = emptySubtitle,
                         onRequestCloudThumb = stableRequestCloudThumb,
                         onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
+                        onCancelCloudThumb = stableCancelCloudThumb,
+                        onRetainCloudThumbKeys = stableRetainCloudThumbKeys,
+                        onGalleryScrollingChanged = stableGalleryScrollingChanged,
+                        thumbnailReadyEvents = thumbnailReadyEvents,
+                        peekReadyThumbnailPath = stablePeekReadyThumbnailPath,
+                        peekMicroThumbnailBytes = stablePeekMicroThumbnailBytes,
                         onItemClick = stableOnTileClick,
                         onItemLongClick = personLongClickHandler,
                         onToggleSectionKeys = stableOnToggleSectionKeys,
@@ -1343,6 +1378,12 @@ fun GooglePhotosGalleryScreen(
                             emptySubtitle = "No photos or videos remain in $selectedBucketFilter.",
                             onRequestCloudThumb = stableRequestCloudThumb,
                             onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
+                            onCancelCloudThumb = stableCancelCloudThumb,
+                            onRetainCloudThumbKeys = stableRetainCloudThumbKeys,
+                            onGalleryScrollingChanged = stableGalleryScrollingChanged,
+                            thumbnailReadyEvents = thumbnailReadyEvents,
+                            peekReadyThumbnailPath = stablePeekReadyThumbnailPath,
+                            peekMicroThumbnailBytes = stablePeekMicroThumbnailBytes,
                             onItemClick = stableOnTileClick,
                             onItemLongClick = stableOnTileLongClick,
                             onToggleSectionKeys = stableOnToggleSectionKeys,
@@ -2189,6 +2230,12 @@ private fun UnifiedGalleryTimelineGrid(
     emptySubtitle: String,
     onRequestCloudThumb: (CloudFileEntity) -> Unit,
     onCancelLookaheadCloudThumbs: () -> Unit = {},
+    onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
+    onRetainCloudThumbKeys: (Set<String>) -> Unit = {},
+    onGalleryScrollingChanged: (Boolean) -> Unit = {},
+    thumbnailReadyEvents: SharedFlow<Pair<String, String>>? = null,
+    peekReadyThumbnailPath: (String) -> String? = { null },
+    peekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = { null },
     onItemClick: (UnifiedGalleryItem) -> Unit,
     onItemLongClick: (UnifiedGalleryItem) -> Unit,
     onToggleSectionKeys: (List<String>, Boolean) -> Unit,
@@ -2244,10 +2291,31 @@ private fun UnifiedGalleryTimelineGrid(
     val longClickHandler by rememberUpdatedState(onItemLongClick)
     val requestCloudThumbHandler by rememberUpdatedState(onRequestCloudThumb)
     val cancelLookaheadHandler by rememberUpdatedState(onCancelLookaheadCloudThumbs)
+    val cancelCloudThumbHandler by rememberUpdatedState(onCancelCloudThumb)
+    val retainCloudThumbKeysHandler by rememberUpdatedState(onRetainCloudThumbKeys)
+    val galleryScrollingChangedHandler by rememberUpdatedState(onGalleryScrollingChanged)
+    val peekReadyThumbnailPathHandler by rememberUpdatedState(peekReadyThumbnailPath)
+    val peekMicroThumbnailBytesHandler by rememberUpdatedState(peekMicroThumbnailBytes)
     val toggleSectionKeysHandler by rememberUpdatedState(onToggleSectionKeys)
     val stableClick: (UnifiedGalleryItem) -> Unit = remember { { clickHandler(it) } }
     val stableLongClick: (UnifiedGalleryItem) -> Unit = remember { { longClickHandler(it) } }
     val stableCloudThumb: (CloudFileEntity) -> Unit = remember { { requestCloudThumbHandler(it) } }
+    val stableCancelCloudThumb: (CloudFileEntity) -> Unit = remember { { cancelCloudThumbHandler(it) } }
+    val stablePeekReadyPath: (String) -> String? = remember { { peekReadyThumbnailPathHandler(it) } }
+    val stablePeekMicroBytes: (CloudFileEntity) -> ByteArray? = remember { { peekMicroThumbnailBytesHandler(it) } }
+
+    LaunchedEffect(gridState) {
+        snapshotFlow { gridState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                galleryScrollingChangedHandler(scrolling)
+            }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            galleryScrollingChangedHandler(false)
+        }
+    }
 
     var asyncFallbackEntries by remember(gridScopeKey) {
         mutableStateOf<List<UnifiedGalleryGridEntry>?>(
@@ -2485,6 +2553,7 @@ private fun UnifiedGalleryTimelineGrid(
                     val imageLoader = context.imageLoader
                     val memoryCache = imageLoader.memoryCache
                     val desiredKeys = HashSet<String>(targetIndices.size)
+                    val desiredCloudKeys = HashSet<String>(targetIndices.size)
                     var enqueuedNow = 0
                     val maxPerPass = plan.maxEnqueuePerPass
 
@@ -2534,16 +2603,25 @@ private fun UnifiedGalleryTimelineGrid(
                                 .build()
                             activePrefetches[cacheKey] = imageLoader.enqueue(req)
                             enqueuedNow++
-                        } else if (!plan.shouldThrottleCloudFetches) {
+                        } else {
                             val cloud = tileEntry.item.cloudFile
-                            if (cloud != null && enqueuedNow < maxPerPass) {
-                                val knownValid = VerifiedMediaPathCache.peekIfKnownValid(cloud.thumbnailLocalPath)
-                                if (knownValid != true) {
-                                    stableCloudThumb(cloud)
-                                    enqueuedNow++
+                            if (cloud != null) {
+                                desiredCloudKeys.add(MediaIdentityUtils.buildAudioMetaKey(cloud))
+                                if (!plan.shouldThrottleCloudFetches && enqueuedNow < maxPerPass) {
+                                    val knownValid = VerifiedMediaPathCache.peekIfKnownValid(cloud.thumbnailLocalPath)
+                                    val streamed = stablePeekReadyPath(cloud.internalId)
+                                    if (knownValid != true && streamed.isNullOrBlank()) {
+                                        stableCloudThumb(cloud)
+                                        enqueuedNow++
+                                    }
                                 }
                             }
                         }
+                    }
+
+                    // Cancel queued and active in-flight cloud fetches outside the current viewport window.
+                    if (desiredCloudKeys.isNotEmpty() || !signal.isScrolling) {
+                        retainCloudThumbKeysHandler(desiredCloudKeys)
                     }
 
                     // Drop and cancel any prefetch no longer in the active directional window.
@@ -3040,7 +3118,11 @@ private fun UnifiedGalleryTimelineGrid(
                                         backupOverlaysState = backupOverlaysState,
                                         uploadProgressSource = uploadProgressSource,
                                         isFastScrollingState = deferCloudRequestsState,
+                                        thumbnailReadyEvents = thumbnailReadyEvents,
+                                        peekReadyThumbnailPath = stablePeekReadyPath,
+                                        peekMicroThumbnailBytes = stablePeekMicroBytes,
                                         onRequestCloudThumb = stableCloudThumb,
+                                        onCancelCloudThumb = stableCancelCloudThumb,
                                         onItemClick = stableClick,
                                         onItemLongClick = stableLongClick
                                     )
@@ -3056,7 +3138,11 @@ private fun UnifiedGalleryTimelineGrid(
                                     backupOverlaysState = backupOverlaysState,
                                     uploadProgressSource = uploadProgressSource,
                                     isFastScrollingState = deferCloudRequestsState,
+                                    thumbnailReadyEvents = thumbnailReadyEvents,
+                                    peekReadyThumbnailPath = stablePeekReadyPath,
+                                    peekMicroThumbnailBytes = stablePeekMicroBytes,
                                     onRequestCloudThumb = stableCloudThumb,
+                                    onCancelCloudThumb = stableCancelCloudThumb,
                                     onItemClick = stableClick,
                                     onItemLongClick = stableLongClick
                                 )
@@ -3298,7 +3384,11 @@ private fun UnifiedGallerySquareTile(
     backupOverlaysState: State<Map<String, GalleryTileBackupOverlay>>,
     uploadProgressSource: GalleryProgressFlowHolder,
     isFastScrollingState: State<Boolean> = remember { mutableStateOf(false) },
+    thumbnailReadyEvents: SharedFlow<Pair<String, String>>? = null,
+    peekReadyThumbnailPath: (String) -> String? = { null },
+    peekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = { null },
     onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
     onItemClick: (UnifiedGalleryItem) -> Unit,
     onItemLongClick: (UnifiedGalleryItem) -> Unit
 ) {
@@ -3329,7 +3419,11 @@ private fun UnifiedGallerySquareTile(
         backupOverlay = backupOverlay,
         uploadProgressFlow = uploadProgressSource.flow,
         isFastScrollingState = isFastScrollingState,
+        thumbnailReadyEvents = thumbnailReadyEvents,
+        peekReadyThumbnailPath = peekReadyThumbnailPath,
+        peekMicroThumbnailBytes = peekMicroThumbnailBytes,
         onRequestCloudThumb = onRequestCloudThumb,
+        onCancelCloudThumb = onCancelCloudThumb,
         onItemClick = onItemClick,
         onItemLongClick = onItemLongClick
     )
@@ -3351,7 +3445,11 @@ private fun UnifiedGallerySquareTileContent(
     },
     uploadProgressFlow: StateFlow<Map<String, Float>>? = null,
     isFastScrollingState: State<Boolean> = remember { mutableStateOf(false) },
+    thumbnailReadyEvents: SharedFlow<Pair<String, String>>? = null,
+    peekReadyThumbnailPath: (String) -> String? = { null },
+    peekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = { null },
     onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
     onItemClick: (UnifiedGalleryItem) -> Unit,
     onItemLongClick: (UnifiedGalleryItem) -> Unit
 ) {
@@ -3426,24 +3524,71 @@ private fun UnifiedGallerySquareTileContent(
         }
     }
 
+    // Stream per-tile thumbnail completion directly from StorageRepository so each tile displays
+    // the exact millisecond it finishes without waiting for Room's full gallery merge + Paging diff.
+    val streamedThumbPathState = remember(dev == null, cloud?.internalId) {
+        mutableStateOf(
+            if (dev == null && cloud != null) peekReadyThumbnailPath(cloud.internalId) else null
+        )
+    }
+    if (dev == null && cloud != null && thumbnailReadyEvents != null) {
+        LaunchedEffect(cloud.internalId, thumbnailReadyEvents) {
+            thumbnailReadyEvents.collect { (readyId, readyPath) ->
+                if (readyId == cloud.internalId && streamedThumbPathState.value != readyPath) {
+                    VerifiedMediaPathCache.markValidity(readyPath, true)
+                    streamedThumbPathState.value = readyPath
+                }
+            }
+        }
+    }
+
+    val effectiveCloudThumbPath = streamedThumbPathState.value ?: cloud?.thumbnailLocalPath
+    val cloudImageFallbackPath = if (cloud?.isImage == true) cloud.localCachedPath else null
     val cloudThumbFile = if (dev == null && cloud != null) {
         rememberVerifiedMediaFile(
             identityKey = "${cloud.internalId}|${cloud.versionNumber}|${cloud.fileSize}|${cloud.sha256Hash}",
-            cloud.thumbnailLocalPath,
-            cloud.localCachedPath
+            effectiveCloudThumbPath,
+            cloudImageFallbackPath
         )
     } else {
         null
     }
 
+    val microThumbBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = dev == null,
+        key2 = cloud?.internalId,
+        key3 = cloudThumbFile == null
+    ) {
+        if (dev == null && cloud != null && cloudThumbFile == null) {
+            val raw = peekMicroThumbnailBytes(cloud)
+            if (raw != null && raw.isNotEmpty()) {
+                val decoded = withContext(Dispatchers.Default) {
+                    runCatching {
+                        BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
+                    }.getOrNull()
+                }
+                value = decoded
+            }
+        } else {
+            value = null
+        }
+    }
+
     if (dev == null && cloud != null) {
-        LaunchedEffect(cloud.internalId, cloud.thumbnailLocalPath, cloud.localCachedPath, cloudThumbFile == null) {
+        LaunchedEffect(cloud.internalId, effectiveCloudThumbPath, cloudThumbFile == null) {
             if (cloudThumbFile == null) {
                 if (isFastScrollingState.value) {
                     snapshotFlow { isFastScrollingState.value }.first { !it }
                 }
-                delay(16L)
                 onRequestCloudThumb(cloud)
+            }
+        }
+        DisposableEffect(cloud.internalId) {
+            onDispose {
+                if (cloudThumbFile == null && streamedThumbPathState.value.isNullOrBlank()) {
+                    onCancelCloudThumb(cloud)
+                }
             }
         }
     }
@@ -3452,13 +3597,14 @@ private fun UnifiedGallerySquareTileContent(
         remember(
             item.stableKey,
             cloud.internalId,
+            cloud.thumbnailRemoteFileId,
+            cloud.telegramRemoteFileId,
+            cloud.telegramChannelId,
+            cloud.telegramMessageId,
             cloud.versionNumber,
-            cloud.fileSize,
-            cloud.sha256Hash,
-            cloudThumbFile.absolutePath,
             tilePx
         ) {
-            "${MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, cloudThumbFile.absolutePath)}_$tilePx"
+            MediaIdentityUtils.buildStableThumbnailCacheKey(cloud, tilePx)
         }
     } else {
         null
@@ -3525,13 +3671,14 @@ private fun UnifiedGallerySquareTileContent(
             showShadow = false,
             surfaceColor = Color.Transparent,
             placeholderColor = placeholderColor,
-            smoothReveal = true,
+            smoothReveal = false,
             onError = {
                 if (dev != null) {
                     reportBrokenDeviceUri(dev.contentUriString)
                 } else if (cloud != null) {
-                    VerifiedMediaPathCache.invalidate(cloud.thumbnailLocalPath)
-                    VerifiedMediaPathCache.invalidate(cloud.localCachedPath)
+                    VerifiedMediaPathCache.invalidate(effectiveCloudThumbPath)
+                    VerifiedMediaPathCache.invalidate(cloudImageFallbackPath)
+                    streamedThumbPathState.value = null
                 }
             },
             modifier = Modifier
@@ -3539,12 +3686,22 @@ private fun UnifiedGallerySquareTileContent(
                 .padding(if (isSelected) 8.dp else 0.dp)
                 .clip(tileShape),
             placeholder = {
-                Icon(
-                    imageVector = if (item.isVideo) Icons.Outlined.Videocam else Icons.Outlined.Image,
-                    contentDescription = item.displayName,
-                    tint = colors.mutedText.copy(alpha = 0.50f),
-                    modifier = Modifier.size(24.dp)
-                )
+                val mini = microThumbBitmap
+                if (mini != null) {
+                    Image(
+                        bitmap = mini,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (item.isVideo) Icons.Outlined.Videocam else Icons.Outlined.Image,
+                        contentDescription = item.displayName,
+                        tint = colors.mutedText.copy(alpha = 0.50f),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
         )
 

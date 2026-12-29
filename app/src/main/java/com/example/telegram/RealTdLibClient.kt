@@ -590,10 +590,11 @@ class RealTdLibClient @Inject constructor(
         caption: String
     ): Result<TelegramMessageRecord> {
         val inputThumb = if (!thumbnailPath.isNullOrBlank() && File(thumbnailPath).exists()) {
+            val (tw, th) = extractThumbnailBounds(thumbnailPath)
             TdApi.InputThumbnail().apply {
                 thumbnail = TdApi.InputFileLocal(thumbnailPath)
-                width = 0
-                height = 0
+                width = tw
+                height = th
             }
         } else null
 
@@ -959,6 +960,19 @@ class RealTdLibClient @Inject constructor(
         return (preferred ?: sizes.minByOrNull { it.width.toLong() * it.height.toLong() })?.photo
     }
 
+    private fun extractThumbnailBounds(path: String): Pair<Int, Int> {
+        return runCatching {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(path, opts)
+            opts.outWidth.coerceAtLeast(0) to opts.outHeight.coerceAtLeast(0)
+        }.getOrDefault(0 to 0)
+    }
+
+    private fun extractMinithumbnailBytes(mini: TdApi.Minithumbnail?): ByteArray? {
+        val data = mini?.data ?: return null
+        return if (data.isNotEmpty() && data.size <= 8 * 1024) data else null
+    }
+
     private fun mapMessageToRecord(message: TdApi.Message?): TelegramMessageRecord? {
         if (message == null) return null
         val isSending = message.sendingState != null
@@ -980,7 +994,8 @@ class RealTdLibClient @Inject constructor(
                     fileSize = maxOf(file?.expectedSize ?: 0L, file?.size ?: 0L),
                     thumbnailFileId = thumb?.id,
                     thumbnailRemoteFileId = thumb?.remote?.id,
-                    isSending = isSending
+                    isSending = isSending,
+                    minithumbnailBytes = extractMinithumbnailBytes(doc?.minithumbnail)
                 )
             }
             is TdApi.MessageAudio -> {
@@ -1003,7 +1018,8 @@ class RealTdLibClient @Inject constructor(
                     durationSeconds = audio?.duration ?: 0,
                     isSending = isSending,
                     audioTitle = audio?.title?.trim()?.takeIf { it.isNotBlank() },
-                    audioPerformer = audio?.performer?.trim()?.takeIf { it.isNotBlank() }
+                    audioPerformer = audio?.performer?.trim()?.takeIf { it.isNotBlank() },
+                    minithumbnailBytes = extractMinithumbnailBytes(audio?.albumCoverMinithumbnail)
                 )
             }
             is TdApi.MessagePhoto -> {
@@ -1026,7 +1042,8 @@ class RealTdLibClient @Inject constructor(
                     thumbnailRemoteFileId = thumbFile?.remote?.id,
                     width = bestSize?.width ?: 0,
                     height = bestSize?.height ?: 0,
-                    isSending = isSending
+                    isSending = isSending,
+                    minithumbnailBytes = extractMinithumbnailBytes(content.photo?.minithumbnail)
                 )
             }
             is TdApi.MessageVideo -> {
@@ -1049,7 +1066,8 @@ class RealTdLibClient @Inject constructor(
                     width = video?.width ?: 0,
                     height = video?.height ?: 0,
                     durationSeconds = video?.duration ?: 0,
-                    isSending = isSending
+                    isSending = isSending,
+                    minithumbnailBytes = extractMinithumbnailBytes(video?.minithumbnail)
                 )
             }
             is TdApi.MessageAnimation -> {
@@ -1072,7 +1090,8 @@ class RealTdLibClient @Inject constructor(
                     width = anim?.width ?: 0,
                     height = anim?.height ?: 0,
                     durationSeconds = anim?.duration ?: 0,
-                    isSending = isSending
+                    isSending = isSending,
+                    minithumbnailBytes = extractMinithumbnailBytes(anim?.minithumbnail)
                 )
             }
             is TdApi.MessageVideoNote -> {
@@ -1094,7 +1113,8 @@ class RealTdLibClient @Inject constructor(
                     width = note?.length ?: 0,
                     height = note?.length ?: 0,
                     durationSeconds = note?.duration ?: 0,
-                    isSending = isSending
+                    isSending = isSending,
+                    minithumbnailBytes = extractMinithumbnailBytes(note?.minithumbnail)
                 )
             }
             is TdApi.MessageText -> {

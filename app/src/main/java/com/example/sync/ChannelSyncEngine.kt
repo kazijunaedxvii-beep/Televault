@@ -14,6 +14,9 @@ import com.example.database.VirtualFolderEntity
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.storage.CloudMetadataCodec
 import com.example.storage.DeletedMediaTombstoneStore
+import com.example.storage.GalleryScrollGate
+import com.example.storage.MicroThumbnailStore
+import com.example.storage.ThumbnailCacheKeyBuilder
 import com.example.telegram.ChannelHistoryPage
 import com.example.telegram.TdLibGateway
 import com.example.telegram.TelegramMessageRecord
@@ -241,6 +244,19 @@ class ChannelSyncEngine @Inject constructor(
     @Volatile
     var attachedAudioMetadataReader: com.example.audio.AudioMetadataReader? = null
 
+    @Volatile
+    private var activeScrollGate: GalleryScrollGate = GalleryScrollGate.shared
+
+    fun attachScrollGate(gate: GalleryScrollGate) {
+        activeScrollGate = gate
+    }
+
+    fun setGalleryScrolling(isScrolling: Boolean) {
+        activeScrollGate.setScrolling(isScrolling)
+    }
+
+    fun isGalleryScrolling(): Boolean = activeScrollGate.isScrolling.value
+
     suspend fun reconstructFromChannelHistory(channelIdOverride: Long? = null): Result<SyncProgressState> =
         syncMutex.withLock {
             withContext(Dispatchers.IO) {
@@ -415,8 +431,19 @@ class ChannelSyncEngine @Inject constructor(
                                         telegramPerformer = msg.audioPerformer
                                     )
                                 }
+                                msg.minithumbnailBytes?.let { mini ->
+                                    val miniKey = ThumbnailCacheKeyBuilder.buildMicroThumbKey(
+                                        channelId = channelId,
+                                        messageId = msg.messageId,
+                                        thumbnailRemoteFileId = msg.thumbnailRemoteFileId,
+                                        telegramRemoteFileId = msg.remoteFileId
+                                    )
+                                    MicroThumbnailStore.shared.put(miniKey, mini)
+                                }
                             }
 
+                            // Defer Room bulk writes while user is actively scrolling the gallery grid.
+                            activeScrollGate.awaitIdle(SCROLL_YIELD_MAX_WAIT_MS)
                             // Progressive batch emit: write changed items from this batch immediately so UI shows files right away
                             val changedBatch = pageBatchEntities.filter { persistedByInternalId[it.internalId] != it }
                             if (changedBatch.isNotEmpty()) {
@@ -655,6 +682,7 @@ class ChannelSyncEngine @Inject constructor(
             var lastPageReachedOverlap = false
 
             for (pageIdx in 0 until INCREMENTAL_MAX_PAGES) {
+                activeScrollGate.awaitIdle(SCROLL_YIELD_MAX_WAIT_MS)
                 val page = tdLibGateway.getChatHistoryPage(
                     chatId = channelId,
                     fromMessageId = fromMessageId,
@@ -728,8 +756,19 @@ class ChannelSyncEngine @Inject constructor(
                             telegramPerformer = msg.audioPerformer
                         )
                     }
+                    msg.minithumbnailBytes?.let { mini ->
+                        val miniKey = ThumbnailCacheKeyBuilder.buildMicroThumbKey(
+                            channelId = channelId,
+                            messageId = msg.messageId,
+                            thumbnailRemoteFileId = msg.thumbnailRemoteFileId,
+                            telegramRemoteFileId = msg.remoteFileId
+                        )
+                        MicroThumbnailStore.shared.put(miniKey, mini)
+                    }
                 }
 
+                // Defer Room bulk writes while user is actively scrolling the gallery grid.
+                activeScrollGate.awaitIdle(SCROLL_YIELD_MAX_WAIT_MS)
                 // Progressive UI emission: emit changed items from this page immediately
                 val batchChanged = pageEntities.filter { persistedById[it.internalId] != it }
                 if (batchChanged.isNotEmpty()) {
@@ -930,5 +969,6 @@ class ChannelSyncEngine @Inject constructor(
         private const val FULL_SYNC_PAGE_SIZE = 100
         private const val INCREMENTAL_PAGE_SIZE = 100
         private const val INCREMENTAL_MAX_PAGES = 20
+        private const val SCROLL_YIELD_MAX_WAIT_MS = 10_000L
     }
 }

@@ -73,7 +73,7 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
             storageRepository.cleanupOrphanedUploadTempFiles()
             storageRepository.cleanupTemporaryViewingCachesOnStartup()
             storageRepository.reconcileInterruptedDownloadsOnStartup()
-            storageRepository.evictThumbnailsIfExceedsCap(96L * 1024L * 1024L)
+            storageRepository.evictThumbnailsIfExceedsCap(384L * 1024L * 1024L)
             backupScheduler.cancelMediaPreload()
             val settings = settingsRepository.getSnapshot()
             if (!settings.backupPaused) {
@@ -167,7 +167,7 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(cacheDir, "coil_image_cache"))
-                    .maxSizeBytes(128L * 1024L * 1024L)
+                    .maxSizeBytes(256L * 1024L * 1024L)
                     .build()
             }
             .respectCacheHeaders(false)

@@ -194,4 +194,18 @@ object MediaIdentityUtils {
         }
         return "${scope}_${file.internalId}_${file.telegramChannelId}_${file.telegramMessageId}_v${file.versionNumber}_${file.fileSize}_${shaPrefix}_$fileToken"
     }
+
+    /**
+     * Stable thumbnail cache key anchored on Telegram's persistent unique file ID and normalized
+     * size bucket so URL/fileId rotation never invalidates cached thumbnails.
+     */
+    fun buildStableThumbnailCacheKey(file: CloudFileEntity, sizeBucketPx: Int): String =
+        com.example.storage.ThumbnailCacheKeyBuilder.buildStableThumbnailKey(
+            thumbnailRemoteFileId = file.thumbnailRemoteFileId,
+            telegramRemoteFileId = file.telegramRemoteFileId,
+            channelId = file.telegramChannelId,
+            messageId = file.telegramMessageId,
+            versionNumber = file.versionNumber,
+            sizeBucketPx = sizeBucketPx
+        )
 }

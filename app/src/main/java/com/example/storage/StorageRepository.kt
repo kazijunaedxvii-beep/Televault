@@ -225,6 +225,66 @@ class StorageRepository @Inject constructor(
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
     private val activeDownloadFileIds = ConcurrentHashMap<String, Int>()
     private val inFlightThumbs = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+    private val activeThumbFileIds = ConcurrentHashMap<String, Int>()
+    private val apiMetadataSemaphore = Semaphore(3)
+    private val thumbDownloadSemaphore = Semaphore(6)
+    private val resolvedFileIdCache = ResolvedFileIdCache()
+    private val persistentNegativeThumbStore by lazy {
+        PersistentNegativeThumbnailStore(File(context.filesDir, "thumb_negative_cache.tsv"))
+    }
+    private val microThumbnailStore by lazy {
+        MicroThumbnailStore(diskDir = File(context.filesDir, "vault_minithumbs"))
+    }
+    private val thumbnailEventBus = ThumbnailEventBus()
+
+    val thumbnailReadyEvents = thumbnailEventBus.events
+
+    fun peekReadyThumbnailPath(internalId: String): String? =
+        thumbnailEventBus.peekReadyPath(internalId)
+
+    private fun microThumbKeyFor(file: CloudFileEntity): String =
+        ThumbnailCacheKeyBuilder.buildMicroThumbKey(
+            channelId = file.telegramChannelId,
+            messageId = file.telegramMessageId,
+            thumbnailRemoteFileId = file.thumbnailRemoteFileId,
+            telegramRemoteFileId = file.telegramRemoteFileId
+        )
+
+    private fun negativeThumbKeyFor(file: CloudFileEntity): String =
+        ThumbnailCacheKeyBuilder.buildStableThumbnailKey(
+            thumbnailRemoteFileId = file.thumbnailRemoteFileId,
+            telegramRemoteFileId = file.telegramRemoteFileId,
+            channelId = file.telegramChannelId,
+            messageId = file.telegramMessageId,
+            versionNumber = file.versionNumber,
+            sizeBucketPx = 320
+        )
+
+    fun peekMicroThumbnailBytes(file: CloudFileEntity): ByteArray? {
+        val key = microThumbKeyFor(file)
+        return MicroThumbnailStore.shared.get(key) ?: microThumbnailStore.get(key)
+    }
+
+    fun isThumbnailPermanentlyMissing(file: CloudFileEntity): Boolean =
+        persistentNegativeThumbStore.isPermanentMissing(negativeThumbKeyFor(file))
+
+    fun markThumbnailTransientFailure(file: CloudFileEntity, reason: String = "error") {
+        persistentNegativeThumbStore.markTransientFailure(negativeThumbKeyFor(file), reason = reason)
+    }
+
+    fun trimThumbnailCaches(aggressive: Boolean) {
+        microThumbnailStore.trimMemory(aggressive = aggressive)
+        MicroThumbnailStore.shared.trimMemory(aggressive = aggressive)
+        persistentNegativeThumbStore.clearTransientOnly()
+        if (aggressive) {
+            resolvedFileIdCache.clear()
+        }
+    }
+
+    suspend fun cancelActiveThumbnailDownload(internalId: String) {
+        val fid = activeThumbFileIds.remove(internalId) ?: return
+        runCatching { tdLibGateway.cancelDownloadFile(fid) }
+    }
 
     private fun updateActiveUploadProgress(uploadId: String, progress: Float) {
         val clamped = progress.coerceIn(0f, 1f)
@@ -4034,18 +4094,19 @@ class StorageRepository @Inject constructor(
 
     suspend fun ensureThumbnail(entity: CloudFileEntity): String? = withContext(Dispatchers.IO) {
         val freshEntity = cloudFileDao.getFileById(entity.internalId) ?: entity
-        val current = freshEntity.thumbnailLocalPath
+        val current = freshEntity.thumbnailLocalPath ?: thumbnailEventBus.peekReadyPath(freshEntity.internalId)
         if (!current.isNullOrBlank()) {
             val f = File(current)
             if (f.exists() && f.length() > 0L && MediaIdentityUtils.doesCachePathMatchEntityVersion(current, freshEntity)) {
-                if (freshEntity.isImage && (freshEntity.mediaWidth <= 0 || freshEntity.mediaHeight <= 0)) {
-                    val (w, h) = decodeOrientedImageDimensions(f)
-                    if (w > 0 && h > 0) {
-                        cloudFileDao.updateMediaDimensions(freshEntity.internalId, w, h)
-                    }
-                }
+                thumbnailEventBus.emitReady(freshEntity.internalId, current)
                 return@withContext current
             }
+        }
+
+        val negKey = negativeThumbKeyFor(freshEntity)
+        val hasDirectThumbHandle = freshEntity.thumbnailFileId != null || !freshEntity.thumbnailRemoteFileId.isNullOrBlank()
+        if (!hasDirectThumbHandle && persistentNegativeThumbStore.isSuppressed(negKey)) {
+            return@withContext null
         }
 
         val newDeferred = CompletableDeferred<String?>()
@@ -4056,13 +4117,35 @@ class StorageRepository @Inject constructor(
 
         try {
             val latest = cloudFileDao.getFileById(freshEntity.internalId) ?: freshEntity
-            var thumbId = latest.thumbnailFileId ?: latest.thumbnailRemoteFileId?.let { remote ->
-                tdLibGateway.resolveRemoteFileId(remote).getOrNull()
-            }
+            val latestNegKey = negativeThumbKeyFor(latest)
 
+            var thumbId = latest.thumbnailFileId
+                ?: resolvedFileIdCache.get(latest.thumbnailRemoteFileId)
+                ?: latest.thumbnailRemoteFileId?.let { remote ->
+                    apiMetadataSemaphore.withPermit {
+                        tdLibGateway.resolveRemoteFileId(remote).getOrNull()?.also { resolved ->
+                            resolvedFileIdCache.put(remote, resolved)
+                        }
+                    }
+                }
+
+            var messageLookedUpAndEmpty = false
             if (thumbId == null && latest.telegramMessageId > 0L) {
-                val msg = tdLibGateway.getMessage(latest.telegramChannelId, latest.telegramMessageId).getOrNull()
+                val msg = apiMetadataSemaphore.withPermit {
+                    tdLibGateway.getMessage(latest.telegramChannelId, latest.telegramMessageId).getOrNull()
+                }
                 if (msg != null) {
+                    val miniBytes = msg.minithumbnailBytes
+                    if (miniBytes != null && miniBytes.isNotEmpty()) {
+                        val miniKey = ThumbnailCacheKeyBuilder.buildMicroThumbKey(
+                            channelId = latest.telegramChannelId,
+                            messageId = latest.telegramMessageId,
+                            thumbnailRemoteFileId = msg.thumbnailRemoteFileId,
+                            telegramRemoteFileId = msg.remoteFileId
+                        )
+                        microThumbnailStore.put(miniKey, miniBytes)
+                        MicroThumbnailStore.shared.put(miniKey, miniBytes)
+                    }
                     cloudFileDao.updateTelegramHandles(
                         internalId = latest.internalId,
                         fileId = msg.fileId,
@@ -4071,15 +4154,23 @@ class StorageRepository @Inject constructor(
                         thumbRemoteFileId = msg.thumbnailRemoteFileId,
                         fileSize = msg.fileSize
                     )
-                    thumbId = msg.thumbnailFileId ?: msg.thumbnailRemoteFileId?.let {
-                        tdLibGateway.resolveRemoteFileId(it).getOrNull()
+                    thumbId = msg.thumbnailFileId ?: resolvedFileIdCache.get(msg.thumbnailRemoteFileId)
+                        ?: msg.thumbnailRemoteFileId?.let { remote ->
+                            apiMetadataSemaphore.withPermit {
+                                tdLibGateway.resolveRemoteFileId(remote).getOrNull()?.also { resolved ->
+                                    resolvedFileIdCache.put(remote, resolved)
+                                }
+                            }
+                        }
+                    if (thumbId == null && msg.thumbnailRemoteFileId.isNullOrBlank()) {
+                        messageLookedUpAndEmpty = true
                     }
                 }
             }
 
             val target = File(thumbDir, MediaIdentityUtils.buildThumbnailFilename(latest))
-
             var resultPath: String? = null
+
             // For audio files already cached locally, extract original embedded artwork FIRST so
             // Telegram's compressed low-res thumbnail never replaces full-quality album art.
             if (latest.isAudio && !latest.isClientEncrypted && !latest.localCachedPath.isNullOrBlank()) {
@@ -4094,18 +4185,35 @@ class StorageRepository @Inject constructor(
                     val thumbPrefix = MediaIdentityUtils.buildThumbnailFilename(latest).substringBeforeLast("_thumb.")
                     val extracted = extractMediaInfo(cachedOriginal, latest.mimeType, thumbPrefix)
                     if (!extracted.thumbnailPath.isNullOrBlank()) {
+                        thumbnailEventBus.emitReady(latest.internalId, extracted.thumbnailPath)
                         cloudFileDao.updateThumbnailPath(latest.internalId, extracted.thumbnailPath)
                         resultPath = extracted.thumbnailPath
                     }
                 }
             }
+
+            // Strictly download only the separate Telegram thumbnail file_id (never video bytes over network).
             if (resultPath == null && thumbId != null) {
-                var path = tdLibGateway.downloadFile(thumbId, priority = 8).getOrNull()
-                if (path == null && !latest.thumbnailRemoteFileId.isNullOrBlank()) {
-                    val resolved = tdLibGateway.resolveRemoteFileId(latest.thumbnailRemoteFileId).getOrNull()
-                    if (resolved != null && resolved != thumbId) {
-                        path = tdLibGateway.downloadFile(resolved, priority = 8).getOrNull()
+                val activeId = thumbId
+                activeThumbFileIds[latest.internalId] = activeId
+                val path = try {
+                    thumbDownloadSemaphore.withPermit {
+                        var downloaded = tdLibGateway.downloadFile(activeId, priority = 8).getOrNull()
+                        if (downloaded == null && !latest.thumbnailRemoteFileId.isNullOrBlank()) {
+                            resolvedFileIdCache.invalidate(latest.thumbnailRemoteFileId)
+                            val resolved = apiMetadataSemaphore.withPermit {
+                                tdLibGateway.resolveRemoteFileId(latest.thumbnailRemoteFileId).getOrNull()
+                            }
+                            if (resolved != null && resolved != activeId) {
+                                resolvedFileIdCache.put(latest.thumbnailRemoteFileId, resolved)
+                                activeThumbFileIds[latest.internalId] = resolved
+                                downloaded = tdLibGateway.downloadFile(resolved, priority = 8).getOrNull()
+                            }
+                        }
+                        downloaded
                     }
+                } finally {
+                    activeThumbFileIds.remove(latest.internalId)
                 }
                 if (path != null) {
                     val srcFile = File(path)
@@ -4119,8 +4227,11 @@ class StorageRepository @Inject constructor(
                                 tempPart.delete()
                             }
                             if (target.exists() && target.length() > 0L) {
-                                cloudFileDao.updateThumbnailPath(latest.internalId, target.absolutePath)
-                                target.absolutePath
+                                val finalPath = target.absolutePath
+                                // Emit immediately so the tile renders independently without waiting for Room merge!
+                                thumbnailEventBus.emitReady(latest.internalId, finalPath)
+                                cloudFileDao.updateThumbnailPath(latest.internalId, finalPath)
+                                finalPath
                             } else {
                                 null
                             }
@@ -4128,6 +4239,8 @@ class StorageRepository @Inject constructor(
                     }
                 }
             }
+
+            // Local-only fallback: extract from an already-verified file on disk (never downloads video bytes).
             if (resultPath == null && !latest.isClientEncrypted && !latest.localCachedPath.isNullOrBlank()) {
                 val cachedOriginal = File(latest.localCachedPath)
                 if (MediaIdentityUtils.validateCachedMediaFile(
@@ -4140,17 +4253,24 @@ class StorageRepository @Inject constructor(
                     val thumbPrefix = MediaIdentityUtils.buildThumbnailFilename(latest).substringBeforeLast("_thumb.")
                     val extracted = extractMediaInfo(cachedOriginal, latest.mimeType, thumbPrefix)
                     if (!extracted.thumbnailPath.isNullOrBlank()) {
+                        thumbnailEventBus.emitReady(latest.internalId, extracted.thumbnailPath)
                         cloudFileDao.updateThumbnailPath(latest.internalId, extracted.thumbnailPath)
                         resultPath = extracted.thumbnailPath
                     }
                 }
             }
 
-            if (resultPath != null && latest.isImage && (latest.mediaWidth <= 0 || latest.mediaHeight <= 0)) {
-                val (w, h) = decodeOrientedImageDimensions(File(resultPath))
-                if (w > 0 && h > 0) {
-                    cloudFileDao.updateMediaDimensions(latest.internalId, w, h)
+            if (resultPath != null) {
+                persistentNegativeThumbStore.clearKey(latestNegKey)
+                if (latest.isImage && (latest.mediaWidth <= 0 || latest.mediaHeight <= 0)) {
+                    val (w, h) = decodeOrientedImageDimensions(File(resultPath))
+                    if (w > 0 && h > 0) {
+                        cloudFileDao.updateMediaDimensions(latest.internalId, w, h)
+                    }
                 }
+            } else if (messageLookedUpAndEmpty) {
+                // Permanently mark legacy videos/docs that have no thumbnail file_id on Telegram.
+                persistentNegativeThumbStore.markPermanentMissing(latestNegKey, reason = "no_thumb_file_id")
             }
 
             newDeferred.complete(resultPath)
@@ -4160,6 +4280,7 @@ class StorageRepository @Inject constructor(
             if (t is CancellationException) throw t
             null
         } finally {
+            activeThumbFileIds.remove(freshEntity.internalId)
             inFlightThumbs.remove(freshEntity.internalId, newDeferred)
         }
     }
@@ -5365,7 +5486,7 @@ class StorageRepository @Inject constructor(
      * Trims only the cloud thumbnail cache directory (`vault_thumbs`) when it exceeds [maxBytes],
      * removing oldest thumbnails first without touching offline-pinned media or user files.
      */
-    suspend fun evictThumbnailsIfExceedsCap(maxBytes: Long = 96L * 1024L * 1024L): Long = withContext(Dispatchers.IO) {
+    suspend fun evictThumbnailsIfExceedsCap(maxBytes: Long = 384L * 1024L * 1024L): Long = withContext(Dispatchers.IO) {
         if (maxBytes <= 0L || !thumbDir.exists()) return@withContext 0L
         cacheMaintenanceMutex.withLock {
             val files = runCatching {

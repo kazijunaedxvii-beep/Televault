@@ -160,7 +160,7 @@ class SharedMediaMetadataExtractor @Inject constructor(
                     } else {
                         rawFrame
                     }
-                    saveScaledThumb(frame, File(thumbDir, "${internalId}_vid_thumb.jpg"), 480)
+                    saveScaledThumb(frame, File(thumbDir, "${internalId}_vid_thumb.jpg"), 320)
                         .also { frame.recycle() }
                 } else null
             }.getOrNull()
