@@ -49,6 +49,7 @@ import com.example.telegram.TdNetworkType
 import com.example.viewer.TdLibVideoDataSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -856,7 +857,7 @@ class TransferPipelineIntegrityTest {
             )
         )
 
-        val fullDownloadJob = kotlinx.coroutines.async {
+        val fullDownloadJob = async {
             storageRepo.downloadFile("concurrent_video_1", pinOffline = true)
         }
         dlStarted.await()
