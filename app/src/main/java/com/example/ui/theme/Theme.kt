@@ -128,11 +128,41 @@ fun materialColorSchemeFor(theme: ThemePreference, systemIsDark: Boolean): Color
         ThemePreference.SOFT_LIGHT -> SoftLightMaterialColorScheme
     }
 
+/**
+ * Unified app-wide Roboto font family backed by explicit static TTF resources
+ * in `res/font/` so OEM system font skins never alter TeleVault typography.
+ */
+val RobotoFontFamily = FontFamily(
+    Font(resId = R.font.roboto_light, weight = FontWeight.Thin),
+    Font(resId = R.font.roboto_light, weight = FontWeight.ExtraLight),
+    Font(resId = R.font.roboto_light, weight = FontWeight.Light),
+    Font(resId = R.font.roboto_regular, weight = FontWeight.Normal),
+    Font(resId = R.font.roboto_medium, weight = FontWeight.Medium),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.SemiBold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Bold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.ExtraBold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Black)
+)
+
+/**
+ * Bold-pinned Roboto family using the exact same static `roboto_bold.ttf`
+ * so existing callers that omit an explicit `fontWeight` stay Roboto Bold
+ * with zero synthetic bolding.
+ */
 val RobotoBoldFontFamily = FontFamily(
-    Font(
-        resId = R.font.roboto_bold,
-        weight = FontWeight.Bold
-    )
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Normal),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Medium),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.SemiBold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Bold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.ExtraBold),
+    Font(resId = R.font.roboto_bold, weight = FontWeight.Black)
+)
+
+val RobotoLightFontFamily = FontFamily(
+    Font(resId = R.font.roboto_light, weight = FontWeight.Thin),
+    Font(resId = R.font.roboto_light, weight = FontWeight.ExtraLight),
+    Font(resId = R.font.roboto_light, weight = FontWeight.Light),
+    Font(resId = R.font.roboto_light, weight = FontWeight.Normal)
 )
 
 @Composable
@@ -199,77 +229,98 @@ object VaultThemeTokens {
 
 val VaultTypography = Typography(
     displayLarge = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 32.sp,
         lineHeight = 38.sp,
         letterSpacing = (-0.5).sp
     ),
+    displayMedium = TextStyle(
+        fontFamily = RobotoFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 28.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.4).sp
+    ),
+    displaySmall = TextStyle(
+        fontFamily = RobotoFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
+        letterSpacing = (-0.3).sp
+    ),
+    headlineLarge = TextStyle(
+        fontFamily = RobotoFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 26.sp,
+        lineHeight = 32.sp,
+        letterSpacing = (-0.3).sp
+    ),
     headlineMedium = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
         letterSpacing = (-0.3).sp
     ),
     headlineSmall = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 20.sp,
         lineHeight = 26.sp
     ),
     titleLarge = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
         letterSpacing = (-0.2).sp
     ),
     titleMedium = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 16.sp,
         lineHeight = 22.sp
     ),
     titleSmall = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 15.sp,
         lineHeight = 20.sp
     ),
     bodyLarge = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 14.sp,
         lineHeight = 20.sp
     ),
     bodyMedium = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 13.sp,
         lineHeight = 18.sp
     ),
     bodySmall = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
-        fontWeight = FontWeight.Bold,
+        fontFamily = RobotoFontFamily,
+        fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp
     ),
     labelLarge = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 13.sp,
         lineHeight = 18.sp
     ),
     labelMedium = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
+        fontFamily = RobotoFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
         lineHeight = 16.sp
     ),
     labelSmall = TextStyle(
-        fontFamily = RobotoBoldFontFamily,
-        fontWeight = FontWeight.Bold,
+        fontFamily = RobotoFontFamily,
+        fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 14.sp,
         letterSpacing = 0.1.sp
@@ -375,6 +426,90 @@ object TeleVaultTheme {
         val Content: Color = LiquidGlassColors.DayTextPrimary
         val ContentSecondary: Color = LiquidGlassColors.DayTextSecondary
         val Accent: Color = LiquidGlassColors.DayAccent
+    }
+
+    // Dedicated paper plane transfer animation tokens (does not alter existing palettes)
+    object PaperPlaneTransfer {
+        val Accent: Color = Color(0xFF4A93E6)
+        val Success: Color = Color(0xFF5ADC8C)
+
+        val DarkSurface: Color = Color(0xFF0E1115)
+        val DarkBorder: Color = Color(0xFF2D3642)
+        val DarkText: Color = Color(0xFFFFFFFF)
+        val DarkWingTop: Color = Color(0xFFE1EEFF)
+        val DarkWingBottom: Color = Color(0xFF96C3F8)
+
+        val LightSurface: Color = Color(0xFFFFFFFF)
+        val LightBorder: Color = Color(0xFFD0D8E4)
+        val LightText: Color = Color(0xFF181E28)
+        val LightWingTop: Color = Color(0xFF4A93E6)
+        val LightWingBottom: Color = Color(0xFF82B6F0)
+    }
+
+    data class PaperPlaneColors(
+        val accent: Color,
+        val success: Color,
+        val error: Color,
+        val surface: Color,
+        val border: Color,
+        val text: Color,
+        val wingTop: Color,
+        val wingBottom: Color,
+        val fold: Color
+    )
+
+    fun paperPlaneColorsFor(
+        colors: VaultGlassColors,
+        themePreference: ThemePreference? = null
+    ): PaperPlaneColors = when {
+        themePreference == ThemePreference.PURE_BLACK || themePreference == ThemePreference.MIDNIGHT_DIM -> {
+            PaperPlaneColors(
+                accent = PaperPlaneTransfer.Accent,
+                success = PaperPlaneTransfer.Success,
+                error = colors.errorTint,
+                surface = PaperPlaneTransfer.DarkSurface,
+                border = PaperPlaneTransfer.DarkBorder,
+                text = PaperPlaneTransfer.DarkText,
+                wingTop = PaperPlaneTransfer.DarkWingTop,
+                wingBottom = PaperPlaneTransfer.DarkWingBottom,
+                fold = PaperPlaneTransfer.Accent
+            )
+        }
+        themePreference == ThemePreference.SOFT_LIGHT -> {
+            PaperPlaneColors(
+                accent = PaperPlaneTransfer.Accent,
+                success = PaperPlaneTransfer.Success,
+                error = colors.errorTint,
+                surface = PaperPlaneTransfer.LightSurface,
+                border = PaperPlaneTransfer.LightBorder,
+                text = PaperPlaneTransfer.LightText,
+                wingTop = PaperPlaneTransfer.LightWingTop,
+                wingBottom = PaperPlaneTransfer.LightWingBottom,
+                fold = PaperPlaneTransfer.Accent
+            )
+        }
+        colors.isDark -> PaperPlaneColors(
+            accent = PaperPlaneTransfer.Accent,
+            success = PaperPlaneTransfer.Success,
+            error = colors.errorTint,
+            surface = PaperPlaneTransfer.DarkSurface,
+            border = if (colors.borderSubtle.alpha > 0.05f) colors.borderSubtle else PaperPlaneTransfer.DarkBorder,
+            text = PaperPlaneTransfer.DarkText,
+            wingTop = PaperPlaneTransfer.DarkWingTop,
+            wingBottom = PaperPlaneTransfer.DarkWingBottom,
+            fold = PaperPlaneTransfer.Accent
+        )
+        else -> PaperPlaneColors(
+            accent = PaperPlaneTransfer.Accent,
+            success = PaperPlaneTransfer.Success,
+            error = colors.errorTint,
+            surface = PaperPlaneTransfer.LightSurface,
+            border = if (colors.borderSubtle.alpha > 0.05f) colors.borderSubtle else PaperPlaneTransfer.LightBorder,
+            text = PaperPlaneTransfer.LightText,
+            wingTop = PaperPlaneTransfer.LightWingTop,
+            wingBottom = PaperPlaneTransfer.LightWingBottom,
+            fold = PaperPlaneTransfer.Accent
+        )
     }
 
     val GlassBorderWidth: Dp = 0.dp

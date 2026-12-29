@@ -73,6 +73,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -81,6 +83,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.LocalAnimationsEnabled
+import com.example.ui.transfer.LocalTransferOriginTracker
 import kotlinx.coroutines.isActive
 
 /**
@@ -232,12 +235,25 @@ internal fun FlatNowPlayingScreen(
                         isDownloading -> "Downloading"
                         else -> "Download track"
                     }
+                    val originTracker = LocalTransferOriginTracker.current
+                    var downloadCenter by remember { mutableStateOf(Offset.Zero) }
                     MusicFlatIconButton(
-                        onClick = onDownloadTrack,
+                        onClick = {
+                            if (downloadCenter != Offset.Zero) {
+                                originTracker.record(
+                                    downloadCenter.x,
+                                    downloadCenter.y,
+                                    activeTrack?.artworkPath?.takeIf { it.isNotBlank() }
+                                )
+                            }
+                            onDownloadTrack()
+                        },
                         contentDescription = downloadDesc,
                         enabled = hasTrack && !isDownloading,
                         visualSize = 40.dp,
-                        modifier = Modifier.testTag("music_download_button")
+                        modifier = Modifier
+                            .onGloballyPositioned { downloadCenter = it.boundsInWindow().center }
+                            .testTag("music_download_button")
                     ) {
                         when {
                             isDownloaded -> {

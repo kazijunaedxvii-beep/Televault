@@ -154,6 +154,8 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -173,6 +175,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.transfer.LocalTransferOriginTracker
 import androidx.paging.cachedIn
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemContentType
@@ -1053,11 +1056,11 @@ fun GooglePhotosGalleryScreen(
                         selectedBucketFilter.orEmpty()
                     activeSubTab == GallerySubTab.ALBUMS -> "Albums"
                     activeSubTab == GallerySubTab.SEARCH -> "Search Gallery"
-                    else -> "Gallery"
+                    else -> ""
                 }
                 com.example.ui.theme.NeuHeader(
                     title = headerTitle,
-                    showLogo = selectedBucketFilter == null,
+                    showLogo = false,
                     isSubScreen = selectedBucketFilter != null,
                     onMenuOrBackClick = {
                         if (selectedBucketFilter != null) {
@@ -1478,6 +1481,12 @@ fun GooglePhotosGalleryScreen(
             val hasDownloadableCloudSelection = remember(selectedItems) {
                 selectedItems.any { it.deviceItem == null && it.cloudFile != null }
             }
+            val originTracker = LocalTransferOriginTracker.current
+            val firstSelectedDownloadThumb = remember(selectedItems) {
+                selectedItems.firstOrNull { it.deviceItem == null && it.cloudFile != null }
+                    ?.cloudFile?.thumbnailLocalPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            }
+            val firstSelectedUploadThumb = remember(unbackedLocalUris) { unbackedLocalUris.firstOrNull() }
             GallerySelectionBottomBar(
                 selectedCount = selectedKeys.size,
                 selectedBytes = selectedSummary.totalBytes,
@@ -1505,6 +1514,12 @@ fun GooglePhotosGalleryScreen(
                     } else {
                         onNotifyUser("Selected items are already backed up to TeleVault")
                     }
+                },
+                onDownloadButtonCenterCaptured = { pt ->
+                    originTracker.record(pt.x, pt.y, firstSelectedDownloadThumb)
+                },
+                onUploadButtonCenterCaptured = { pt ->
+                    originTracker.record(pt.x, pt.y, firstSelectedUploadThumb)
                 },
                 onShareSelected = {
                     if (selectedItems.isNotEmpty()) {
@@ -2048,9 +2063,13 @@ private fun GallerySelectionBottomBar(
     onUploadSelected: () -> Unit,
     onShareSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDownloadButtonCenterCaptured: (Offset) -> Unit = {},
+    onUploadButtonCenterCaptured: (Offset) -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
+    var downloadBtnCenter by remember { mutableStateOf(Offset.Zero) }
+    var uploadBtnCenter by remember { mutableStateOf(Offset.Zero) }
     NeuCard(
         cornerRadius = TeleVaultTheme.Radii.Card,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -2125,18 +2144,30 @@ private fun GallerySelectionBottomBar(
                     icon = Icons.Outlined.CloudDownload,
                     label = "Download",
                     tint = if (hasDownloadableSelection) colors.accent else colors.text,
-                    onClick = onDownloadSelected,
+                    onClick = {
+                        if (downloadBtnCenter != Offset.Zero) {
+                            onDownloadButtonCenterCaptured(downloadBtnCenter)
+                        }
+                        onDownloadSelected()
+                    },
                     modifier = Modifier
                         .weight(1f)
+                        .onGloballyPositioned { downloadBtnCenter = it.boundsInWindow().center }
                         .testTag("gallery_download_selected")
                 )
                 GalleryBottomActionButton(
                     icon = if (hasUnbackedSelection) Icons.Outlined.CloudUpload else Icons.Outlined.CloudDone,
                     label = "Backup",
                     tint = if (hasUnbackedSelection) colors.accent else colors.mutedText,
-                    onClick = onUploadSelected,
+                    onClick = {
+                        if (uploadBtnCenter != Offset.Zero) {
+                            onUploadButtonCenterCaptured(uploadBtnCenter)
+                        }
+                        onUploadSelected()
+                    },
                     modifier = Modifier
                         .weight(1f)
+                        .onGloballyPositioned { uploadBtnCenter = it.boundsInWindow().center }
                         .testTag("gallery_upload_selected")
                 )
                 GalleryBottomActionButton(

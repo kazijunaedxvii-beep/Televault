@@ -194,20 +194,25 @@ class AppSettingsRepository @Inject constructor(
     }
 
     suspend fun setThemePreference(preference: ThemePreference) {
+        writePersistedThemeSync(context, preference)
         context.dataStore.edit { it[Keys.THEME_PREFERENCE] = preference.name }
     }
 
     suspend fun migrateLegacyThemeIfNeeded() {
         context.dataStore.edit { prefs ->
             val raw = prefs[Keys.THEME_PREFERENCE]
-            when {
+            val resolved = when {
                 ThemePreference.isLegacyDarkValue(raw) -> {
                     prefs[Keys.THEME_PREFERENCE] = ThemePreference.MIDNIGHT_DIM.name
+                    ThemePreference.MIDNIGHT_DIM
                 }
                 ThemePreference.isLegacyLightOrSystemValue(raw) -> {
                     prefs[Keys.THEME_PREFERENCE] = ThemePreference.PURE_BLACK.name
+                    ThemePreference.PURE_BLACK
                 }
+                else -> ThemePreference.fromStoredValue(raw)
             }
+            writePersistedThemeSync(context, resolved)
         }
     }
 
@@ -283,5 +288,27 @@ class AppSettingsRepository @Inject constructor(
 
     suspend fun clearAll() {
         context.dataStore.edit { it.clear() }
+    }
+
+    companion object {
+        private const val SYNC_THEME_PREFS = "televault_theme_sync"
+        private const val SYNC_THEME_KEY = "theme_preference"
+
+        fun writePersistedThemeSync(context: Context, preference: ThemePreference) {
+            runCatching {
+                context.getSharedPreferences(SYNC_THEME_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(SYNC_THEME_KEY, preference.name)
+                    .apply()
+            }
+        }
+
+        fun readPersistedThemeSync(context: Context): ThemePreference {
+            return runCatching {
+                val raw = context.getSharedPreferences(SYNC_THEME_PREFS, Context.MODE_PRIVATE)
+                    .getString(SYNC_THEME_KEY, null)
+                ThemePreference.fromStoredValue(raw)
+            }.getOrDefault(ThemePreference.PURE_BLACK)
+        }
     }
 }

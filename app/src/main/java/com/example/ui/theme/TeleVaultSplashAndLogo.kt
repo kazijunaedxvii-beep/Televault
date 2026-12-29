@@ -471,6 +471,7 @@ fun TeleVaultSplashScreen(
 
     val density = LocalDensity.current
     val themeColors = TeleVaultTheme.colors
+    val paperPlaneTokens = TeleVaultTheme.paperPlaneColorsFor(themeColors)
     val splashBg = themeColors.background
     val splashCircleFill = themeColors.cardColor
     val splashTitleColor = themeColors.text
@@ -479,7 +480,13 @@ fun TeleVaultSplashScreen(
     val splashBarFill = themeColors.accent
     val splashShadowStyle = themeColors.shadowStyle
     val splashShadowDark = themeColors.shadowDark
-    val splashShadowLight = Color.Transparent
+    val splashShadowLight = themeColors.shadowLight
+    val splashCloudFill = if (themeColors.isDark) themeColors.surfaceMuted else themeColors.cardColor
+    val splashCloudOutline = themeColors.accent.copy(alpha = if (themeColors.isDark) 0.42f else 0.34f)
+    val splashTrailColor = themeColors.accent
+    val splashPlaneWingLight = paperPlaneTokens.wingTop
+    val splashPlaneWingMid = paperPlaneTokens.wingBottom
+    val splashPlaneFoldDark = themeColors.accent
 
     BoxWithConstraints(
         contentAlignment = Alignment.Center,
@@ -618,7 +625,7 @@ fun TeleVaultSplashScreen(
                         pathMeasure.getSegment(0f, segLen, cachedTrailSegment, true)
                         drawPath(
                             path = cachedTrailSegment,
-                            color = TeleVaultBrandColors.PlaneMid.copy(alpha = trailAlpha),
+                            color = splashTrailColor.copy(alpha = trailAlpha),
                             style = Stroke(
                                 width = (2.4f * dpUnit).coerceAtLeast(1.5f),
                                 cap = StrokeCap.Round,
@@ -648,11 +655,11 @@ fun TeleVaultSplashScreen(
                         }) {
                             drawPath(
                                 path = cloudPath,
-                                color = TeleVaultBrandColors.CloudFill.copy(alpha = cloudAlpha)
+                                color = splashCloudFill.copy(alpha = cloudAlpha)
                             )
                             drawPath(
                                 path = cloudPath,
-                                color = TeleVaultBrandColors.CloudOutline.copy(alpha = cloudAlpha),
+                                color = splashCloudOutline.copy(alpha = cloudAlpha),
                                 style = Stroke(
                                     width = (2.4f * dpUnit).coerceAtLeast(1.5f),
                                     join = StrokeJoin.Round
@@ -696,15 +703,15 @@ fun TeleVaultSplashScreen(
                             }
                             drawPath(
                                 path = rightWing,
-                                color = TeleVaultBrandColors.PlaneMid.copy(alpha = planeDrawAlpha)
+                                color = splashPlaneWingMid.copy(alpha = planeDrawAlpha)
                             )
                             drawPath(
                                 path = keelFold,
-                                color = TeleVaultBrandColors.PlaneDark.copy(alpha = planeDrawAlpha)
+                                color = splashPlaneFoldDark.copy(alpha = planeDrawAlpha)
                             )
                             drawPath(
                                 path = leftWing,
-                                color = TeleVaultBrandColors.PlaneLight.copy(alpha = planeDrawAlpha)
+                                color = splashPlaneWingLight.copy(alpha = planeDrawAlpha)
                             )
                         }
                     }
@@ -714,7 +721,7 @@ fun TeleVaultSplashScreen(
 
             Spacer(modifier = Modifier.height(38.dp * refScale))
 
-            // 2. "TeleVault", bold 36, #22324A + 3. "Your cloud, safely stored", 15, #4D5D75
+            // 2. "TeleVault" bold 36sp + 3. "Your cloud, safely stored" 15sp (theme tokens)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -726,7 +733,7 @@ fun TeleVaultSplashScreen(
             ) {
                 Text(
                     text = "TeleVault",
-                    fontFamily = RobotoBoldFontFamily,
+                    fontFamily = RobotoFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = titleSize,
                     letterSpacing = (-0.8).sp,
@@ -736,8 +743,9 @@ fun TeleVaultSplashScreen(
                 Spacer(modifier = Modifier.height(10.dp * refScale))
                 Text(
                     text = "Your cloud, safely stored",
+                    fontFamily = RobotoFontFamily,
                     fontSize = taglineSize,
-                    fontWeight = FontWeight.Normal,
+                    fontWeight = FontWeight.Light,
                     color = splashTaglineColor,
                     maxLines = 1
                 )

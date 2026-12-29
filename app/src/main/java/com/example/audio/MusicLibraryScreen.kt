@@ -78,9 +78,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -93,6 +96,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.util.HashUtils
+import com.example.ui.theme.RobotoFontFamily
+import com.example.ui.transfer.LocalTransferOriginTracker
 import kotlinx.coroutines.delay
 
 private enum class LibraryFilterChip(val label: String, val testTag: String) {
@@ -221,41 +226,20 @@ fun MusicLibraryScreen(
                     )
                 }
 
-                Spacer(Modifier.width(4.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    if (selectionMode) {
-                        Text(
-                            text = "${selectedIds.size} selected",
-                            fontFamily = ManropeFontFamily,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 19.sp,
-                            color = flat.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    } else {
-                        Text(
-                            text = "Music",
-                            fontFamily = ManropeFontFamily,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 20.sp,
-                            lineHeight = 22.sp,
-                            color = flat.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "TeleVault",
-                            fontFamily = ManropeFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 12.sp,
-                            lineHeight = 14.sp,
-                            color = flat.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                if (selectionMode) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${selectedIds.size} selected",
+                        fontFamily = RobotoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp,
+                        color = flat.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
 
                 if (selectionMode) {
@@ -277,17 +261,25 @@ fun MusicLibraryScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+                    val musicOriginTracker = LocalTransferOriginTracker.current
+                    var downloadActionCenter by remember { mutableStateOf(Offset.Zero) }
                     MusicFlatIconButton(
                         onClick = {
                             val ids = selectedIds.toList()
                             if (ids.isNotEmpty()) {
+                                val firstArt = playbackState.musicQueue.firstOrNull { it.id in ids }?.artworkPath?.takeIf { it.isNotBlank() }
+                                if (downloadActionCenter != Offset.Zero) {
+                                    musicOriginTracker.record(downloadActionCenter.x, downloadActionCenter.y, firstArt)
+                                }
                                 onDownloadSelected(ids)
                                 exitSelection()
                             }
                         },
                         contentDescription = "Download selected tracks",
                         enabled = selectedIds.isNotEmpty(),
-                        modifier = Modifier.testTag("library_download_selected_button")
+                        modifier = Modifier
+                            .onGloballyPositioned { downloadActionCenter = it.boundsInWindow().center }
+                            .testTag("library_download_selected_button")
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.CloudDownload,

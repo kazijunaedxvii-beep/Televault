@@ -81,6 +81,8 @@ import com.example.telegram.TelegramAuthManager
 import com.example.telegram.TelegramAuthState
 import com.example.telegram.TelegramChannelInfo
 import com.example.ui.theme.ThemePreference
+import com.example.ui.transfer.PaperPlaneDirection
+import com.example.ui.transfer.TransferLaunchEvent
 import com.example.viewer.TdLibPdfProxyOpener
 import com.example.viewer.TdLibVideoDataSource
 import android.os.ParcelFileDescriptor
@@ -177,6 +179,38 @@ class VaultViewModel @Inject constructor(
     private val peopleRepository: com.example.people.data.PeopleRepository
 ) : ViewModel() {
 
+    data class PendingSharedImport(
+        val intent: Intent,
+        val signature: String,
+        val displayName: String,
+        val totalSizeBytes: Long,
+        val itemCount: Int,
+        val previewUri: Uri?,
+        val mimeType: String?
+    )
+
+    private val _pendingSharedImport = MutableStateFlow<PendingSharedImport?>(null)
+    val pendingSharedImport: StateFlow<PendingSharedImport?> = _pendingSharedImport.asStateFlow()
+
+    private val transferLaunchSeq = java.util.concurrent.atomic.AtomicLong(1L)
+    private val _transferLaunchEvents = MutableSharedFlow<TransferLaunchEvent>(extraBufferCapacity = 16)
+    val transferLaunchEvents: SharedFlow<TransferLaunchEvent> = _transferLaunchEvents.asSharedFlow()
+
+    private fun emitTransferLaunch(
+        direction: PaperPlaneDirection,
+        label: String,
+        thumbnailModel: Any? = null
+    ) {
+        _transferLaunchEvents.tryEmit(
+            TransferLaunchEvent(
+                id = transferLaunchSeq.getAndIncrement(),
+                direction = direction,
+                label = label,
+                thumbnailModel = thumbnailModel
+            )
+        )
+    }
+
     val sharedImportProgress: StateFlow<SharedImportProgress> = sharedMediaImportManager.progress
 
     private val recentShareSignatures = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -202,18 +236,72 @@ class VaultViewModel @Inject constructor(
         // Clone intent before clearing the activity's copy so rotation never re-imports.
         val intentSnapshot = Intent(intent)
         SharedMediaImportManager.clearHandledShareIntent(intent)
-        sharedMediaImportManager.enqueueShareImportAsync(intentSnapshot) { result ->
+        // Present the confirmation bottom sheet with real filename & size before uploading.
+        viewModelScope.launch(Dispatchers.IO) {
+            var firstName = "Shared file"
+            var totalBytes = 0L
+            for ((idx, uri) in uris.withIndex()) {
+                runCatching {
+                    appContext.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            if (idx == 0) {
+                                val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (nameIdx >= 0) {
+                                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { firstName = it }
+                                }
+                            }
+                            val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                totalBytes += cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                            }
+                        }
+                    }
+                }
+            }
+            if (firstName == "Shared file") {
+                uris.firstOrNull()?.lastPathSegment?.takeIf { it.isNotBlank() }?.let { firstName = it }
+            }
+            val firstMime = runCatching { appContext.contentResolver.getType(uris.first()) }.getOrNull()
+            _pendingSharedImport.value = PendingSharedImport(
+                intent = intentSnapshot,
+                signature = signature,
+                displayName = firstName,
+                totalSizeBytes = totalBytes,
+                itemCount = uris.size,
+                previewUri = uris.firstOrNull()?.takeIf { firstMime?.startsWith("image/") == true || firstMime?.startsWith("video/") == true },
+                mimeType = firstMime
+            )
+        }
+    }
+
+    fun dismissPendingSharedImport() {
+        val pending = _pendingSharedImport.value
+        _pendingSharedImport.value = null
+        if (pending != null) {
+            recentShareSignatures.remove(pending.signature)
+        }
+    }
+
+    fun confirmPendingSharedImport() {
+        val pending = _pendingSharedImport.value ?: return
+        _pendingSharedImport.value = null
+        emitTransferLaunch(
+            direction = PaperPlaneDirection.UPLOAD,
+            label = if (pending.itemCount > 1) "${pending.itemCount} files" else pending.displayName,
+            thumbnailModel = pending.previewUri
+        )
+        sharedMediaImportManager.enqueueShareImportAsync(pending.intent) { result ->
             try {
                 if (result.importedCount > 0) {
-                    val categorySummary = SharedMediaImportManager.formatCategorySummary(result.categoryCounts)
-                    val msg = buildString {
-                        append("Queued ${result.importedCount} file${if (result.importedCount == 1) "" else "s"}")
-                        if (categorySummary.isNotBlank()) append(" ($categorySummary)")
-                        if (!result.hasConfiguredChannel) append(" • waiting for channel")
-                        if (result.duplicateCount > 0) append(" • ${result.duplicateCount} duplicate")
-                        if (result.failedCount > 0) append(" • ${result.failedCount} skipped")
+                    if (!result.hasConfiguredChannel) {
+                        _snackbarEvents.tryEmit("Waiting for Telegram channel setup")
                     }
-                    _snackbarEvents.tryEmit(msg)
                     if (result.queuedForUploadCount > 0) {
                         // Always schedule the durable upload worker so queued items survive cold start
                         // while Telegram client & DataStore finish initializing.
@@ -233,7 +321,7 @@ class VaultViewModel @Inject constructor(
             } finally {
                 // Allow the same URI to be explicitly shared again after a short window
                 delay(5_000L)
-                recentShareSignatures.remove(signature)
+                recentShareSignatures.remove(pending.signature)
             }
         }
     }
@@ -1125,20 +1213,22 @@ class VaultViewModel @Inject constructor(
                             skippedCount = res.duplicateSkippedCount
                         )
                     }
-                    val summary = buildString {
-                        if (res.uploadedCount > 0) append("Queued ${res.uploadedCount} file(s) for upload. ")
-                        if (res.duplicateSkippedCount > 0) {
-                            if (res.duplicateSkippedCount == 1 && res.existingDuplicateFileName != null) {
-                                append("Duplicate skipped: ${res.existingDuplicateFileName} already in cloud.")
-                            } else {
-                                append("Skipped ${res.duplicateSkippedCount} duplicate(s) already in cloud.")
-                            }
-                        }
-                    }.trim()
-                    if (summary.isNotEmpty()) _snackbarEvents.tryEmit(summary)
                     if (res.uploadedCount > 0) {
+                        emitTransferLaunch(
+                            direction = PaperPlaneDirection.UPLOAD,
+                            label = if (res.uploadedCount == 1) "Uploading file" else "${res.uploadedCount} files",
+                            thumbnailModel = uris.firstOrNull()
+                        )
                         backupScheduler.triggerImmediateUpload(wifiOnly = false)
                         storageRepository.processPendingUploads()
+                    }
+                    if (res.duplicateSkippedCount > 0) {
+                        val dupMsg = if (res.duplicateSkippedCount == 1 && res.existingDuplicateFileName != null) {
+                            "Duplicate skipped: ${res.existingDuplicateFileName} already in cloud."
+                        } else {
+                            "Skipped ${res.duplicateSkippedCount} duplicate(s) already in cloud."
+                        }
+                        _snackbarEvents.tryEmit(dupMsg)
                     }
                 }
                 .onFailure {
@@ -1169,14 +1259,20 @@ class VaultViewModel @Inject constructor(
                             skippedCount = res.duplicateSkippedCount
                         )
                     }
-                    val summary = buildString {
-                        if (res.uploadedCount > 0) append("Queued ${res.uploadedCount} file(s) with folder structure. ")
-                        if (res.duplicateSkippedCount > 0) append("Skipped ${res.duplicateSkippedCount} duplicate(s).")
-                    }.trim().ifBlank { "Selected folder had no new files to upload." }
-                    _snackbarEvents.tryEmit(summary)
                     if (res.uploadedCount > 0) {
+                        emitTransferLaunch(
+                            direction = PaperPlaneDirection.UPLOAD,
+                            label = if (res.uploadedCount == 1) "Uploading file" else "${res.uploadedCount} files"
+                        )
                         backupScheduler.triggerImmediateUpload(wifiOnly = false)
                         storageRepository.processPendingUploads()
+                        if (res.duplicateSkippedCount > 0) {
+                            _snackbarEvents.tryEmit("Skipped ${res.duplicateSkippedCount} duplicate(s).")
+                        }
+                    } else if (res.duplicateSkippedCount > 0) {
+                        _snackbarEvents.tryEmit("Skipped ${res.duplicateSkippedCount} duplicate(s).")
+                    } else {
+                        _snackbarEvents.tryEmit("Selected folder had no new files to upload.")
                     }
                 }
                 .onFailure {
@@ -1229,7 +1325,15 @@ class VaultViewModel @Inject constructor(
             backupScheduler.triggerImmediateUpload(wifiOnly = false)
             storageRepository.enqueueLocalCloudFileForUpload(internalId)
                 .onSuccess {
-                    _snackbarEvents.tryEmit("Queued upload to Telegram cloud")
+                    val thumb = allFiles.value.find { it.internalId == internalId }
+                        ?.thumbnailLocalPath
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { java.io.File(it) }
+                    emitTransferLaunch(
+                        direction = PaperPlaneDirection.UPLOAD,
+                        label = "Uploading file",
+                        thumbnailModel = thumb
+                    )
                 }
                 .onFailure { err ->
                     _snackbarEvents.tryEmit(err.message ?: "Unable to queue file upload")
@@ -1365,12 +1469,21 @@ class VaultViewModel @Inject constructor(
                 pinOffline = pinOffline
             )
             refreshCacheSize()
-            val message = when {
-                result.queuedCount > 0 -> "Queued ${result.queuedCount} download(s)"
-                result.alreadyActiveCount > 0 -> "Already downloading selected file(s)"
-                else -> "Unable to queue download"
+            if (result.queuedCount > 0) {
+                val idSet = internalIds.toSet()
+                val firstThumb = allFiles.value.firstOrNull { it.internalId in idSet && !it.thumbnailLocalPath.isNullOrBlank() }
+                    ?.thumbnailLocalPath
+                    ?.let { java.io.File(it) }
+                emitTransferLaunch(
+                    direction = PaperPlaneDirection.DOWNLOAD,
+                    label = if (result.queuedCount == 1) "Downloading file" else "${result.queuedCount} files",
+                    thumbnailModel = firstThumb
+                )
+            } else if (result.alreadyActiveCount > 0) {
+                _snackbarEvents.tryEmit("Already downloading selected file(s)")
+            } else {
+                _snackbarEvents.tryEmit("Unable to queue download")
             }
-            _snackbarEvents.tryEmit(message)
         }
     }
 
@@ -1394,17 +1507,18 @@ class VaultViewModel @Inject constructor(
                 exportToGallery = true,
                 pinOffline = false
             )
-            val message = when {
-                result.queuedCount > 0 && localCount > 0 ->
-                    "Queued ${result.queuedCount} download(s) ($localCount already on device)"
-                result.queuedCount > 0 ->
-                    "Queued ${result.queuedCount} download(s)"
-                result.alreadyActiveCount > 0 ->
-                    "Already downloading selected item(s)"
-                else ->
-                    "Unable to queue selected download(s)"
+            if (result.queuedCount > 0) {
+                val firstCloudThumb = items.firstOrNull { it.deviceItem == null && it.cloudFile != null }?.cloudFile?.thumbnailLocalPath
+                emitTransferLaunch(
+                    direction = PaperPlaneDirection.DOWNLOAD,
+                    label = if (result.queuedCount == 1) "Downloading item" else "${result.queuedCount} items",
+                    thumbnailModel = firstCloudThumb?.takeIf { it.isNotBlank() }?.let { java.io.File(it) }
+                )
+            } else if (result.alreadyActiveCount > 0) {
+                _snackbarEvents.tryEmit("Already downloading selected item(s)")
+            } else {
+                _snackbarEvents.tryEmit("Unable to queue selected download(s)")
             }
-            _snackbarEvents.tryEmit(message)
         }
     }
 

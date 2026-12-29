@@ -29,7 +29,7 @@ import com.example.telegram.TelegramAuthState
 import com.example.telegram.TelegramChannelInfo
 import com.example.telegram.TelegramMessageRecord
 import com.example.telegram.TelegramUserInfo
-import com.example.ui.theme.RobotoBoldFontFamily
+import com.example.ui.theme.RobotoFontFamily
 import com.example.ui.theme.VaultTypography
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -186,7 +186,7 @@ class DuplicatesAndViewerFixTest {
     }
 
     @Test
-    fun vaultTypography_usesRobotoBoldWeight700Everywhere() {
+    fun vaultTypography_usesUnifiedRobotoFontFamilyAndProperWeights() {
         val styles = listOf(
             VaultTypography.displayLarge,
             VaultTypography.headlineMedium,
@@ -200,9 +200,11 @@ class DuplicatesAndViewerFixTest {
             VaultTypography.labelSmall
         )
         styles.forEach { style ->
-            assertEquals(RobotoBoldFontFamily, style.fontFamily)
-            assertEquals(FontWeight.Bold, style.fontWeight)
+            assertEquals(RobotoFontFamily, style.fontFamily)
         }
+        assertEquals(FontWeight.Bold, VaultTypography.titleLarge.fontWeight)
+        assertEquals(FontWeight.Normal, VaultTypography.bodySmall.fontWeight)
+        assertEquals(FontWeight.Medium, VaultTypography.labelSmall.fontWeight)
     }
 
     @Test

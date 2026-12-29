@@ -135,7 +135,13 @@ import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
 import com.example.ui.theme.VaultBackdrop
 import com.example.ui.theme.isDarkResolved
+import com.example.core.prefs.AppSettingsRepository
 import com.example.ui.theme.vaultPaletteFor
+import com.example.ui.transfer.LocalTransferOriginTracker
+import com.example.ui.transfer.PaperPlaneTransferOverlay
+import com.example.ui.transfer.SharedFileConfirmBottomSheet
+import com.example.ui.transfer.TransferLaunchEvent
+import com.example.ui.transfer.TransferOriginTracker
 import androidx.compose.ui.platform.LocalContext
 import com.example.player.PlayerActivity
 import com.example.viewer.LocalTeleVaultPipController
@@ -152,10 +158,29 @@ class MainActivity : FragmentActivity() {
     private val vaultViewModel: VaultViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val persistedTheme = AppSettingsRepository.readPersistedThemeSync(this)
+        val systemNightNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val initialPalette = vaultPaletteFor(persistedTheme, systemNightNow)
+        val initialDark = initialPalette.isDark
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(initialPalette.background.toArgb()))
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         installSplashScreen()
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = if (initialDark) {
+                SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+            },
+            navigationBarStyle = if (initialDark) {
+                SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+            }
+        )
         DisplayRefreshRateOptimizer.applyHighRefreshRate(this)
         if (savedInstanceState == null) {
             vaultViewModel.handleIncomingShareIntent(intent)
@@ -164,9 +189,14 @@ class MainActivity : FragmentActivity() {
             val viewModel: VaultViewModel = vaultViewModel
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             val systemIsDark = isSystemInDarkTheme()
-            val resolvedPalette = vaultPaletteFor(settings.themePreference, systemIsDark)
-            val isDark = resolvedPalette.isDark
+            var hasHydratedTheme by remember { mutableStateOf(false) }
+            LaunchedEffect(settings.themePreference) {
+                hasHydratedTheme = true
+            }
+            val effectiveThemePref = if (hasHydratedTheme) settings.themePreference else persistedTheme
+            val resolvedPalette = vaultPaletteFor(effectiveThemePref, systemIsDark)
             var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
+            val originTracker = remember { TransferOriginTracker() }
 
             LaunchedEffect(Unit) {
                 viewModel.migrateLegacyThemeIfNeeded()
@@ -199,8 +229,11 @@ class MainActivity : FragmentActivity() {
                 onDispose {}
             }
 
-            CompositionLocalProvider(LocalTeleVaultPipController provides pipController) {
-                TeleVaultTheme(themePreference = settings.themePreference) {
+            CompositionLocalProvider(
+                LocalTeleVaultPipController provides pipController,
+                LocalTransferOriginTracker provides originTracker
+            ) {
+                TeleVaultTheme(themePreference = effectiveThemePref) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         VaultBackdrop {
                             TeleVaultRoot(viewModel = viewModel)
@@ -1806,6 +1839,54 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             },
                             modifier = Modifier.align(Alignment.BottomCenter)
                         )
+
+                        // Paper Plane Transfer Animation overlay & circular reveal into Transfers
+                        var activeLaunchEvent by remember { mutableStateOf<TransferLaunchEvent?>(null) }
+                        LaunchedEffect(viewModel) {
+                            viewModel.transferLaunchEvents.collect { evt ->
+                                activeLaunchEvent = evt
+                            }
+                        }
+                        val allPendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+                        val allTransferRecords by viewModel.transferRecords.collectAsStateWithLifecycle()
+                        val uploadProgressMap by viewModel.uploadProgress.collectAsStateWithLifecycle()
+                        val playbackForClearance by viewModel.audioPlaybackState.collectAsStateWithLifecycle()
+                        val extraMiniPlayerOffset = if (!isHiddenMiniPlayerRoute && playbackForClearance.hasActiveTrack) 76.dp else 0.dp
+                        val isOnOverlaySuppressedRoute = currentDestination?.let { dest ->
+                            dest.hasRoute<TransfersRoute>() ||
+                                dest.hasRoute<PrivateVaultRoute>() ||
+                                dest.hasRoute<DocumentScannerRoute>() ||
+                                dest.hasRoute<MediaViewerRoute>() ||
+                                dest.hasRoute<DeviceMediaViewerRoute>()
+                        } ?: false
+                        PaperPlaneTransferOverlay(
+                            launchEvent = activeLaunchEvent,
+                            pendingUploads = allPendingUploads,
+                            transferRecords = allTransferRecords,
+                            uploadProgressMap = uploadProgressMap,
+                            themePreference = settings.themePreference,
+                            bottomClearance = miniPlayerBottomClearance + extraMiniPlayerOffset + 12.dp,
+                            visible = !isOnOverlaySuppressedRoute,
+                            onOpenTransfers = {
+                                navController.navigate(TransfersRoute) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        // Shared-file confirmation bottom sheet before starting upload
+                        val pendingShared by viewModel.pendingSharedImport.collectAsStateWithLifecycle()
+                        pendingShared?.let { shared ->
+                            SharedFileConfirmBottomSheet(
+                                displayName = shared.displayName,
+                                totalSizeBytes = shared.totalSizeBytes,
+                                itemCount = shared.itemCount,
+                                previewUri = shared.previewUri,
+                                onConfirmUpload = viewModel::confirmPendingSharedImport,
+                                onDismiss = viewModel::dismissPendingSharedImport
+                            )
+                        }
                     }
                 }
             }

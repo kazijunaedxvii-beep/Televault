@@ -321,9 +321,9 @@ fun HomeDashboardContent(
             .testTag("home_dashboard_root")
     ) {
         NeuHeader(
-            title = "Overview",
+            title = "",
             isSubScreen = false,
-            showLogo = true,
+            showLogo = false,
             onMenuOrBackClick = onMenuClick,
             onSearchClick = onSearchClick,
             avatarInitials = profileInitials,

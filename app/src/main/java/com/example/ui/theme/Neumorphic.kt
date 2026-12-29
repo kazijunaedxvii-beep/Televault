@@ -1121,16 +1121,20 @@ fun NeuHeader(
                 )
             }
 
-            Text(
-                text = title,
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 21.sp,
-                color = colors.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            if (title.isNotBlank()) {
+                Text(
+                    text = title,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 21.sp,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
 
             extraActions()
 

@@ -47,7 +47,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -55,22 +54,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.R
 import com.example.ui.theme.LocalAnimationsEnabled
 import com.example.ui.theme.NeumorphicColors
+import com.example.ui.theme.RobotoFontFamily
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
 
 /**
- * Bundled Manrope family for the flat TeleVault Music Player.
- * Uses local resource `R.font.manrope` installed via `font-util`.
+ * Unified Roboto font family for the flat TeleVault Music Player.
  */
-val ManropeFontFamily: FontFamily = FontFamily(
-    Font(resId = R.font.manrope, weight = FontWeight.Medium),
-    Font(resId = R.font.manrope, weight = FontWeight.SemiBold),
-    Font(resId = R.font.manrope, weight = FontWeight.Bold),
-    Font(resId = R.font.manrope, weight = FontWeight.ExtraBold)
-)
+val ManropeFontFamily: FontFamily = RobotoFontFamily
 
 enum class MusicFlatThemeVariant {
     SOFT_LIGHT,

@@ -120,11 +120,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import com.example.ui.transfer.LocalTransferOriginTracker
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -251,8 +255,11 @@ fun FilesScreen(
     var pendingSingleDeleteFile by remember { mutableStateOf<CloudFileEntity?>(null) }
     var showTopMenu by remember { mutableStateOf(false) }
 
-    val fallbackFlow = remember { MutableStateFlow<Map<String, Float>>(emptyMap()) }
-    val activeProgressMap by (uploadProgressFlow ?: fallbackFlow).collectAsState()
+    // Transfer queues render exclusively in TransfersQueueScreen.
+    @Suppress("UNUSED_EXPRESSION")
+    uploadProgressFlow
+    @Suppress("UNUSED_EXPRESSION")
+    onCancelUpload
 
     val foldersById = remember(folders) { folders.associateBy { it.folderId } }
     val pendingById = remember(pendingUploads) { pendingUploads.associateBy { it.uploadId } }
@@ -406,10 +413,6 @@ fun FilesScreen(
         folders.associate { it.folderId to collectFileIds(it.folderId) }
     }
 
-    val visibleUploads = remember(pendingUploads, currentFolderId) {
-        if (currentFolderId == null) pendingUploads
-        else pendingUploads.filter { it.folderId == currentFolderId }
-    }
 
     val allVisibleSelected = (visibleFiles.isNotEmpty() || visibleFolders.isNotEmpty()) &&
         visibleFiles.all { it.internalId in selectedIds } &&
@@ -745,120 +748,6 @@ fun FilesScreen(
                         leadingIcon = Icons.Default.CloudDownload,
                         onClick = { onDownloadFolderOffline(currentFolderId) }
                     )
-                }
-            }
-        }
-
-        // Inline Upload Queue (active & failed uploads for this folder)
-        if (visibleUploads.isNotEmpty()) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Uploads (${visibleUploads.size})",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = colors.accent
-                    )
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onOpenUploadSheet)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = "All Transfers",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = colors.accent
-                        )
-                    }
-                }
-                visibleUploads.take(4).forEach { upload ->
-                    val isFailed = upload.status == "FAILED"
-                    val pct = activeProgressMap[upload.uploadId]
-                        ?: if (upload.fileSize > 0L) (upload.bytesUploaded.toFloat() / upload.fileSize.toFloat()).coerceIn(0f, 1f) else 0f
-                    NeuCard(
-                        cornerRadius = TeleVaultTheme.Radii.Card,
-                        contentPadding = PaddingValues(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("files_inline_upload_${upload.uploadId}")
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            NeuIconWell(size = 40.dp, cornerRadius = TeleVaultTheme.Radii.IconWell) {
-                                Icon(
-                                    imageVector = if (isFailed) Icons.Default.WarningAmber else Icons.Default.CloudUpload,
-                                    contentDescription = null,
-                                    tint = if (isFailed) colors.errorTint else colors.accent,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = upload.originalFilename,
-                                    fontFamily = RobotoBoldFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    color = colors.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (isFailed) {
-                                        upload.lastError?.takeIf { it.isNotBlank() } ?: "Upload failed"
-                                    } else {
-                                        "${HashUtils.formatBytes(upload.fileSize)} • ${(pct * 100).toInt()}%"
-                                    },
-                                    fontFamily = RobotoBoldFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp,
-                                    color = if (isFailed) colors.errorTint else colors.mutedText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (!isFailed) {
-                                    Spacer(Modifier.height(5.dp))
-                                    NeuProgressBar(progress = pct, height = 5.dp)
-                                }
-                            }
-                            if (isFailed) {
-                                IconButton(
-                                    onClick = { onRetryUpload(upload.uploadId) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("files_retry_upload_${upload.uploadId}")
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Retry upload", tint = colors.accent)
-                                }
-                            }
-                            IconButton(
-                                onClick = { onCancelUpload(upload.uploadId) },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("files_cancel_upload_${upload.uploadId}")
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = "Cancel upload", tint = colors.errorTint)
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1488,6 +1377,8 @@ fun FilesScreen(
                         )
                     } else Modifier
 
+                    val originTracker = LocalTransferOriginTracker.current
+                    var rowOriginCenter by remember { mutableStateOf(Offset.Zero) }
                     NeuCard(
                         cornerRadius = TeleVaultTheme.Radii.Card,
                         pressed = isSelected,
@@ -1495,6 +1386,7 @@ fun FilesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .then(enterMod)
+                            .onGloballyPositioned { rowOriginCenter = it.boundsInWindow().center }
                             .clip(RoundedCornerShape(TeleVaultTheme.Radii.Card))
                             .testTag("file_row_${file.internalId}")
                             .combinedClickable(
@@ -1700,6 +1592,9 @@ fun FilesScreen(
                                             },
                                             onClick = {
                                                 menuExpanded = false
+                                                if (rowOriginCenter != Offset.Zero) {
+                                                    originTracker.record(rowOriginCenter.x, rowOriginCenter.y, thumbFile)
+                                                }
                                                 if (isUploadFailed) onRetryUpload(file.internalId)
                                                 else onBackupLocalFile(file.internalId)
                                             }
@@ -1731,6 +1626,9 @@ fun FilesScreen(
                                             leadingIcon = { Icon(Icons.Default.CloudDownload, null, tint = colors.accent) },
                                             onClick = {
                                                 menuExpanded = false
+                                                if (rowOriginCenter != Offset.Zero) {
+                                                    originTracker.record(rowOriginCenter.x, rowOriginCenter.y, thumbFile)
+                                                }
                                                 onDownloadOffline(listOf(file.internalId))
                                             }
                                         )

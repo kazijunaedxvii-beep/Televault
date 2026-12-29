@@ -101,12 +101,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import com.example.ui.transfer.LocalTransferOriginTracker
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -606,7 +610,7 @@ fun HomeScreen(
             )
         } else {
             val isSubFolder = starredState
-            val screenTitle = if (starredState) "Starred" else "Overview"
+            val screenTitle = if (starredState) "Starred" else ""
 
             Column(
                 modifier = Modifier
@@ -649,7 +653,7 @@ fun HomeScreen(
                     NeuHeader(
                         title = screenTitle,
                         isSubScreen = isSubFolder,
-                        showLogo = !isSubFolder,
+                        showLogo = false,
                         onMenuOrBackClick = {
                             when {
                                 starredState -> starredOnly = false
@@ -1731,12 +1735,15 @@ private fun NeuHomeFileCard(
         if (honestStatusSuffix != null) "$base • $honestStatusSuffix" else base
     }
 
+    val originTracker = LocalTransferOriginTracker.current
+    var rowOriginCenter by remember { mutableStateOf(Offset.Zero) }
     NeuCard(
         cornerRadius = TeleVaultTheme.Radii.Card,
         pressed = isSelected,
         contentPadding = PaddingValues(16.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .onGloballyPositioned { rowOriginCenter = it.boundsInWindow().center }
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
@@ -1947,6 +1954,9 @@ private fun NeuHomeFileCard(
                             leadingIcon = { Icon(Icons.Outlined.Download, contentDescription = null, tint = colors.accent) },
                             onClick = {
                                 menuExpanded = false
+                                if (rowOriginCenter != Offset.Zero) {
+                                    originTracker.record(rowOriginCenter.x, rowOriginCenter.y, thumbFile)
+                                }
                                 onDownload()
                             }
                         )
@@ -1962,6 +1972,9 @@ private fun NeuHomeFileCard(
                             leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = colors.accent) },
                             onClick = {
                                 menuExpanded = false
+                                if (rowOriginCenter != Offset.Zero) {
+                                    originTracker.record(rowOriginCenter.x, rowOriginCenter.y, thumbFile)
+                                }
                                 onBackupNow()
                             }
                         )

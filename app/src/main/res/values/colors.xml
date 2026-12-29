@@ -9,4 +9,5 @@
     <color name="white">#FFFFFFFF</color>
     <color name="televault_brand_blue">#FF1F5EFF</color>
     <color name="televault_splash_bg">#FF000000</color>
+    <color name="televault_window_splash_bg">#FFEEF1F6</color>
 </resources>
