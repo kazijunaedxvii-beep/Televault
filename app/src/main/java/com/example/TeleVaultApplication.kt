@@ -26,7 +26,6 @@ import com.example.storage.StorageRepository
 import com.example.telegram.TdLibGateway
 import com.example.telegram.TdNetworkType
 import com.example.viewer.ResilientImageDecoder
-import kotlinx.coroutines.flow.distinctUntilChanged
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -121,7 +120,6 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
         }
         appScope.launch {
             networkMonitor.networkTypeFlow
-                .distinctUntilChanged()
                 .collect { tdNetType ->
                     runCatching { tdLibGateway.setNetworkType(tdNetType) }
                 }
