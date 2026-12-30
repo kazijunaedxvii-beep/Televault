@@ -51,6 +51,26 @@ jobs:
       - name: Grant Gradle permission
         run: chmod +x ./gradlew
 
+      - name: Configure google-services.json from secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '[:space:]' | base64 --decode > app/google-services.json
+            if [ ! -s app/google-services.json ]; then
+              rm -f app/google-services.json
+              echo "::error::GOOGLE_SERVICES_JSON secret decoded to an empty file."
+              exit 1
+            fi
+            echo "Decoded app/google-services.json from repository secret."
+          elif [ -f app/google-services.json ]; then
+            echo "Using existing app/google-services.json."
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "::warning::GOOGLE_SERVICES_JSON secret is unavailable on this PR; falling back to MissingGoogleServicesStrategy.WARN for unit tests."
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON secret is not set; falling back to MissingGoogleServicesStrategy.WARN (Firebase AI/App Check will not be configured)."
+          fi
+
       - name: Run Unit Tests
         run: ./gradlew :app:testDebugUnitTest --no-build-cache --no-configuration-cache --stacktrace
 

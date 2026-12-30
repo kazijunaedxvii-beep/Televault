@@ -16,6 +16,7 @@
 local.properties
 .env
 debug.keystore
+google-services.json
 .android-preview/
 # Compiled APKs are built and uploaded as artifacts by GitHub Actions
 *.apk
