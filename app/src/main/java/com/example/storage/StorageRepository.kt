@@ -4647,9 +4647,18 @@ class StorageRepository @Inject constructor(
         if (!current.isNullOrBlank()) {
             val f = File(current)
             if (f.exists() && f.length() > 0L && MediaIdentityUtils.doesCachePathMatchEntityVersion(current, freshEntity)) {
+                com.example.core.util.VerifiedMediaPathCache.markValidity(current, true)
                 thumbnailEventBus.emitReady(freshEntity.internalId, current)
                 return@withContext current
             }
+        }
+        val diskTarget = File(thumbDir, MediaIdentityUtils.buildThumbnailFilename(freshEntity))
+        if (diskTarget.exists() && diskTarget.length() > 0L) {
+            val diskPath = diskTarget.absolutePath
+            com.example.core.util.VerifiedMediaPathCache.markValidity(diskPath, true)
+            thumbnailEventBus.emitReady(freshEntity.internalId, diskPath)
+            cloudFileDao.updateThumbnailPath(freshEntity.internalId, diskPath)
+            return@withContext diskPath
         }
 
         val negKey = negativeThumbKeyFor(freshEntity)

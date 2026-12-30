@@ -63,6 +63,7 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -162,7 +163,19 @@ fun SmartSearchScreen(
     onShareMultiple: (List<String>) -> Unit = {},
     onDeleteFiles: (List<String>) -> Unit = {},
     onRequestThumb: (CloudFileEntity) -> Unit = {},
-    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap()
+    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap(),
+    contentIndexMeta: com.example.search.index.SearchIndexMetaEntity? = null,
+    contentIndexActive: Boolean = false,
+    banglaTessStatus: com.example.search.index.TessDataStatus = com.example.search.index.TessDataStatus.Missing,
+    onSearchInsideFiles: suspend (String, com.example.search.index.ContentSearchScope) -> List<com.example.search.index.ContentSearchHit> = { _, _ -> emptyList() },
+    onOpenContentMatch: (cloudInternalId: String, pageNumber: Int, query: String) -> Unit = { id, _, _ -> onOpenViewer(id) },
+    onOpenLocalContentMatch: (localUniqueKey: String) -> Unit = {},
+    onStartContentIndexing: () -> Unit = {},
+    onStopContentIndexing: () -> Unit = {},
+    onImportBanglaTessData: (Uri) -> Unit = {},
+    onDownloadBanglaTessDataWifi: () -> Unit = {},
+    onRemoveBanglaTessData: () -> Unit = {},
+    onClearContentIndex: () -> Unit = {}
 ) {
     val palette = LocalVaultColors.current
     var queryText by remember { mutableStateOf("") }
@@ -171,7 +184,28 @@ fun SmartSearchScreen(
     var datePreset by remember { mutableStateOf(DatePreset.ALL) }
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     var pendingDeleteTargets by remember { mutableStateOf<List<CloudFileEntity>>(emptyList()) }
+    var showIndexSettingsDialog by remember { mutableStateOf(false) }
+    var contentScope by remember { mutableStateOf(com.example.search.index.ContentSearchScope.ALL) }
+    var contentHits by remember { mutableStateOf<List<com.example.search.index.ContentSearchHit>>(emptyList()) }
     val selectionMode = selectedIds.isNotEmpty()
+
+    val banglaImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onImportBanglaTessData(uri)
+        }
+    }
+
+    LaunchedEffect(queryText, contentScope, contentIndexMeta?.indexedCount, contentIndexMeta?.lastCompletedAt) {
+        val trimmed = queryText.trim()
+        if (trimmed.length < 2) {
+            contentHits = emptyList()
+            return@LaunchedEffect
+        }
+        delay(150L)
+        contentHits = onSearchInsideFiles(trimmed, contentScope)
+    }
 
     BackHandler(enabled = selectionMode) {
         selectedIds = emptySet()
@@ -216,6 +250,8 @@ fun SmartSearchScreen(
         asyncLargeResults = computed
     }
     val results = syncSmallResults ?: asyncLargeResults
+    val showMetadataMatches = queryText.trim().length < 2 || contentScope == com.example.search.index.ContentSearchScope.ALL
+    val visibleMetadataResults = if (showMetadataMatches) results else emptyList()
     val selectionSummary = remember(results, selectedIds) {
         MultiSelectLogic.computeSummary(
             visibleItems = results,
@@ -280,7 +316,7 @@ fun SmartSearchScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "${results.size} found",
+                        text = "${visibleMetadataResults.size + contentHits.size} found",
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -292,7 +328,7 @@ fun SmartSearchScreen(
             NeuTextField(
                 value = queryText,
                 onValueChange = { queryText = it },
-                placeholder = "Search names, folders, EXIF, PDF text, tags...",
+                placeholder = "Search files, PDF text, objects (dog, car, বিড়াল)...",
                 leadingIcon = {
                     Icon(Icons.Default.Search, contentDescription = null, tint = palette.mutedText)
                 },
@@ -308,6 +344,22 @@ fun SmartSearchScreen(
                 },
                 modifier = Modifier.testTag("smart_search_input")
             )
+            if (!selectionMode) {
+                Spacer(Modifier.height(10.dp))
+                com.example.search.index.ContentIndexStatusStrip(
+                    meta = contentIndexMeta,
+                    tessStatus = banglaTessStatus,
+                    isWorkActive = contentIndexActive,
+                    onStartIndex = onStartContentIndexing,
+                    onStopIndex = onStopContentIndexing,
+                    onOpenSettings = { showIndexSettingsDialog = true }
+                )
+                Spacer(Modifier.height(8.dp))
+                com.example.search.index.ContentSearchScopeFilterRow(
+                    selectedScope = contentScope,
+                    onSelectScope = { contentScope = it }
+                )
+            }
         }
 
         // Categories
@@ -359,10 +411,19 @@ fun SmartSearchScreen(
             }
         }
 
-        if (results.isEmpty()) {
+        if (visibleMetadataResults.isEmpty() && contentHits.isEmpty()) {
+            val emptySubtitle = when {
+                queryText.trim().length >= 2 && (contentIndexMeta?.indexedCount ?: 0) == 0 ->
+                    "Tap Index above to search text and objects inside local PDFs, text files, and photos."
+                queryText.trim().length >= 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
+                    "No indexed object labels matched \"${queryText.trim()}\". Try synonyms or switch to All."
+                queryText.trim().length >= 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
+                    "No indexed text matched \"${queryText.trim()}\". Try Objects or All."
+                else -> "Try clearing filters or indexing local files for text & object search."
+            }
             EmptyCloudState(
                 title = "No Results",
-                subtitle = "Try clearing filters or indexing EXIF/PDF metadata from file details."
+                subtitle = emptySubtitle
             )
         } else {
             val searchSession = rememberEntranceSession("smart_search_results")
@@ -373,8 +434,51 @@ fun SmartSearchScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
+                if (contentHits.isNotEmpty() && queryText.trim().length >= 2) {
+                    val sectionTitle = when (contentScope) {
+                        com.example.search.index.ContentSearchScope.OBJECTS -> "Objects (${contentHits.size})"
+                        com.example.search.index.ContentSearchScope.TEXT -> "Text Inside Files (${contentHits.size})"
+                        com.example.search.index.ContentSearchScope.ALL -> "Inside Files (${contentHits.size})"
+                    }
+                    item(key = "inside_files_header", contentType = "section_header") {
+                        Text(
+                            text = sectionTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.text,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                    items(
+                        items = contentHits,
+                        key = { hit -> "fts_${hit.sourceKey}_${hit.sourceKind}_p${hit.pageNumber}" },
+                        contentType = { "content_hit" }
+                    ) { hit ->
+                        com.example.search.index.ContentSearchHitCard(
+                            hit = hit,
+                            onClick = {
+                                val cloudId = hit.cloudInternalId
+                                val localKey = hit.localUniqueKey
+                                if (cloudId != null) {
+                                    onOpenContentMatch(cloudId, hit.pageNumber, queryText.trim())
+                                } else if (localKey != null) {
+                                    onOpenLocalContentMatch(localKey)
+                                }
+                            }
+                        )
+                    }
+                    if (visibleMetadataResults.isNotEmpty()) {
+                        item(key = "files_matches_header", contentType = "section_header") {
+                            Text(
+                                text = "Files & Metadata (${visibleMetadataResults.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.text,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                    }
+                }
                 itemsIndexed(
-                    items = results,
+                    items = visibleMetadataResults,
                     key = { _, it -> it.internalId },
                     contentType = { _, _ -> "search_file" }
                 ) { idx, file ->
@@ -617,6 +721,23 @@ fun SmartSearchScreen(
                 pendingDeleteTargets = emptyList()
             },
             onDismiss = { pendingDeleteTargets = emptyList() }
+        )
+    }
+
+    if (showIndexSettingsDialog) {
+        com.example.search.index.ContentIndexSettingsDialog(
+            meta = contentIndexMeta,
+            tessStatus = banglaTessStatus,
+            isWorkActive = contentIndexActive,
+            onDismiss = { showIndexSettingsDialog = false },
+            onStartIndex = onStartContentIndexing,
+            onStopIndex = onStopContentIndexing,
+            onImportBanglaFile = {
+                banglaImportLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+            },
+            onDownloadBanglaWifi = onDownloadBanglaTessDataWifi,
+            onRemoveBangla = onRemoveBanglaTessData,
+            onClearIndex = onClearContentIndex
         )
     }
 }

@@ -58,3 +58,43 @@
 -keep class org.tensorflow.lite.** { *; }
 -keepclassmembers class org.tensorflow.lite.** { *; }
 -dontwarn org.tensorflow.lite.**
+
+# Keep ML Kit Text Recognition (Latin) bundled classes
+-keep class com.google.mlkit.vision.text.** { *; }
+-dontwarn com.google.mlkit.vision.text.**
+-keep class com.google.android.gms.internal.mlkit_vision_text_common.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_text_common.**
+-keep class com.google.android.gms.internal.mlkit_vision_text_bundled_common.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_text_bundled_common.**
+
+# Keep Tesseract4Android & Leptonica JNI classes
+-keep class com.googlecode.tesseract.android.** { *; }
+-keepclassmembers class com.googlecode.tesseract.android.** { *; }
+-dontwarn com.googlecode.tesseract.android.**
+-keep class com.googlecode.leptonica.android.** { *; }
+-keepclassmembers class com.googlecode.leptonica.android.** { *; }
+-dontwarn com.googlecode.leptonica.android.**
+-keep class com.example.search.index.** { *; }
+
+# Keep ML Kit Image Labeling (bundled on-device model)
+-keep class com.google.mlkit.vision.label.** { *; }
+-dontwarn com.google.mlkit.vision.label.**
+-keep class com.google.android.gms.internal.mlkit_vision_label.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_label.**
+-keep class com.google.android.gms.internal.mlkit_vision_label_common.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_label_common.**
+-keep class com.google.android.gms.internal.mlkit_vision_label_bundled_common.** { *; }
+-dontwarn com.google.android.gms.internal.mlkit_vision_label_bundled_common.**
+
+# Keep Google Takeout import worker, entities, and sidecar matcher
+-keep class com.example.takeout.** { *; }
+
+# Keep Google Cast SDK, MediaRouter, OptionsProvider, and local Cast server
+-keep class com.example.cast.** { *; }
+-keep class com.google.android.gms.cast.** { *; }
+-dontwarn com.google.android.gms.cast.**
+-keep class androidx.mediarouter.** { *; }
+-dontwarn androidx.mediarouter.**
+-keep class * implements com.google.android.gms.cast.framework.OptionsProvider {
+    public <init>();
+}

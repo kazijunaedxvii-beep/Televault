@@ -1198,7 +1198,11 @@ fun MediaViewerScreen(
     onOpenMusicPlayer: (() -> Unit)? = null,
     extractMusicGlowColors: suspend (String?) -> Pair<Color, Color>? = { null },
     onOpenExternal: (String) -> Unit = onShareFileIntent,
-    onBackupLocalFile: (String) -> Unit = {}
+    onBackupLocalFile: (String) -> Unit = {},
+    initialPage: Int = 0,
+    highlightQuery: String? = null,
+    castUiState: com.example.cast.CastUiState = com.example.cast.CastUiState(),
+    castController: com.example.cast.CastMediaController? = null
 ) {
     val colors = TeleVaultTheme.colors
     val palette = colors
@@ -1379,6 +1383,7 @@ fun MediaViewerScreen(
 
     var showInfoSheet by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
+    var showCastSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var pendingSaveTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
@@ -1912,6 +1917,8 @@ fun MediaViewerScreen(
                                     },
                                     cloudPdfStream = activePdfStreamTarget,
                                     onOpenCloudPdfProxy = onOpenCloudPdfProxy,
+                                    initialPage = if (pageFile.internalId == targetId) initialPage else 0,
+                                    highlightQuery = if (pageFile.internalId == targetId) highlightQuery else null,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -1937,6 +1944,8 @@ fun MediaViewerScreen(
                                             isActivePageZoomed = zoomed
                                         }
                                     },
+                                    initialPage = if (pageFile.internalId == targetId) initialPage else 0,
+                                    highlightQuery = if (pageFile.internalId == targetId) highlightQuery else null,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -2163,6 +2172,34 @@ fun MediaViewerScreen(
                         }
                     }
                     if (activeFile != null) {
+                        if (castController != null &&
+                            !activeFile.isClientEncrypted &&
+                            (activeFile.isImage || activeFile.isVideo || activeFile.isAudio)
+                        ) {
+                            com.example.cast.CastIconButton(
+                                connectionState = castUiState.connectionState,
+                                onClick = {
+                                    val castItems = pagerItems
+                                        .filter { !it.isClientEncrypted && (it.isImage || it.isVideo || it.isAudio) }
+                                        .map { cf ->
+                                            com.example.cast.CastMediaItem(
+                                                id = cf.internalId,
+                                                title = cf.originalFilename,
+                                                mimeType = cf.mimeType,
+                                                isImage = cf.isImage,
+                                                isVideo = cf.isVideo,
+                                                isAudio = cf.isAudio,
+                                                localPath = cf.localCachedPath
+                                            )
+                                        }
+                                    val startIdx = castItems.indexOfFirst { it.id == activeFile.internalId }.coerceAtLeast(0)
+                                    castController.prepareQueue(castItems, startIdx) { castItem ->
+                                        onPrepareFileForViewing(castItem.id)
+                                    }
+                                    showCastSheet = true
+                                }
+                            )
+                        }
                         NeuCircleButton(
                             onClick = { onToggleFavorite(activeFile.internalId) },
                             contentDescription = "Toggle favorite",
@@ -2278,6 +2315,22 @@ fun MediaViewerScreen(
             onRequestShareLink = onRequestShareLink,
             onShareFileIntent = onShareFileIntent,
             onDismiss = { showShareSheet = false }
+        )
+    }
+
+    if (showCastSheet && castController != null) {
+        com.example.cast.CastControllerSheet(
+            state = castUiState,
+            onStartDiscovery = castController::startDiscovery,
+            onStopDiscovery = castController::stopDiscovery,
+            onConnectDevice = castController::connectToDevice,
+            onDisconnect = castController::disconnect,
+            onReconnect = castController::reconnect,
+            onTogglePlayPause = castController::togglePlayPause,
+            onSeekTo = castController::seekTo,
+            onSkipPrevious = castController::skipPrevious,
+            onSkipNext = castController::skipNext,
+            onDismiss = { showCastSheet = false }
         )
     }
 

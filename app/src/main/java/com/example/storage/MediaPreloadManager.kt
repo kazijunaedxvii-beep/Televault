@@ -430,10 +430,16 @@ class MediaPreloadManager @Inject constructor(
         if (file.isClientEncrypted) return
         val existingThumb = file.thumbnailLocalPath ?: storageRepository.peekReadyThumbnailPath(file.internalId)
         if (!existingThumb.isNullOrBlank() &&
-            MediaIdentityUtils.doesCachePathMatchEntityVersion(existingThumb, file) &&
-            File(existingThumb).let { it.exists() && it.length() > 0L }
+            MediaIdentityUtils.doesCachePathMatchEntityVersion(existingThumb, file)
         ) {
-            return
+            val cachedValidity = com.example.core.util.VerifiedMediaPathCache.peekIfKnownValid(existingThumb)
+            if (cachedValidity == true) {
+                return
+            }
+            if (cachedValidity == null && File(existingThumb).let { it.exists() && it.length() > 0L }) {
+                com.example.core.util.VerifiedMediaPathCache.markValidity(existingThumb, true)
+                return
+            }
         }
         val dedupeKey = MediaIdentityUtils.buildAudioMetaKey(file)
         if (negativeThumbCache.isSuppressed(dedupeKey)) return
@@ -443,6 +449,7 @@ class MediaPreloadManager @Inject constructor(
         val cachedFile = file.localCachedPath?.let { File(it) }
         val hasLocalCached = cachedFile != null &&
             MediaIdentityUtils.doesCachePathMatchEntityVersion(file.localCachedPath, file) &&
+            com.example.core.util.VerifiedMediaPathCache.peekIfKnownValid(file.localCachedPath) != false &&
             MediaIdentityUtils.validateCachedMediaFile(cachedFile, file.fileSize, file.sha256Hash, verifySha256 = false)
         val canQueryMessage = file.telegramMessageId > 0L && (file.isImage || file.isVideo || file.isAudio)
         if (!hasLocalCached && !hasThumbHandle && !canQueryMessage) return

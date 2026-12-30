@@ -30,7 +30,9 @@ data object SettingsRoute
 data class MediaViewerRoute(
     val internalId: String,
     val scope: String = ViewerScope.PHOTOS.name,
-    val albumId: String? = null
+    val albumId: String? = null,
+    val initialPage: Int = 0,
+    val highlightQuery: String? = null
 )
 
 @Serializable
@@ -68,3 +70,6 @@ data class MusicPlayerRoute(val openNowPlaying: Boolean = false)
 
 @Serializable
 data class CloudCategoryRoute(val categoryName: String)
+
+@Serializable
+data object TakeoutImportRoute

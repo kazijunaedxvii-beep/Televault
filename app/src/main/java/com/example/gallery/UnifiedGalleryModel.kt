@@ -46,7 +46,12 @@ data class UnifiedGalleryItem(
     val durationMs: Long,
     val sizeBytes: Long,
     val bucketName: String,
-    val mimeType: String
+    val mimeType: String,
+    val formattedDuration: String = if (isVideo && durationMs > 0L) {
+        DeviceMediaTimelineHelper.formatVideoDuration(durationMs)
+    } else {
+        ""
+    }
 )
 
 @Immutable

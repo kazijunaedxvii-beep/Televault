@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -92,6 +93,7 @@ import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
@@ -104,8 +106,10 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -2127,6 +2131,7 @@ fun SettingsScreen(
     onCheckForUpdates: () -> Unit = {},
     onDismissUpdateDialog: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
+    onOpenTakeoutImport: () -> Unit = {},
     onDisconnectTelegram: () -> Unit
 ) {
     val context = LocalContext.current
@@ -2459,6 +2464,58 @@ fun SettingsScreen(
                 }
             }
 
+
+            // Google Takeout Import (flat, zero-neumorphic, theme tokens only)
+            val takeoutBorder = if (colors.borderSubtle.alpha > 0.05f) {
+                BorderStroke(1.dp, colors.borderSubtle)
+            } else {
+                BorderStroke(1.dp, colors.mutedText.copy(alpha = 0.24f))
+            }
+            Surface(
+                shape = RoundedCornerShape(TeleVaultTheme.Radii.Card),
+                color = colors.cardColor,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                border = takeoutBorder,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TeleVaultTheme.Radii.Card))
+                    .clickable(onClick = onOpenTakeoutImport)
+                    .sizeIn(minHeight = 48.dp)
+                    .testTag("settings_takeout_import_card")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.FolderZip,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Google Takeout Import",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.text
+                        )
+                        Text(
+                            text = "Stream ZIPs or folders, match JSON sidecars, restore dates, GPS & albums",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.mutedText
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open Google Takeout Import",
+                        tint = colors.mutedText
+                    )
+                }
+            }
 
             // About TeleVault
             val developerName = "Kazi Junaed"

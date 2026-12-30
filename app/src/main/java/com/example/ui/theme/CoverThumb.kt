@@ -73,18 +73,23 @@ fun CoverThumb(
     var loadFailed by remember(cacheKey, model) { mutableStateOf(false) }
     var imageLoaded by remember(cacheKey, model) { mutableStateOf(!smoothReveal) }
     var skipRevealAnim by remember(cacheKey, model) { mutableStateOf(false) }
-    val revealAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (!smoothReveal || imageLoaded) 1f else 0f,
-        animationSpec = if (!smoothReveal || skipRevealAnim) {
-            androidx.compose.animation.core.snap()
-        } else {
-            androidx.compose.animation.core.tween(
-                durationMillis = 150,
-                easing = androidx.compose.animation.core.FastOutSlowInEasing
-            )
-        },
-        label = "thumb_reveal_alpha"
-    )
+    val revealAlpha = if (smoothReveal) {
+        val animated by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = if (imageLoaded) 1f else 0f,
+            animationSpec = if (skipRevealAnim) {
+                androidx.compose.animation.core.snap()
+            } else {
+                androidx.compose.animation.core.tween(
+                    durationMillis = 150,
+                    easing = androidx.compose.animation.core.FastOutSlowInEasing
+                )
+            },
+            label = "thumb_reveal_alpha"
+        )
+        animated
+    } else {
+        1f
+    }
 
     val keepOpaqueBackdrop = resolvedPlaceholderBg != Color.Transparent
     Box(

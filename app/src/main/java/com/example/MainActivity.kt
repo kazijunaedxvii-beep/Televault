@@ -110,6 +110,7 @@ import com.example.gallery.RecycleBinRoute
 import com.example.gallery.RecycleBinScreen
 import com.example.gallery.SearchRoute
 import com.example.gallery.SettingsRoute
+import com.example.gallery.TakeoutImportRoute
 import com.example.gallery.SettingsScreen
 import com.example.gallery.ShareOptionsBottomSheet
 import com.example.gallery.SmartSearchScreen
@@ -366,7 +367,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                     fun openMediaViewer(
                         id: String,
                         scope: ViewerScope,
-                        albumId: String? = null
+                        albumId: String? = null,
+                        initialPage: Int = 0,
+                        highlightQuery: String? = null
                     ) {
                         val candidate = viewModel.allFiles.value.find { it.internalId == id }
                             ?: viewModel.vaultFiles.value.find { it.internalId == id }
@@ -389,7 +392,13 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             )
                             return
                         }
-                        val targetRoute = MediaViewerRoute(id, scope.name, albumId)
+                        val targetRoute = MediaViewerRoute(
+                            internalId = id,
+                            scope = scope.name,
+                            albumId = albumId,
+                            initialPage = initialPage,
+                            highlightQuery = highlightQuery
+                        )
                         navController.navigate(targetRoute) {
                             launchSingleTop = true
                         }
@@ -581,6 +590,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onOpenSearch = { navController.navigate(SearchRoute) },
                                     onOpenUploadSheet = { showUploadSheet = true },
                                     onRequestThumb = viewModel::ensureThumbnail,
+                                    onRequestThumbWithPriority = viewModel::ensureThumbnail,
                                     onCancelLookaheadCloudThumbs = viewModel::cancelLookaheadThumbnails,
                                     onCancelCloudThumb = viewModel::cancelThumbnail,
                                     onRetainCloudThumbKeys = viewModel::retainOnlyThumbnailKeys,
@@ -729,6 +739,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onOpenUploadSheet = { showUploadSheet = true },
                                     onUploadMedia = { uris -> viewModel.uploadUris(uris) },
                                     onRequestThumb = viewModel::ensureThumbnail,
+                                    onRequestThumbWithPriority = viewModel::ensureThumbnail,
                                     onCancelLookaheadCloudThumbs = viewModel::cancelLookaheadThumbnails,
                                     onCancelCloudThumb = viewModel::cancelThumbnail,
                                     onRetainCloudThumbKeys = viewModel::retainOnlyThumbnailKeys,
@@ -959,7 +970,30 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onCheckForUpdates = viewModel::checkForAppUpdates,
                                     onDismissUpdateDialog = viewModel::dismissUpdateDialog,
                                     onShowMessage = viewModel::emitGalleryMessage,
+                                    onOpenTakeoutImport = { navController.navigate(TakeoutImportRoute) },
                                     onDisconnectTelegram = viewModel::disconnectTelegram
+                                )
+                            }
+
+                            composable<TakeoutImportRoute> {
+                                val takeoutJob by viewModel.takeoutImportJob.collectAsStateWithLifecycle()
+                                val takeoutEntries by viewModel.takeoutImportEntries.collectAsStateWithLifecycle()
+                                val takeoutActive by viewModel.takeoutImportActive.collectAsStateWithLifecycle()
+                                val takeoutSources by viewModel.takeoutSelectedSources.collectAsStateWithLifecycle()
+                                com.example.takeout.TakeoutImportScreen(
+                                    job = takeoutJob,
+                                    entries = takeoutEntries,
+                                    isWorkActive = takeoutActive,
+                                    selectedSources = takeoutSources,
+                                    onAddSources = viewModel::addTakeoutSources,
+                                    onRemoveSource = viewModel::removeTakeoutSource,
+                                    onStartOrResume = viewModel::startOrResumeTakeoutImport,
+                                    onPause = viewModel::pauseTakeoutImport,
+                                    onRetryFailed = viewModel::retryFailedTakeoutEntries,
+                                    onResetReport = viewModel::resetTakeoutReport,
+                                    onBack = {
+                                        if (!navController.popBackStack()) navigateTopLevel(SettingsRoute)
+                                    }
                                 )
                             }
 
@@ -1077,6 +1111,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 } else {
                                     com.example.audio.AudioPlaybackState()
                                 }
+                                val castUiState by viewModel.castUiState.collectAsStateWithLifecycle()
 
                                 val targetCloudFile = remember(file, scopedFiles, route.internalId) {
                                     file ?: scopedFiles.find { it.internalId == route.internalId }
@@ -1247,7 +1282,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                             } else null,
                                             extractMusicGlowColors = viewModel::extractMusicGlowColors,
                                             onOpenExternal = viewModel::openFileExternally,
-                                            onBackupLocalFile = viewModel::backupLocalFile
+                                            onBackupLocalFile = viewModel::backupLocalFile,
+                                            initialPage = route.initialPage,
+                                            highlightQuery = route.highlightQuery,
+                                            castUiState = castUiState,
+                                            castController = viewModel.castMediaController
                                         )
                                     }
                                 }
@@ -1306,7 +1345,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         } else null,
                                         extractMusicGlowColors = viewModel::extractMusicGlowColors,
                                         onOpenExternal = viewModel::openFileExternally,
-                                        onBackupLocalFile = viewModel::backupLocalFile
+                                        onBackupLocalFile = viewModel::backupLocalFile,
+                                        initialPage = route.initialPage,
+                                        highlightQuery = route.highlightQuery,
+                                        castUiState = castUiState,
+                                        castController = viewModel.castMediaController
                                     )
                                 }
                             }
@@ -1486,6 +1529,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
                                 val audioTrackMetaMap by viewModel.audioTrackMetaMap.collectAsStateWithLifecycle()
+                                val contentIndexMeta by viewModel.contentIndexMeta.collectAsStateWithLifecycle()
+                                val contentIndexActive by viewModel.contentIndexActive.collectAsStateWithLifecycle()
+                                val banglaTessStatus by viewModel.banglaTessStatus.collectAsStateWithLifecycle()
                                 SmartSearchScreen(
                                     allFiles = allFiles,
                                     folders = folders,
@@ -1496,7 +1542,30 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onShareMultiple = viewModel::shareMultipleFiles,
                                     onDeleteFiles = viewModel::moveToRecycleBin,
                                     onRequestThumb = viewModel::ensureThumbnail,
-                                    audioTrackMetaMap = audioTrackMetaMap
+                                    audioTrackMetaMap = audioTrackMetaMap,
+                                    contentIndexMeta = contentIndexMeta,
+                                    contentIndexActive = contentIndexActive,
+                                    banglaTessStatus = banglaTessStatus,
+                                    onSearchInsideFiles = { query, scope -> viewModel.searchInsideFiles(query, scope) },
+                                    onOpenContentMatch = { id, page, query ->
+                                        openMediaViewer(
+                                            id = id,
+                                            scope = ViewerScope.DRIVE,
+                                            initialPage = page,
+                                            highlightQuery = query
+                                        )
+                                    },
+                                    onOpenLocalContentMatch = { uniqueKey ->
+                                        navController.navigate(DeviceMediaViewerRoute(uniqueKey, null)) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onStartContentIndexing = { viewModel.startContentIndexing(requireBatteryNotLow = false) },
+                                    onStopContentIndexing = viewModel::stopContentIndexing,
+                                    onImportBanglaTessData = viewModel::importBanglaTessData,
+                                    onDownloadBanglaTessDataWifi = viewModel::downloadBanglaTessDataWifi,
+                                    onRemoveBanglaTessData = viewModel::removeBanglaTessData,
+                                    onClearContentIndex = viewModel::clearContentIndex
                                 )
                             }
 

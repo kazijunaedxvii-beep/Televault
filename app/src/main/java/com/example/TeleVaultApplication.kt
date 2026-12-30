@@ -170,7 +170,7 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
             .bitmapFactoryMaxParallelism(4)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.28)
+                    .maxSizePercent(0.25)
                     .strongReferencesEnabled(true)
                     .weakReferencesEnabled(true)
                     .build()

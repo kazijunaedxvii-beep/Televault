@@ -1,10 +1,8 @@
 package com.example.gallery
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
@@ -307,68 +305,66 @@ fun GalleryVerticalFastScrollbar(
         )
 
         // Floating month pill centered horizontally at top so it never overlaps right-column video duration badges.
-        AnimatedVisibility(
-            visible = showDatePill,
-            enter = fadeIn(tween(110, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(180, easing = FastOutSlowInEasing)),
+        val pillAlphaState = animateFloatAsState(
+            targetValue = if (showDatePill) 1f else 0f,
+            animationSpec = tween(durationMillis = if (showDatePill) 90 else 150, easing = FastOutSlowInEasing),
+            label = "gallery_fast_scroll_pill_alpha"
+        )
+        Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 4.dp, start = 48.dp, end = 64.dp)
+                .graphicsLayer { alpha = pillAlphaState.value }
+                .clip(RoundedCornerShape(999.dp))
+                .background(colors.surface.copy(alpha = 0.92f))
+                .padding(horizontal = 16.dp, vertical = 7.dp)
+                .then(if (showDatePill) Modifier.testTag("gallery_fast_scroll_date_pill") else Modifier)
         ) {
-            Box(
-                modifier = Modifier
-                    .shadow(elevation = 6.dp, shape = RoundedCornerShape(999.dp))
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(colors.surface)
-                    .padding(horizontal = 16.dp, vertical = 7.dp)
-                    .testTag("gallery_fast_scroll_date_pill")
-            ) {
-                Text(
-                    text = dateLabel.orEmpty(),
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = colors.text,
-                    maxLines = 1
-                )
-            }
+            Text(
+                text = dateLabel.orEmpty(),
+                fontFamily = RobotoBoldFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = colors.text,
+                maxLines = 1
+            )
         }
 
-        // Protruding circular/pill handle matching Google Photos right-edge thumb (no nested AnimatedVisibility).
-        AnimatedVisibility(
-            visible = showHandle,
-            enter = fadeIn(tween(150, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(280, easing = FastOutSlowInEasing)),
-            modifier = Modifier.align(Alignment.TopEnd)
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .graphicsLayer {
-                        val rawFraction = if (isDragging) dragFraction else scrollFractionState.value
-                        val clamped = if (rawFraction.isFinite()) rawFraction.coerceIn(0f, 1f) else 0f
-                        val rawY = clamped * usableTravelPx
-                        translationY = if (rawY.isFinite()) rawY.coerceIn(0f, usableTravelPx) else 0f
-                    }
-                    .minimumInteractiveComponentSize()
-                    .width(thumbWidthDp)
-                    .height(thumbHeightDp)
-                    .shadow(
-                        elevation = if (isDragging) 8.dp else 5.dp,
-                        shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
-                    )
-                    .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
-                    .background(if (isDragging) colors.accent else colors.surface)
-                    .semantics { contentDescription = "Fast scroll timeline" }
-                    .testTag("gallery_fast_scroll_thumb")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.UnfoldMore,
-                    contentDescription = "Drag to fast scroll",
-                    tint = if (isDragging) colors.onAccent else colors.text,
-                    modifier = Modifier.size(20.dp)
+        // Protruding circular/pill handle matching Google Photos right-edge thumb (graphicsLayer fade, zero layout churn).
+        val handleAlphaState = animateFloatAsState(
+            targetValue = if (showHandle) 1f else 0f,
+            animationSpec = tween(durationMillis = if (showHandle) 120 else 240, easing = FastOutSlowInEasing),
+            label = "gallery_fast_scroll_handle_alpha"
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .graphicsLayer {
+                    val rawFraction = if (isDragging) dragFraction else scrollFractionState.value
+                    val clamped = if (rawFraction.isFinite()) rawFraction.coerceIn(0f, 1f) else 0f
+                    val rawY = clamped * usableTravelPx
+                    translationY = if (rawY.isFinite()) rawY.coerceIn(0f, usableTravelPx) else 0f
+                    alpha = handleAlphaState.value
+                }
+                .minimumInteractiveComponentSize()
+                .width(thumbWidthDp)
+                .height(thumbHeightDp)
+                .shadow(
+                    elevation = if (isDragging) 8.dp else 5.dp,
+                    shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
                 )
-            }
+                .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
+                .background(if (isDragging) colors.accent else colors.surface)
+                .semantics { contentDescription = "Fast scroll timeline" }
+                .then(if (showHandle) Modifier.testTag("gallery_fast_scroll_thumb") else Modifier)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.UnfoldMore,
+                contentDescription = "Drag to fast scroll",
+                tint = if (isDragging) colors.onAccent else colors.text,
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }

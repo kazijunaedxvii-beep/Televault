@@ -24,9 +24,15 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         com.example.people.data.PersonEntity::class,
         com.example.people.data.FaceInstanceEntity::class,
         com.example.people.data.FaceScanStateEntity::class,
-        com.example.people.data.FaceScanMetaEntity::class
+        com.example.people.data.FaceScanMetaEntity::class,
+        com.example.search.index.SearchIndexEntryEntity::class,
+        com.example.search.index.SearchIndexFtsEntity::class,
+        com.example.search.index.SearchIndexStateEntity::class,
+        com.example.search.index.SearchIndexMetaEntity::class,
+        com.example.takeout.TakeoutImportJobEntity::class,
+        com.example.takeout.TakeoutImportEntryEntity::class
     ],
-    version = 13,
+    version = 15,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -45,6 +51,8 @@ abstract class CloudDatabase : RoomDatabase() {
     abstract fun cloudDuplicateCheckpointDao(): CloudDuplicateCheckpointDao
     abstract fun cloudDuplicateDeleteLogDao(): CloudDuplicateDeleteLogDao
     abstract fun peopleDao(): com.example.people.data.PeopleDao
+    abstract fun searchIndexDao(): com.example.search.index.SearchIndexDao
+    abstract fun takeoutImportDao(): com.example.takeout.TakeoutImportDao
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {
@@ -389,6 +397,155 @@ abstract class CloudDatabase : RoomDatabase() {
                 if (!hasColumn(db, "audio_metadata_cache", "parserVersion")) {
                     db.execSQL("ALTER TABLE `audio_metadata_cache` ADD COLUMN `parserVersion` INTEGER NOT NULL DEFAULT 0")
                 }
+            }
+        }
+
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `search_index_entries` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `sourceKey` TEXT NOT NULL,
+                        `cloudInternalId` TEXT,
+                        `localUniqueKey` TEXT,
+                        `displayName` TEXT NOT NULL,
+                        `mimeType` TEXT NOT NULL,
+                        `sourceKind` TEXT NOT NULL,
+                        `pageNumber` INTEGER NOT NULL,
+                        `languageTags` TEXT NOT NULL,
+                        `extractedText` TEXT NOT NULL,
+                        `indexedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_index_entries_sourceKey` ON `search_index_entries` (`sourceKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_index_entries_cloudInternalId` ON `search_index_entries` (`cloudInternalId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_index_entries_sourceKind_pageNumber` ON `search_index_entries` (`sourceKind`, `pageNumber`)")
+
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS `search_index_fts` USING FTS4(
+                        `displayName` TEXT NOT NULL,
+                        `extractedText` TEXT NOT NULL,
+                        `sourceKind` TEXT NOT NULL,
+                        tokenize=unicode61,
+                        content=`search_index_entries`
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_search_index_fts_BEFORE_UPDATE` " +
+                        "BEFORE UPDATE ON `search_index_entries` BEGIN " +
+                        "DELETE FROM `search_index_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_search_index_fts_BEFORE_DELETE` " +
+                        "BEFORE DELETE ON `search_index_entries` BEGIN " +
+                        "DELETE FROM `search_index_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_search_index_fts_AFTER_UPDATE` " +
+                        "AFTER UPDATE ON `search_index_entries` BEGIN " +
+                        "INSERT INTO `search_index_fts`(`docid`, `displayName`, `extractedText`, `sourceKind`) " +
+                        "VALUES (NEW.`rowid`, NEW.`displayName`, NEW.`extractedText`, NEW.`sourceKind`); END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_search_index_fts_AFTER_INSERT` " +
+                        "AFTER INSERT ON `search_index_entries` BEGIN " +
+                        "INSERT INTO `search_index_fts`(`docid`, `displayName`, `extractedText`, `sourceKind`) " +
+                        "VALUES (NEW.`rowid`, NEW.`displayName`, NEW.`extractedText`, NEW.`sourceKind`); END"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `search_index_state` (
+                        `sourceKey` TEXT NOT NULL,
+                        `sourceSignature` TEXT NOT NULL,
+                        `contentHash` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `lastPageDone` INTEGER NOT NULL,
+                        `hasBangla` INTEGER NOT NULL,
+                        `hasLatin` INTEGER NOT NULL,
+                        `errorMessage` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`sourceKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_index_state_status` ON `search_index_state` (`status`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `search_index_meta` (
+                        `id` INTEGER NOT NULL,
+                        `totalCandidates` INTEGER NOT NULL,
+                        `indexedCount` INTEGER NOT NULL,
+                        `skippedCloudOnly` INTEGER NOT NULL,
+                        `failedCount` INTEGER NOT NULL,
+                        `isIndexing` INTEGER NOT NULL,
+                        `currentFileName` TEXT,
+                        `lastError` TEXT,
+                        `lastCompletedAt` INTEGER NOT NULL,
+                        `lastUpdatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `takeout_import_jobs` (
+                        `jobId` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `phase` TEXT NOT NULL,
+                        `sourcesJson` TEXT NOT NULL,
+                        `totalEntriesDiscovered` INTEGER NOT NULL,
+                        `sidecarsMatched` INTEGER NOT NULL,
+                        `importedCount` INTEGER NOT NULL,
+                        `duplicatesSkipped` INTEGER NOT NULL,
+                        `failedCount` INTEGER NOT NULL,
+                        `bytesImported` INTEGER NOT NULL,
+                        `currentItemName` TEXT,
+                        `lastError` TEXT,
+                        `startedAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `completedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`jobId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `takeout_import_entries` (
+                        `entryKey` TEXT NOT NULL,
+                        `jobId` TEXT NOT NULL,
+                        `sourceUri` TEXT NOT NULL,
+                        `entryPath` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `sha256Hash` TEXT NOT NULL,
+                        `albumName` TEXT,
+                        `sidecarMatched` INTEGER NOT NULL,
+                        `errorMessage` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`entryKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_takeout_import_entries_jobId_status` " +
+                        "ON `takeout_import_entries` (`jobId`, `status`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_takeout_import_entries_sha256Hash` " +
+                        "ON `takeout_import_entries` (`sha256Hash`)"
+                )
             }
         }
 

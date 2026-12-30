@@ -176,7 +176,13 @@ class VaultViewModel @Inject constructor(
     private val cloudDuplicateEngine: CloudDuplicateEngine,
     private val appUpdateChecker: AppUpdateChecker,
     private val sharedMediaImportManager: SharedMediaImportManager,
-    private val peopleRepository: com.example.people.data.PeopleRepository
+    private val peopleRepository: com.example.people.data.PeopleRepository,
+    private val contentSearchRepository: com.example.search.index.ContentSearchRepository,
+    private val documentIndexScheduler: com.example.search.index.DocumentIndexScheduler,
+    private val banglaTessDataManager: com.example.search.index.BanglaTessDataManager,
+    private val takeoutImportDao: com.example.takeout.TakeoutImportDao,
+    private val takeoutImportScheduler: com.example.takeout.TakeoutImportScheduler,
+    val castMediaController: com.example.cast.CastMediaController
 ) : ViewModel() {
 
     data class PendingSharedImport(
@@ -3610,4 +3616,214 @@ class VaultViewModel @Inject constructor(
             peopleRepository.removePhotoFromPerson(photoKey, personId)
         }
     }
+
+    // ─── Phase 1: Search Inside Files (On-device ML Kit Latin + Tesseract Bangla + FTS4) ─────────
+    val contentIndexMeta: StateFlow<com.example.search.index.SearchIndexMetaEntity?> =
+        contentSearchRepository.observeIndexMeta()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = null
+            )
+
+    val contentIndexActive: StateFlow<Boolean> =
+        documentIndexScheduler.observeWorkActive()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = false
+            )
+
+    val banglaTessStatus: StateFlow<com.example.search.index.TessDataStatus> =
+        banglaTessDataManager.status
+
+    suspend fun searchInsideFiles(
+        rawQuery: String,
+        scope: com.example.search.index.ContentSearchScope = com.example.search.index.ContentSearchScope.ALL
+    ): List<com.example.search.index.ContentSearchHit> =
+        contentSearchRepository.searchInsideFiles(rawQuery = rawQuery, scope = scope)
+
+    fun startContentIndexing(requireBatteryNotLow: Boolean = false) {
+        documentIndexScheduler.enqueueIndexing(replace = true, requireBatteryNotLow = requireBatteryNotLow)
+    }
+
+    fun stopContentIndexing() {
+        documentIndexScheduler.cancelIndexing()
+    }
+
+    fun importBanglaTessData(uri: Uri) {
+        viewModelScope.launch {
+            banglaTessDataManager.importFromUri(uri)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Bangla OCR pack imported offline.")
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Failed to import Bangla OCR pack.")
+                }
+        }
+    }
+
+    fun downloadBanglaTessDataWifi() {
+        viewModelScope.launch {
+            banglaTessDataManager.downloadFastModel(requireWifi = true)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Bangla OCR pack ready for offline indexing.")
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Could not download Bangla OCR pack.")
+                }
+        }
+    }
+
+    fun removeBanglaTessData() {
+        banglaTessDataManager.removeInstalledModel()
+        _snackbarEvents.tryEmit("Bangla OCR pack removed.")
+    }
+
+    fun clearContentIndex() {
+        viewModelScope.launch {
+            documentIndexScheduler.cancelIndexing()
+            contentSearchRepository.clearAllIndexData()
+            _snackbarEvents.tryEmit("Content search index cleared.")
+        }
+    }
+
+    // ─── Phase 3: Google Takeout Import ───────────────────────────────────────
+
+    private val _takeoutSelectedSources =
+        MutableStateFlow<List<com.example.takeout.TakeoutImportSource>>(emptyList())
+    val takeoutSelectedSources: StateFlow<List<com.example.takeout.TakeoutImportSource>> =
+        _takeoutSelectedSources.asStateFlow()
+
+    val takeoutImportJob: StateFlow<com.example.takeout.TakeoutImportJobEntity?> =
+        takeoutImportDao.observeLatestJob()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = null
+            )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val takeoutImportEntries: StateFlow<List<com.example.takeout.TakeoutImportEntryEntity>> =
+        takeoutImportJob
+            .flatMapLatest { job ->
+                if (job == null) {
+                    kotlinx.coroutines.flow.flowOf(emptyList())
+                } else {
+                    takeoutImportDao.observeEntriesForJob(job.jobId, limit = 500)
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = emptyList()
+            )
+
+    val takeoutImportActive: StateFlow<Boolean> =
+        takeoutImportScheduler.observeWorkActive()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000L),
+                initialValue = false
+            )
+
+    fun addTakeoutSources(added: List<com.example.takeout.TakeoutImportSource>) {
+        if (added.isEmpty()) return
+        val base = _takeoutSelectedSources.value.ifEmpty {
+            com.example.takeout.TakeoutImportSource.decodeList(takeoutImportJob.value?.sourcesJson.orEmpty())
+        }
+        val merged = LinkedHashMap<String, com.example.takeout.TakeoutImportSource>()
+        base.forEach { merged[it.uriString] = it }
+        added.forEach { merged[it.uriString] = it }
+        _takeoutSelectedSources.value = merged.values.toList()
+    }
+
+    fun removeTakeoutSource(uriString: String) {
+        val base = _takeoutSelectedSources.value.ifEmpty {
+            com.example.takeout.TakeoutImportSource.decodeList(takeoutImportJob.value?.sourcesJson.orEmpty())
+        }
+        _takeoutSelectedSources.value = base.filterNot { it.uriString == uriString }
+    }
+
+    fun startOrResumeTakeoutImport() {
+        viewModelScope.launch {
+            val latest = takeoutImportDao.getLatestJob()
+            val sources = _takeoutSelectedSources.value.ifEmpty {
+                com.example.takeout.TakeoutImportSource.decodeList(latest?.sourcesJson.orEmpty())
+            }
+            if (sources.isEmpty()) {
+                _snackbarEvents.tryEmit("Add at least one Takeout ZIP or folder first.")
+                return@launch
+            }
+            val encoded = com.example.takeout.TakeoutImportSource.encodeList(sources)
+            val canReuseLatest = latest != null &&
+                latest.sourcesJson == encoded &&
+                latest.status != com.example.takeout.TakeoutJobStatus.COMPLETED
+            val job = if (canReuseLatest && latest != null) {
+                latest.copy(
+                    status = com.example.takeout.TakeoutJobStatus.RUNNING,
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            } else {
+                com.example.takeout.TakeoutImportJobEntity(
+                    jobId = "takeout_${java.util.UUID.randomUUID()}",
+                    status = com.example.takeout.TakeoutJobStatus.RUNNING,
+                    phase = com.example.takeout.TakeoutJobPhase.SCANNING_SIDECARS,
+                    sourcesJson = encoded,
+                    startedAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+            takeoutImportDao.upsertJob(job)
+            _takeoutSelectedSources.value = sources
+            takeoutImportScheduler.enqueueImport(jobId = job.jobId, replace = true)
+        }
+    }
+
+    fun pauseTakeoutImport() {
+        takeoutImportScheduler.pauseImport()
+        viewModelScope.launch {
+            takeoutImportDao.getLatestJob()?.let { job ->
+                takeoutImportDao.upsertJob(
+                    job.copy(
+                        status = com.example.takeout.TakeoutJobStatus.PAUSED,
+                        currentItemName = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    fun retryFailedTakeoutEntries() {
+        viewModelScope.launch {
+            val latest = takeoutImportDao.getLatestJob() ?: return@launch
+            takeoutImportDao.clearFailedEntries(latest.jobId)
+            takeoutImportDao.upsertJob(
+                latest.copy(
+                    status = com.example.takeout.TakeoutJobStatus.RUNNING,
+                    failedCount = 0,
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            takeoutImportScheduler.enqueueImport(jobId = latest.jobId, replace = true)
+        }
+    }
+
+    fun resetTakeoutReport() {
+        takeoutImportScheduler.pauseImport()
+        viewModelScope.launch {
+            takeoutImportDao.getLatestJob()?.let { job ->
+                takeoutImportDao.clearEntriesForJob(job.jobId)
+                takeoutImportDao.deleteJob(job.jobId)
+            }
+            _takeoutSelectedSources.value = emptyList()
+        }
+    }
+
+    // ─── Phase 4: Cast to TV ──────────────────────────────────────────────────
+
+    val castUiState: StateFlow<com.example.cast.CastUiState> = castMediaController.uiState
 }

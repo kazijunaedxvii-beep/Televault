@@ -150,6 +150,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas as ComposeCanvas
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Surface
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import com.example.search.index.BanglaTessDataManager
+import com.example.search.index.NormalizedWordBox
+import com.example.search.index.OnDeviceOcrEngine
+import com.example.search.index.SearchTextUtils
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -175,7 +189,9 @@ fun UniversalFileViewerContent(
     chromeVisible: Boolean = true,
     onZoomChanged: (Boolean) -> Unit = {},
     cloudPdfStream: CloudViewTarget.CloudPdfStream? = null,
-    onOpenCloudPdfProxy: (suspend (Int, Long) -> Result<Pair<ParcelFileDescriptor, () -> Unit>>)? = null
+    onOpenCloudPdfProxy: (suspend (Int, Long) -> Result<Pair<ParcelFileDescriptor, () -> Unit>>)? = null,
+    initialPage: Int = 0,
+    highlightQuery: String? = null
 ) {
     when (viewerKind) {
         DocumentViewerKind.PDF -> PdfDocumentViewer(
@@ -189,6 +205,8 @@ fun UniversalFileViewerContent(
             onChromeToggle = onChromeToggle,
             chromeVisible = chromeVisible,
             onZoomChanged = onZoomChanged,
+            initialPage = initialPage,
+            highlightQuery = highlightQuery,
             modifier = modifier
         )
         DocumentViewerKind.WORD -> if (localFile != null) {
@@ -357,12 +375,15 @@ fun PdfDocumentViewer(
     onOpenCloudPdfProxy: (suspend (Int, Long) -> Result<Pair<ParcelFileDescriptor, () -> Unit>>)? = null,
     fileNameOverride: String? = null,
     fileSizeOverride: Long = 0L,
-    onShare: () -> Unit = onOpenExternal
+    onShare: () -> Unit = onOpenExternal,
+    initialPage: Int = 0,
+    highlightQuery: String? = null
 ) {
     val palette = LocalVaultColors.current
     val animationsEnabled = LocalAnimationsEnabled.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val appContext = LocalContext.current.applicationContext
 
     val resolvedName = fileNameOverride ?: pdfFile?.name ?: cloudPdfStream?.fileName ?: "Document.pdf"
     val resolvedSize = when {
@@ -384,6 +405,21 @@ fun PdfDocumentViewer(
     var panOffsetX by remember(pdfIdentityKey) { mutableFloatStateOf(0f) }
     var showJumpDialog by remember(pdfIdentityKey) { mutableStateOf(false) }
     var retryCounter by remember(pdfIdentityKey) { mutableIntStateOf(0) }
+    var activeHighlightQuery by remember(pdfIdentityKey, highlightQuery) {
+        mutableStateOf(highlightQuery?.trim()?.takeIf { it.isNotEmpty() })
+    }
+    var didJumpToInitialPage by remember(pdfIdentityKey, initialPage) { mutableStateOf(false) }
+    val hasHighlightQuery = !activeHighlightQuery.isNullOrBlank()
+    val highlightOcrEngine = remember(pdfIdentityKey, hasHighlightQuery) {
+        if (hasHighlightQuery) {
+            OnDeviceOcrEngine(appContext, BanglaTessDataManager(appContext, OkHttpClient()))
+        } else {
+            null
+        }
+    }
+    DisposableEffect(highlightOcrEngine) {
+        onDispose { highlightOcrEngine?.close() }
+    }
 
     val openState = produceState<PdfOpenResult>(
         initialValue = PdfOpenResult.Loading,
@@ -471,6 +507,13 @@ fun PdfDocumentViewer(
     }
     val holder = readyHolder
 
+    LaunchedEffect(holder, initialPage) {
+        if (!didJumpToInitialPage && initialPage > 0) {
+            didJumpToInitialPage = true
+            listState.scrollToItem((initialPage - 1).coerceIn(0, holder.pageCount - 1))
+        }
+    }
+
     val currentPage by remember(pdfIdentityKey, holder.pageCount) {
         derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceIn(1, holder.pageCount) }
     }
@@ -553,6 +596,8 @@ fun PdfDocumentViewer(
                         holder = holder,
                         pageIndex = pageIndex,
                         renderWidthPx = renderWidthPx,
+                        highlightQuery = activeHighlightQuery,
+                        highlightOcrEngine = highlightOcrEngine,
                         modifier = Modifier
                             .fillMaxWidth()
                             .layout { measurable, constraints ->
@@ -567,6 +612,66 @@ fun PdfDocumentViewer(
                                 }
                             }
                     )
+                }
+            }
+        }
+
+        // Flat themed search-match banner (zero neumorphic shadows)
+        val bannerQuery = activeHighlightQuery
+        if (!bannerQuery.isNullOrBlank()) {
+            val borderColor = if (palette.borderSubtle.alpha > 0.05f) {
+                palette.borderSubtle
+            } else {
+                palette.accent.copy(alpha = 0.4f)
+            }
+            Surface(
+                shape = RoundedCornerShape(TeleVaultTheme.Radii.Pill),
+                color = palette.cardColor,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, top = 74.dp, end = 96.dp)
+                    .testTag("pdf_highlight_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (SearchTextUtils.containsBanglaScript(bannerQuery)) {
+                            "Matched: \"$bannerQuery\" (Page $currentPage)"
+                        } else {
+                            "Highlighting: \"$bannerQuery\""
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    IconButton(
+                        onClick = { activeHighlightQuery = null },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("pdf_highlight_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear highlight",
+                            tint = palette.mutedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -929,11 +1034,16 @@ private fun PdfPageCard(
     holder: PdfRendererHolder,
     pageIndex: Int,
     renderWidthPx: Int,
+    highlightQuery: String? = null,
+    highlightOcrEngine: OnDeviceOcrEngine? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalVaultColors.current
     var currentBitmap by remember(holder, pageIndex) { mutableStateOf<Bitmap?>(null) }
     var renderFailed by remember(holder, pageIndex) { mutableStateOf(false) }
+    var highlightBoxes by remember(holder, pageIndex, highlightQuery) {
+        mutableStateOf<List<NormalizedWordBox>>(emptyList())
+    }
 
     LaunchedEffect(holder, pageIndex, renderWidthPx) {
         renderFailed = false
@@ -943,6 +1053,18 @@ private fun PdfPageCard(
         } else if (currentBitmap == null) {
             renderFailed = true
         }
+    }
+
+    LaunchedEffect(currentBitmap, highlightQuery, highlightOcrEngine) {
+        val bmp = currentBitmap
+        val query = highlightQuery?.trim().orEmpty()
+        if (bmp == null || bmp.isRecycled || query.isEmpty() || highlightOcrEngine == null ||
+            SearchTextUtils.containsBanglaScript(query)
+        ) {
+            highlightBoxes = emptyList()
+            return@LaunchedEffect
+        }
+        highlightBoxes = highlightOcrEngine.findWordBoxes(bmp, query)
     }
 
     val knownAspect = currentBitmap?.let {
@@ -962,14 +1084,41 @@ private fun PdfPageCard(
     ) {
         val bmp = currentBitmap
         if (bmp != null && !bmp.isRecycled) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "PDF page ${pageIndex + 1}",
-                contentScale = ContentScale.FillWidth,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(knownAspect.coerceIn(0.35f, 2.8f))
-            )
+            ) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "PDF page ${pageIndex + 1}",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (highlightBoxes.isNotEmpty()) {
+                    val fillColor = palette.accent.copy(alpha = 0.28f)
+                    val strokeColor = palette.accent.copy(alpha = 0.85f)
+                    ComposeCanvas(modifier = Modifier.fillMaxSize()) {
+                        for (box in highlightBoxes) {
+                            val left = box.left * size.width
+                            val top = box.top * size.height
+                            val w = ((box.right - box.left) * size.width).coerceAtLeast(4f)
+                            val h = ((box.bottom - box.top) * size.height).coerceAtLeast(4f)
+                            drawRect(
+                                color = fillColor,
+                                topLeft = Offset(left, top),
+                                size = Size(w, h)
+                            )
+                            drawRect(
+                                color = strokeColor,
+                                topLeft = Offset(left, top),
+                                size = Size(w, h),
+                                style = Stroke(width = 2f)
+                            )
+                        }
+                    }
+                }
+            }
         } else if (renderFailed) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

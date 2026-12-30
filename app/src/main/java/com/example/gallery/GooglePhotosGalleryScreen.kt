@@ -176,10 +176,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.transfer.LocalTransferOriginTracker
+import coil.annotation.ExperimentalCoilApi
 import coil.compose.AsyncImage
 import coil.decode.DataSource
 import coil.imageLoader
 import coil.memory.MemoryCache
+import com.example.storage.MediaPreloadManager
 import coil.request.Disposable
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -304,6 +306,7 @@ fun GooglePhotosGalleryScreen(
     onOpenDeviceViewer: (item: DeviceMediaItem, bucketNameFilter: String?) -> Unit,
     onOpenCloudViewer: (String) -> Unit = {},
     onRequestCloudThumb: (CloudFileEntity) -> Unit = {},
+    onRequestCloudThumbWithPriority: ((CloudFileEntity, Int) -> Unit)? = null,
     onCancelLookaheadCloudThumbs: () -> Unit = {},
     onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
     onRetainCloudThumbKeys: (Set<String>) -> Unit = {},
@@ -673,6 +676,7 @@ fun GooglePhotosGalleryScreen(
     val onOpenDeviceViewerRef = rememberUpdatedState(onOpenDeviceViewer)
     val onOpenCloudViewerRef = rememberUpdatedState(onOpenCloudViewer)
     val onRequestCloudThumbRef = rememberUpdatedState(onRequestCloudThumb)
+    val onRequestCloudThumbWithPriorityRef = rememberUpdatedState(onRequestCloudThumbWithPriority)
     val onCancelLookaheadRef = rememberUpdatedState(onCancelLookaheadCloudThumbs)
     val onCancelCloudThumbRef = rememberUpdatedState(onCancelCloudThumb)
     val onRetainCloudThumbKeysRef = rememberUpdatedState(onRetainCloudThumbKeys)
@@ -684,6 +688,16 @@ fun GooglePhotosGalleryScreen(
 
     val stableRequestCloudThumb: (CloudFileEntity) -> Unit = remember {
         { cloud -> onRequestCloudThumbRef.value(cloud) }
+    }
+    val stableRequestCloudThumbWithPriority: (CloudFileEntity, Int) -> Unit = remember {
+        { cloud, priority ->
+            val withPriority = onRequestCloudThumbWithPriorityRef.value
+            if (withPriority != null) {
+                withPriority(cloud, priority)
+            } else {
+                onRequestCloudThumbRef.value(cloud)
+            }
+        }
     }
     val stableCancelLookaheadCloudThumbs: () -> Unit = remember {
         { onCancelLookaheadRef.value() }
@@ -1376,6 +1390,7 @@ fun GooglePhotosGalleryScreen(
                         emptyTitle = emptyTitle,
                         emptySubtitle = emptySubtitle,
                         onRequestCloudThumb = stableRequestCloudThumb,
+                        onRequestCloudThumbWithPriority = stableRequestCloudThumbWithPriority,
                         onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
                         onCancelCloudThumb = stableCancelCloudThumb,
                         onRetainCloudThumbKeys = stableRetainCloudThumbKeys,
@@ -1427,6 +1442,7 @@ fun GooglePhotosGalleryScreen(
                             emptyTitle = "Folder is Empty",
                             emptySubtitle = "No photos or videos remain in $selectedBucketFilter.",
                             onRequestCloudThumb = stableRequestCloudThumb,
+                            onRequestCloudThumbWithPriority = stableRequestCloudThumbWithPriority,
                             onCancelLookaheadCloudThumbs = stableCancelLookaheadCloudThumbs,
                             onCancelCloudThumb = stableCancelCloudThumb,
                             onRetainCloudThumbKeys = stableRetainCloudThumbKeys,
@@ -2340,6 +2356,34 @@ private fun resolveCloudPlaceholderCacheKey(
     return activeCacheKey
 }
 
+@OptIn(ExperimentalCoilApi::class)
+private fun hasLocalOrDiskCachedThumb(
+    imageLoader: coil.ImageLoader,
+    cloud: CloudFileEntity,
+    sizeBucketPx: Int
+): Boolean {
+    val path = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+    if (path != null && MediaIdentityUtils.doesCachePathMatchEntityVersion(path, cloud)) {
+        val cached = VerifiedMediaPathCache.peekIfKnownValid(path)
+        if (cached == true) return true
+        if (cached == null) {
+            val exists = runCatching { File(path).let { it.exists() && it.length() > 0L } }.getOrDefault(false)
+            VerifiedMediaPathCache.markValidity(path, exists)
+            if (exists) return true
+        }
+    }
+    // Probe Coil disk cache ONLY when a local fallback file exists (so AsyncImage has non-null data).
+    val fallbackPath = if (cloud.isImage) cloud.localCachedPath?.takeIf { it.isNotBlank() } else null
+    if (fallbackPath != null && VerifiedMediaPathCache.peekIfKnownValid(fallbackPath) == true) {
+        val diskKey = MediaIdentityUtils.buildStableThumbnailCacheKey(cloud, sizeBucketPx)
+        val hasDisk = runCatching {
+            imageLoader.diskCache?.openSnapshot(diskKey)?.use { true } == true
+        }.getOrDefault(false)
+        if (hasDisk) return true
+    }
+    return false
+}
+
 @Composable
 private fun UnifiedGalleryTimelineGrid(
     items: List<UnifiedGalleryItem>,
@@ -2360,6 +2404,7 @@ private fun UnifiedGalleryTimelineGrid(
     emptyTitle: String,
     emptySubtitle: String,
     onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    onRequestCloudThumbWithPriority: ((CloudFileEntity, Int) -> Unit)? = null,
     onCancelLookaheadCloudThumbs: () -> Unit = {},
     onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
     onRetainCloudThumbKeys: (Set<String>) -> Unit = {},
@@ -2461,6 +2506,7 @@ private fun UnifiedGalleryTimelineGrid(
     val clickHandler by rememberUpdatedState(onItemClick)
     val longClickHandler by rememberUpdatedState(onItemLongClick)
     val requestCloudThumbHandler by rememberUpdatedState(onRequestCloudThumb)
+    val requestCloudThumbWithPriorityHandler by rememberUpdatedState(onRequestCloudThumbWithPriority)
     val cancelLookaheadHandler by rememberUpdatedState(onCancelLookaheadCloudThumbs)
     val cancelCloudThumbHandler by rememberUpdatedState(onCancelCloudThumb)
     val retainCloudThumbKeysHandler by rememberUpdatedState(onRetainCloudThumbKeys)
@@ -2472,6 +2518,16 @@ private fun UnifiedGalleryTimelineGrid(
     val stableClick: (UnifiedGalleryItem) -> Unit = remember { { clickHandler(it) } }
     val stableLongClick: (UnifiedGalleryItem) -> Unit = remember { { longClickHandler(it) } }
     val stableCloudThumb: (CloudFileEntity) -> Unit = remember { { requestCloudThumbHandler(it) } }
+    val stableCloudThumbWithPriority: (CloudFileEntity, Int) -> Unit = remember {
+        { cloud, priority ->
+            val withPriority = requestCloudThumbWithPriorityHandler
+            if (withPriority != null) {
+                withPriority(cloud, priority)
+            } else {
+                requestCloudThumbHandler(cloud)
+            }
+        }
+    }
     val stableCancelCloudThumb: (CloudFileEntity) -> Unit = remember { { cancelCloudThumbHandler(it) } }
     val stablePeekReadyPath: (String) -> String? = remember { { peekReadyThumbnailPathHandler(it) } }
     val stablePeekMicroBytes: (CloudFileEntity) -> ByteArray? = remember { { peekMicroThumbnailBytesHandler(it) } }
@@ -2709,6 +2765,8 @@ private fun UnifiedGalleryTimelineGrid(
                         }
                     } else if (sample.tier == ScrollVelocityTier.MEDIUM) {
                         waveCoordinator.setSuspended(true)
+                        activePrefetches.values.forEach { it.dispose() }
+                        activePrefetches.clear()
                         cancelLookaheadHandler()
                         delay(45L)
                         return@collect
@@ -2741,16 +2799,8 @@ private fun UnifiedGalleryTimelineGrid(
                         }
                     }
 
-                    // Resume & trigger ordered staggered wave reveal on settled viewport.
-                    if (!signal.isScrolling) {
-                        waveCoordinator.setSuspended(false)
-                        if (sortedVisibleEntries.isNotEmpty()) {
-                            val orderedKeys = sortedVisibleEntries.map { it.second.gridKey }
-                            waveCoordinator.beginViewportWave(orderedKeys)
-                        }
-                    } else {
-                        waveCoordinator.setSuspended(false)
-                    }
+                    // Zero-fade instant reveal policy: never delay or dim decoded thumbnails behind a wave timer.
+                    waveCoordinator.setSuspended(true)
 
                     val plan = computeAdaptiveLookaheadPlan(
                         totalSize = totalSize,
@@ -2892,24 +2942,40 @@ private fun UnifiedGalleryTimelineGrid(
                         }
                     }
 
-                    // Retain only visible + bounded lookahead cloud fetches; cancel obsolete scrolled-past ones.
-                    if (desiredCloudKeys.isNotEmpty() || !signal.isScrolling) {
-                        retainCloudThumbKeysHandler(desiredCloudKeys)
+                    // Offload disk-validity checks, obsolete-key pruning, and queue submission to IO
+                    // so scrolling/settling never performs synchronous File.exists() syscalls on Main.
+                    val shouldRetain = desiredCloudKeys.isNotEmpty() || !signal.isScrolling
+                    val shouldEnqueueCloud = !plan.shouldThrottleCloudFetches &&
+                        (visibleCloudToEnqueue.isNotEmpty() || lookaheadCloudToEnqueue.isNotEmpty())
+                    if (shouldRetain || shouldEnqueueCloud) {
+                        val retainSnapshot = if (shouldRetain) HashSet(desiredCloudKeys) else null
+                        val visibleSnapshot = if (shouldEnqueueCloud) ArrayList(visibleCloudToEnqueue) else emptyList()
+                        val lookaheadSnapshot = if (shouldEnqueueCloud) ArrayList(lookaheadCloudToEnqueue) else emptyList()
+                        withContext(Dispatchers.IO) {
+                            if (retainSnapshot != null) {
+                                retainCloudThumbKeysHandler(retainSnapshot)
+                            }
+                            if (lookaheadSnapshot.isNotEmpty()) {
+                                for (i in lookaheadSnapshot.lastIndex downTo 0) {
+                                    val cloud = lookaheadSnapshot[i]
+                                    if (!hasLocalOrDiskCachedThumb(imageLoader, cloud, settledTilePx)) {
+                                        stableCloudThumbWithPriority(cloud, MediaPreloadManager.PRIORITY_LOOKAHEAD_THUMB)
+                                    }
+                                }
+                            }
+                            if (visibleSnapshot.isNotEmpty()) {
+                                for (i in visibleSnapshot.lastIndex downTo 0) {
+                                    val cloud = visibleSnapshot[i]
+                                    if (!hasLocalOrDiskCachedThumb(imageLoader, cloud, settledTilePx)) {
+                                        stableCloudThumbWithPriority(cloud, MediaPreloadManager.PRIORITY_VISIBLE_THUMB)
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    // Enqueue lookahead first, then visible items in REVERSE order so LIFO queue pops
-                    // strictly Row 1 Left->Right, Row 2 Left->Right, before lookahead rows.
-                    if (!plan.shouldThrottleCloudFetches) {
-                        for (i in lookaheadCloudToEnqueue.lastIndex downTo 0) {
-                            stableCloudThumb(lookaheadCloudToEnqueue[i])
-                        }
-                        for (i in visibleCloudToEnqueue.lastIndex downTo 0) {
-                            stableCloudThumb(visibleCloudToEnqueue[i])
-                        }
-                    }
-
-                    // Drop and cancel any Coil prefetch no longer in the active window.
-                    if (activePrefetches.size > 16) {
+                    // Immediately drop and cancel any Coil prefetch no longer in the active window.
+                    if (activePrefetches.isNotEmpty()) {
                         val iter = activePrefetches.entries.iterator()
                         while (iter.hasNext()) {
                             val entry = iter.next()
@@ -2928,9 +2994,15 @@ private fun UnifiedGalleryTimelineGrid(
 
         val resolveMonthLabel = remember(gridEntries, timelineIndex) {
             { idx: Int ->
-                when (val entry = gridEntries.getOrNull(idx)) {
-                    is UnifiedGalleryGridEntry.MonthHeader -> entry.label
-                    is UnifiedGalleryGridEntry.MediaTile -> entry.sectionLabel
+                val clamped = idx.coerceIn(0, (gridEntries.size - 1).coerceAtLeast(0))
+                val direct = gridEntries.getOrNull(clamped)
+                when (direct) {
+                    is UnifiedGalleryGridEntry.MediaTile -> direct.sectionLabel
+                    is UnifiedGalleryGridEntry.MonthHeader -> {
+                        // Prefer the first media tile belonging to this section so the pill always matches visible content.
+                        val nextTile = gridEntries.getOrNull(clamped + 1) as? UnifiedGalleryGridEntry.MediaTile
+                        nextTile?.sectionLabel ?: direct.label
+                    }
                     null -> timelineIndex.resolveLabelForGridIndex(idx)
                 }
             }
@@ -3301,7 +3373,7 @@ private fun UnifiedGalleryTimelineGrid(
                         }
                         items(
                             count = gridEntries.size,
-                            key = { idx -> gridEntries[idx].gridKey },
+                            key = { idx -> gridEntries.getOrNull(idx)?.gridKey ?: "placeholder_$idx" },
                             span = { idx ->
                                 if (gridEntries.getOrNull(idx) is UnifiedGalleryGridEntry.MonthHeader) {
                                     GridItemSpan(maxLineSpan)
@@ -3408,35 +3480,43 @@ private fun StickyMonthPillOverlay(
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
-    val stickyMonthLabel by remember(totalEntries, gridState, resolveDateLabel) {
+    val latestResolveDateLabel by rememberUpdatedState(resolveDateLabel)
+    val stickyMonthLabel by remember(totalEntries, gridState) {
         derivedStateOf {
             if (totalEntries <= 0) null
-            else resolveDateLabel(gridState.firstVisibleItemIndex)
+            else {
+                val visibleInfos = gridState.layoutInfo.visibleItemsInfo
+                val meaningfulIdx = visibleInfos.firstOrNull { info ->
+                    val h = info.size.height
+                    if (h <= 0) true else (info.offset.y + h) > (h * 0.25f)
+                }?.index ?: gridState.firstVisibleItemIndex
+                latestResolveDateLabel(meaningfulIdx.coerceIn(0, totalEntries - 1))
+            }
         }
     }
+    val visible = !stickyMonthLabel.isNullOrBlank()
+    val pillAlphaState = animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+        label = "sticky_month_pill_alpha"
+    )
 
-    AnimatedVisibility(
-        visible = !stickyMonthLabel.isNullOrBlank(),
-        enter = fadeIn(tween(120, easing = FastOutSlowInEasing)),
-        exit = fadeOut(tween(120, easing = FastOutSlowInEasing)),
+    Box(
         modifier = modifier
+            .graphicsLayer { alpha = pillAlphaState.value }
+            .clip(RoundedCornerShape(999.dp))
+            .background(colors.background.copy(alpha = 0.88f))
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .then(if (visible) Modifier.testTag("gallery_sticky_month_pill") else Modifier)
     ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(colors.background.copy(alpha = 0.88f))
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .testTag("gallery_sticky_month_pill")
-        ) {
-            Text(
-                text = stickyMonthLabel.orEmpty(),
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                color = colors.text,
-                maxLines = 1
-            )
-        }
+        Text(
+            text = stickyMonthLabel.orEmpty(),
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.sp,
+            color = colors.text,
+            maxLines = 1
+        )
     }
 }
 
@@ -3843,42 +3923,21 @@ private fun UnifiedGallerySquareTileContent(
 
     val activeModel = localThumbRequest ?: cloudThumbRequest
     val activeCacheKey = localCacheKey ?: cloudCacheKey
-    var coilLoadFailed by remember(activeCacheKey) { mutableStateOf(false) }
+    var coilLoadFailed by remember(activeCacheKey, cloudThumbFile?.absolutePath) { mutableStateOf(false) }
     val isPermMissing = remember(cloud?.internalId, cloud?.thumbnailLocalPath, cloudThumbFile == null, isThumbnailPermanentlyMissing) {
         dev == null && cloud != null && cloudThumbFile == null && isThumbnailPermanentlyMissing(cloud)
     }
 
-    val tileScope = rememberCoroutineScope()
-    val revealAlpha = remember(item.stableKey) {
-        val startOpaque = suppressWaveReveal ||
-            waveCoordinator == null ||
-            waveCoordinator.isAlreadyRevealed(item.stableKey)
-        Animatable(if (startOpaque) 1f else 0f)
-    }
-    var hasLoadedOnce by remember(item.stableKey) { mutableStateOf(false) }
-    var revealJob by remember(item.stableKey) { mutableStateOf<Job?>(null) }
+    // Suppress unused-parameter warnings for legacy wave parameters without allocating Animatables or coroutines per tile.
+    @Suppress("UNUSED_EXPRESSION")
+    isFastScrollingState
+    @Suppress("UNUSED_EXPRESSION")
+    waveCoordinator
+    @Suppress("UNUSED_EXPRESSION")
+    suppressWaveReveal
 
-    // If a loaded tile's reveal animation is interrupted by pinch/morph or fast scrolling,
-    // snap cleanly to opaque so decoded images never stall invisible.
-    LaunchedEffect(suppressWaveReveal, isFastScrollingState.value, hasLoadedOnce) {
-        if (hasLoadedOnce && (suppressWaveReveal || isFastScrollingState.value)) {
-            revealJob?.cancel()
-            revealJob = null
-            if (revealAlpha.value < 0.999f) {
-                revealAlpha.snapTo(1f)
-            }
-            waveCoordinator?.markRevealed(item.stableKey)
-        }
-    }
+    var hasLoadedOnce by remember(item.stableKey, activeCacheKey) { mutableStateOf(false) }
 
-    DisposableEffect(item.stableKey) {
-        onDispose {
-            revealJob?.cancel()
-            revealJob = null
-        }
-    }
-
-    val tileRadius = if (isSelected) 10.dp else 0.dp
     val tileShape = if (isSelected) SelectedTileShape else RectangleShape
     val placeholderColor = colors.surfaceMuted
     val tileContainerBg = if (isSelected) {
@@ -3927,56 +3986,16 @@ private fun UnifiedGallerySquareTileContent(
             model = activeModel,
             cacheKey = activeCacheKey,
             contentDescription = item.displayName,
-            outerRadius = tileRadius,
+            outerRadius = 0.dp,
             gap = 0.dp,
             showShadow = false,
             surfaceColor = Color.Transparent,
             placeholderColor = placeholderColor,
             smoothReveal = false,
-            externalAlphaProvider = if (suppressWaveReveal || waveCoordinator == null) {
-                null
-            } else {
-                { revealAlpha.value }
-            },
-            onSuccess = { state ->
+            externalAlphaProvider = null,
+            onSuccess = {
                 hasLoadedOnce = true
                 coilLoadFailed = false
-                val coordinator = waveCoordinator
-                if (coordinator == null || suppressWaveReveal || revealAlpha.value >= 0.999f) {
-                    revealJob?.cancel()
-                    revealJob = null
-                    coordinator?.markRevealed(item.stableKey)
-                    if (revealAlpha.value < 0.999f) {
-                        tileScope.launch { revealAlpha.snapTo(1f) }
-                    }
-                } else {
-                    val decision = coordinator.computeRevealDecision(
-                        key = item.stableKey,
-                        isFromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE,
-                        forceInstant = suppressWaveReveal
-                    )
-                    if (decision.instant) {
-                        revealJob?.cancel()
-                        revealJob = null
-                        coordinator.markRevealed(item.stableKey)
-                        tileScope.launch { revealAlpha.snapTo(1f) }
-                    } else if (revealJob?.isActive != true) {
-                        revealJob = tileScope.launch {
-                            if (decision.delayMs > 0L) {
-                                delay(decision.delayMs)
-                            }
-                            revealAlpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(
-                                    durationMillis = GalleryWaveRevealCoordinator.FADE_DURATION_MS,
-                                    easing = FastOutSlowInEasing
-                                )
-                            )
-                            coordinator.markRevealed(item.stableKey)
-                            coordinator.consumeInitialWaveIfActive()
-                        }
-                    }
-                }
             },
             onError = {
                 coilLoadFailed = true
@@ -4029,11 +4048,8 @@ private fun UnifiedGallerySquareTileContent(
             }
         }
 
-        // Video duration badge: clean Google Photos-style subtle dark overlay with white text + play icon
+        // Video duration badge: clean Google Photos-style subtle dark overlay with precomputed duration string
         if (item.isVideo) {
-            val formattedDuration = remember(item.durationMs) {
-                DeviceMediaTimelineHelper.formatVideoDuration(item.durationMs)
-            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -4044,9 +4060,9 @@ private fun UnifiedGallerySquareTileContent(
                     .padding(horizontal = if (isCompactTile) 3.dp else 5.dp, vertical = if (isCompactTile) 1.dp else 2.dp)
                     .testTag("gallery_video_badge_${item.stableKey}")
             ) {
-                if (item.durationMs > 0L) {
+                if (item.formattedDuration.isNotEmpty()) {
                     Text(
-                        text = formattedDuration,
+                        text = item.formattedDuration,
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = if (isCompactTile) 8.5.sp else 10.sp,

@@ -131,6 +131,17 @@
             </intent-filter>
         </service>
 
+        <!-- Google Cast SDK Default Media Receiver options provider -->
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.example.cast.TeleVaultCastOptionsProvider" />
+
+        <!-- Local authenticated HTTP Range server foreground service for Cast to TV -->
+        <service
+            android:name=".cast.CastMediaForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <!-- Secure FileProvider for opening/sharing downloaded cloud files -->
         <provider
             android:name="androidx.core.content.FileProvider"
