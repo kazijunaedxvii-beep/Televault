@@ -689,11 +689,13 @@ class DocumentIndexScheduler @Inject constructor(
             .addTag(DocumentIndexWorker.UNIQUE_WORK_NAME)
             .build()
         val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            DocumentIndexWorker.UNIQUE_WORK_NAME,
-            policy,
-            request
-        )
+        runCatching {
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                DocumentIndexWorker.UNIQUE_WORK_NAME,
+                policy,
+                request
+            )
+        }
     }
 
     fun cancelIndexing() {

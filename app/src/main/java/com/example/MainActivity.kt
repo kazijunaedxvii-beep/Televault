@@ -587,7 +587,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         isHomeBottomNavVisible = visible
                                     },
                                     onSwitchChannel = viewModel::requestSwitchChannel,
-                                    onOpenSearch = { navController.navigate(SearchRoute) },
+                                    onOpenSearch = {
+                                        navController.navigate(SearchRoute) {
+                                            launchSingleTop = true
+                                        }
+                                    },
                                     onOpenUploadSheet = { showUploadSheet = true },
                                     onRequestThumb = viewModel::ensureThumbnail,
                                     onRequestThumbWithPriority = viewModel::ensureThumbnail,
@@ -737,6 +741,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onOpenVideos = { navController.navigate(VideosRoute) },
                                     onOpenSettings = { navigateTopLevel(SettingsRoute) },
                                     onOpenUploadSheet = { showUploadSheet = true },
+                                    onOpenSearch = {
+                                        navController.navigate(SearchRoute) {
+                                            launchSingleTop = true
+                                        }
+                                    },
                                     onUploadMedia = { uris -> viewModel.uploadUris(uris) },
                                     onRequestThumb = viewModel::ensureThumbnail,
                                     onRequestThumbWithPriority = viewModel::ensureThumbnail,

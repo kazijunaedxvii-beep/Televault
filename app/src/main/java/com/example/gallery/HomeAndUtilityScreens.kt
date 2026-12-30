@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -250,7 +253,7 @@ fun SmartSearchScreen(
         asyncLargeResults = computed
     }
     val results = syncSmallResults ?: asyncLargeResults
-    val showMetadataMatches = queryText.trim().length < 2 || contentScope == com.example.search.index.ContentSearchScope.ALL
+    val showMetadataMatches = contentScope == com.example.search.index.ContentSearchScope.ALL
     val visibleMetadataResults = if (showMetadataMatches) results else emptyList()
     val selectionSummary = remember(results, selectedIds) {
         MultiSelectLogic.computeSummary(
@@ -412,23 +415,39 @@ fun SmartSearchScreen(
         }
 
         if (visibleMetadataResults.isEmpty() && contentHits.isEmpty()) {
-            val emptySubtitle = when {
-                queryText.trim().length >= 2 && (contentIndexMeta?.indexedCount ?: 0) == 0 ->
-                    "Tap Index above to search text and objects inside local PDFs, text files, and photos."
-                queryText.trim().length >= 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
-                    "No indexed object labels matched \"${queryText.trim()}\". Try synonyms or switch to All."
-                queryText.trim().length >= 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
-                    "No indexed text matched \"${queryText.trim()}\". Try Objects or All."
-                else -> "Try clearing filters or indexing local files for text & object search."
+            val trimmed = queryText.trim()
+            val (emptyTitle, emptySubtitle) = when {
+                trimmed.length < 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
+                    "Search Text Inside Files" to
+                        "Enter 2 or more characters to search extracted text inside PDFs, documents, and images."
+                trimmed.length < 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
+                    "Search Objects in Photos" to
+                        "Enter 2 or more characters (e.g. dog, car, sunset, mountain) to find offline-labeled photos."
+                trimmed.length >= 2 && (contentIndexMeta?.indexedCount ?: 0) == 0 ->
+                    "No Results" to
+                        "Tap Index above to search text and objects inside local PDFs, text files, and photos."
+                trimmed.length >= 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
+                    "No Results" to
+                        "No indexed object labels matched \"$trimmed\". Try synonyms or switch to All."
+                trimmed.length >= 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
+                    "No Results" to
+                        "No indexed text matched \"$trimmed\". Try Objects or All."
+                else ->
+                    "No Results" to
+                        "Try clearing filters or indexing local files for text & object search."
             }
             EmptyCloudState(
-                title = "No Results",
-                subtitle = emptySubtitle
+                title = emptyTitle,
+                subtitle = emptySubtitle,
+                modifier = Modifier
+                    .weight(1f)
+                    .navigationBarsPadding()
             )
         } else {
             val searchSession = rememberEntranceSession("smart_search_results")
+            val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             LazyColumn(
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + navBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier
                     .weight(1f)

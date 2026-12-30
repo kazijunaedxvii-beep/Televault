@@ -553,6 +553,7 @@ fun HomeScreen(
                 },
                 onOpenBackupDashboard = onOpenBackupDashboard,
                 onOpenUploadMenu = { showUploadMenu = true },
+                onOpenSearch = onOpenSearch,
                 onOpenSettings = onOpenSettings,
                 onSyncCloudNow = onSyncCloudNow,
                 newItemKeys = newGalleryItemKeys,

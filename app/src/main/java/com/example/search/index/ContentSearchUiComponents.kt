@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +16,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
@@ -109,13 +112,22 @@ fun ContentIndexStatusStrip(
                     modifier = Modifier.size(20.dp)
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                    val progressFraction = if (totalCandidates > 0) {
+                        (indexedCount.toFloat() / totalCandidates.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    val progressPercent = (progressFraction * 100f).toInt().coerceIn(0, 100)
                     Text(
-                        text = if (running) {
-                            "Indexing on device… ($indexedCount/$totalCandidates)"
-                        } else if (totalCandidates > 0) {
-                            "$indexedCount of $totalCandidates local files indexed"
-                        } else {
-                            "Search text & objects inside files"
+                        text = when {
+                            running && totalCandidates > 0 ->
+                                "Indexing on device… $indexedCount/$totalCandidates ($progressPercent%)"
+                            running ->
+                                "Preparing on-device index…"
+                            totalCandidates > 0 ->
+                                "$indexedCount of $totalCandidates local files indexed ($progressPercent%)"
+                            else ->
+                                "Search text & objects inside files"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.text,
@@ -123,10 +135,16 @@ fun ContentIndexStatusStrip(
                         overflow = TextOverflow.Ellipsis
                     )
                     val subtitle = when {
-                        running && !meta?.currentFileName.isNullOrBlank() -> meta?.currentFileName.orEmpty()
-                        !meta?.lastError.isNullOrBlank() -> meta?.lastError.orEmpty()
-                        skippedCloud > 0 -> "$skippedCloud cloud-only skipped • OCR & Objects • BN ${if (banglaReady) "ready" else "off"}"
-                        else -> "On-device OCR (Latin${if (banglaReady) " + Bangla" else ""}) & Objects (≥ 0.70)"
+                        running && !meta?.currentFileName.isNullOrBlank() ->
+                            meta?.currentFileName.orEmpty()
+                        running && totalCandidates == 0 ->
+                            "Scanning local & cached files…"
+                        !meta?.lastError.isNullOrBlank() ->
+                            meta?.lastError.orEmpty()
+                        skippedCloud > 0 ->
+                            "$skippedCloud cloud-only skipped • OCR & Objects • BN ${if (banglaReady) "ready" else "off"}"
+                        else ->
+                            "On-device OCR (Latin${if (banglaReady) " + Bangla" else ""}) & Objects (≥ 0.70)"
                     }
                     Text(
                         text = subtitle,
@@ -197,6 +215,25 @@ fun ContentIndexStatusStrip(
                         .height(4.dp)
                         .clip(RoundedCornerShape(2.dp))
                 )
+            } else if (running) {
+                LinearProgressIndicator(
+                    color = palette.accent,
+                    trackColor = palette.surfaceMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                )
+            } else if (totalCandidates > 0) {
+                LinearProgressIndicator(
+                    progress = { (indexedCount.toFloat() / totalCandidates.toFloat()).coerceIn(0f, 1f) },
+                    color = palette.accent,
+                    trackColor = palette.surfaceMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                )
             }
         }
     }
@@ -223,6 +260,7 @@ fun ContentSearchScopeFilterRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .testTag("content_search_scope_row")
     ) {
         ContentSearchScope.entries.forEach { scope ->
@@ -441,6 +479,7 @@ fun ContentIndexSettingsDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -598,7 +637,7 @@ fun ContentIndexSettingsDialog(
                             Text(
                                 text = if (running) "Stop" else "Index now",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = palette.onAccent,
+                                color = if (running) MaterialTheme.colorScheme.onError else palette.onAccent,
                                 maxLines = 1
                             )
                         }

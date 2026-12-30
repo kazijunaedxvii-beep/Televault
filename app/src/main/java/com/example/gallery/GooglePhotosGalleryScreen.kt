@@ -333,6 +333,7 @@ fun GooglePhotosGalleryScreen(
     onSelectionModeChanged: (Boolean) -> Unit = {},
     onOpenBackupDashboard: () -> Unit = {},
     onOpenUploadMenu: () -> Unit = {},
+    onOpenSearch: (() -> Unit)? = null,
     onOpenSettings: () -> Unit = {},
     onSyncCloudNow: () -> Unit = {},
     newItemKeys: Set<String> = syncState.newItemKeys,
@@ -1119,16 +1120,21 @@ fun GooglePhotosGalleryScreen(
                         }
                     },
                     onSearchClick = {
-                        selectedKeys = emptySet()
-                        selectedBucketFilter = null
-                        if (activeSubTab == GallerySubTab.SEARCH) {
-                            activeSubTab = GallerySubTab.PHOTOS
-                            activeTopChip = lastMediaChip
+                        if (onOpenSearch != null) {
+                            selectedKeys = emptySet()
+                            onOpenSearch()
                         } else {
-                            activeSubTab = GallerySubTab.SEARCH
+                            selectedKeys = emptySet()
+                            selectedBucketFilter = null
+                            if (activeSubTab == GallerySubTab.SEARCH) {
+                                activeSubTab = GallerySubTab.PHOTOS
+                                activeTopChip = lastMediaChip
+                            } else {
+                                activeSubTab = GallerySubTab.SEARCH
+                            }
                         }
                     },
-                    isSearchActive = activeSubTab == GallerySubTab.SEARCH,
+                    isSearchActive = onOpenSearch == null && activeSubTab == GallerySubTab.SEARCH,
                     avatarInitials = profileInitials,
                     avatarPhotoPath = profilePhotoPath,
                     onAvatarClick = onAvatarClick ?: onOpenSettings
@@ -1136,7 +1142,7 @@ fun GooglePhotosGalleryScreen(
             } else if (activeSubTab == GallerySubTab.ALBUMS && selectedBucketFilter != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 10.dp)
@@ -1173,6 +1179,28 @@ fun GooglePhotosGalleryScreen(
                         )
                     }
                     NeuCircleButton(
+                        onClick = {
+                            if (onOpenSearch != null) {
+                                selectedKeys = emptySet()
+                                onOpenSearch()
+                            } else {
+                                selectedKeys = emptySet()
+                                selectedBucketFilter = null
+                                activeSubTab = GallerySubTab.SEARCH
+                            }
+                        },
+                        contentDescription = "Search inside files",
+                        size = 48.dp,
+                        modifier = Modifier.testTag("gallery_top_search_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = null,
+                            tint = colors.text,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    NeuCircleButton(
                         onClick = onOpenUploadMenu,
                         contentDescription = "Upload to TeleVault",
                         size = 48.dp
@@ -1194,6 +1222,16 @@ fun GooglePhotosGalleryScreen(
                     onBackupPillClick = {
                         onSyncCloudNow()
                         onOpenBackupDashboard()
+                    },
+                    onSearchClick = {
+                        if (onOpenSearch != null) {
+                            selectedKeys = emptySet()
+                            onOpenSearch()
+                        } else {
+                            selectedKeys = emptySet()
+                            selectedBucketFilter = null
+                            activeSubTab = GallerySubTab.SEARCH
+                        }
                     },
                     onAddClick = onOpenUploadMenu,
                     onSettingsClick = onOpenSettings,
@@ -2022,6 +2060,7 @@ private fun GooglePhotosTopHeader(
     showBackToCloud: Boolean,
     onBackToCloud: () -> Unit,
     onBackupPillClick: () -> Unit,
+    onSearchClick: () -> Unit,
     onAddClick: () -> Unit,
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -2029,7 +2068,7 @@ private fun GooglePhotosTopHeader(
     val colors = TeleVaultTheme.colors
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier.fillMaxWidth()
     ) {
         if (showBackToCloud) {
@@ -2074,6 +2113,20 @@ private fun GooglePhotosTopHeader(
         }
 
         Spacer(Modifier.weight(1f))
+
+        NeuCircleButton(
+            onClick = onSearchClick,
+            contentDescription = "Search inside files",
+            size = 48.dp,
+            modifier = Modifier.testTag("gallery_top_search_button")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Search,
+                contentDescription = null,
+                tint = colors.text,
+                modifier = Modifier.size(22.dp)
+            )
+        }
 
         NeuCircleButton(
             onClick = onAddClick,
