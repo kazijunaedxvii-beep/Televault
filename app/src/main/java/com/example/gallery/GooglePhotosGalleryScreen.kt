@@ -176,10 +176,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.transfer.LocalTransferOriginTracker
-import androidx.paging.cachedIn
-import androidx.paging.compose.collectAsLazyPagingItems
-import androidx.paging.compose.itemContentType
-import androidx.paging.compose.itemKey
 import coil.compose.AsyncImage
 import coil.decode.DataSource
 import coil.imageLoader
@@ -442,8 +438,12 @@ fun GooglePhotosGalleryScreen(
         { uri -> onReportBrokenDeviceUriRef.value(uri) }
     }
 
-    androidx.compose.runtime.LaunchedEffect(selectionMode) {
-        onSelectionModeChanged(selectionMode)
+    val lastReportedSelectionMode = remember { mutableStateOf<Boolean?>(null) }
+    androidx.compose.runtime.SideEffect {
+        if (lastReportedSelectionMode.value != selectionMode) {
+            lastReportedSelectionMode.value = selectionMode
+            onSelectionModeChanged(selectionMode)
+        }
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { onSelectionModeChanged(false) }
@@ -604,6 +604,32 @@ fun GooglePhotosGalleryScreen(
         }
     }
 
+    // Freeze the gallery snapshot while multi-selecting so background sync updates
+    // never shift items, reorder sections, or cause selection counts/sizes to bounce.
+    var frozenAllItems by remember { mutableStateOf<List<UnifiedGalleryItem>?>(null) }
+    var frozenTimeline by remember { mutableStateOf<UnifiedGalleryTimelineData?>(null) }
+    val resolvedAllItemsRef = rememberUpdatedState(resolvedAllItems)
+    val unifiedGalleryTimelineRef = rememberUpdatedState(unifiedGalleryTimeline)
+    LaunchedEffect(selectionMode) {
+        if (!selectionMode) {
+            frozenAllItems = null
+            frozenTimeline = null
+        } else if (frozenAllItems == null && resolvedAllItems.isNotEmpty()) {
+            frozenAllItems = resolvedAllItems
+            frozenTimeline = unifiedGalleryTimeline
+        }
+    }
+    val effectiveAllItems = if (selectionMode && !frozenAllItems.isNullOrEmpty()) {
+        frozenAllItems.orEmpty()
+    } else {
+        resolvedAllItems
+    }
+    val effectiveTimeline = if (selectionMode && frozenTimeline != null) {
+        frozenTimeline
+    } else {
+        unifiedGalleryTimeline
+    }
+
     val pendingStatusSnapshot = remember(galleryBackupOverlays, pendingUploads) {
         if (galleryBackupOverlays != null) emptyList()
         else pendingUploads.map { p ->
@@ -698,54 +724,64 @@ fun GooglePhotosGalleryScreen(
     }
     val stableOnTileLongClick: (UnifiedGalleryItem) -> Unit = remember {
         { item ->
-            selectedKeysState.value = selectedKeysState.value + item.stableKey
+            val currentKeys = selectedKeysState.value
+            if (currentKeys.isEmpty() && resolvedAllItemsRef.value.isNotEmpty()) {
+                frozenAllItems = resolvedAllItemsRef.value
+                frozenTimeline = unifiedGalleryTimelineRef.value
+            }
+            selectedKeysState.value = currentKeys + item.stableKey
         }
     }
     val stableOnToggleSectionKeys: (List<String>, Boolean) -> Unit = remember {
         { keys, shouldSelect ->
+            val currentKeys = selectedKeysState.value
+            if (shouldSelect && currentKeys.isEmpty() && resolvedAllItemsRef.value.isNotEmpty()) {
+                frozenAllItems = resolvedAllItemsRef.value
+                frozenTimeline = unifiedGalleryTimelineRef.value
+            }
             selectedKeysState.value = if (shouldSelect) {
-                selectedKeysState.value + keys
+                currentKeys + keys
             } else {
-                selectedKeysState.value - keys.toSet()
+                currentKeys - keys.toSet()
             }
         }
     }
 
-    val baseTimelineItems = remember(unifiedGalleryTimeline, resolvedAllItems, activeBackupFilter) {
-        if (unifiedGalleryTimeline != null &&
-            (unifiedGalleryTimeline.allItems.isNotEmpty() || resolvedAllItems.isEmpty())
+    val baseTimelineItems = remember(effectiveTimeline, effectiveAllItems, activeBackupFilter) {
+        if (effectiveTimeline != null &&
+            (effectiveTimeline.allItems.isNotEmpty() || effectiveAllItems.isEmpty())
         ) {
-            unifiedGalleryTimeline.itemsFor(activeBackupFilter)
+            effectiveTimeline.itemsFor(activeBackupFilter)
         } else {
-            UnifiedGalleryMerger.filterItems(resolvedAllItems, activeBackupFilter)
+            UnifiedGalleryMerger.filterItems(effectiveAllItems, activeBackupFilter)
         }
     }
 
-    val baseTimelineEntries = remember(unifiedGalleryTimeline, activeBackupFilter) {
-        if (unifiedGalleryTimeline != null &&
-            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+    val baseTimelineEntries = remember(effectiveTimeline, effectiveAllItems, activeBackupFilter) {
+        if (effectiveTimeline != null &&
+            (effectiveTimeline.allItems.isNotEmpty() || effectiveAllItems.isEmpty())
         ) {
-            unifiedGalleryTimeline.entriesFor(activeBackupFilter)
-        } else {
-            null
-        }
-    }
-
-    val baseTimelineIndex = remember(unifiedGalleryTimeline, activeBackupFilter) {
-        if (unifiedGalleryTimeline != null &&
-            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
-        ) {
-            unifiedGalleryTimeline.timelineIndexFor(activeBackupFilter)
+            effectiveTimeline.entriesFor(activeBackupFilter)
         } else {
             null
         }
     }
 
-    val baseTimelineVersion = remember(unifiedGalleryTimeline, activeBackupFilter) {
-        if (unifiedGalleryTimeline != null &&
-            (unifiedGalleryTimeline.allItems.isNotEmpty() || unifiedGalleryItems.isEmpty())
+    val baseTimelineIndex = remember(effectiveTimeline, effectiveAllItems, activeBackupFilter) {
+        if (effectiveTimeline != null &&
+            (effectiveTimeline.allItems.isNotEmpty() || effectiveAllItems.isEmpty())
         ) {
-            unifiedGalleryTimeline.contentVersion xor activeBackupFilter.ordinal.toLong()
+            effectiveTimeline.timelineIndexFor(activeBackupFilter)
+        } else {
+            null
+        }
+    }
+
+    val baseTimelineVersion = remember(effectiveTimeline, effectiveAllItems, activeBackupFilter) {
+        if (effectiveTimeline != null &&
+            (effectiveTimeline.allItems.isNotEmpty() || effectiveAllItems.isEmpty())
+        ) {
+            effectiveTimeline.contentVersion xor activeBackupFilter.ordinal.toLong()
         } else {
             null
         }
@@ -815,9 +851,9 @@ fun GooglePhotosGalleryScreen(
     }
     val isMediaTypeComputing = isMediaTypeFiltered && asyncMediaTypeTimeline == null
 
-    val activeAlbumItems = remember<List<UnifiedGalleryItem>>(resolvedAllItems, selectedBucketFilter) {
+    val activeAlbumItems = remember<List<UnifiedGalleryItem>>(effectiveAllItems, selectedBucketFilter) {
         val bucket = selectedBucketFilter ?: return@remember emptyList()
-        resolvedAllItems.filter { PhotoRepository.matchesAlbumBucket(it, bucket) }
+        effectiveAllItems.filter { PhotoRepository.matchesAlbumBucket(it, bucket) }
     }
 
     val visibleGalleryItems = when {
@@ -825,26 +861,25 @@ fun GooglePhotosGalleryScreen(
         else -> filteredTimelineItems
     }
 
-    val itemsByKey = remember(visibleGalleryItems, selectionMode) {
+    // Authoritative lookup covering both visible and frozen all-items so selection counts
+    // and total byte sizes stay exact and never drop or bounce during background refresh.
+    val itemsByKey = remember(visibleGalleryItems, effectiveAllItems, selectionMode) {
         if (!selectionMode) emptyMap()
-        else visibleGalleryItems.associateBy { it.stableKey }
+        else {
+            val map = HashMap<String, UnifiedGalleryItem>(maxOf(visibleGalleryItems.size, effectiveAllItems.size))
+            for (item in effectiveAllItems) {
+                map[item.stableKey] = item
+            }
+            for (item in visibleGalleryItems) {
+                map[item.stableKey] = item
+            }
+            map
+        }
     }
 
     val selectedItems = remember(selectedKeys, itemsByKey) {
         if (selectedKeys.isEmpty() || itemsByKey.isEmpty()) emptyList()
         else selectedKeys.mapNotNull { itemsByKey[it] }
-    }
-
-    // Clear keys that are no longer visible (e.g., deleted or filtered out).
-    // Guard against resolvedAllItems being empty during initial restore before MediaStore loads.
-    LaunchedEffect(resolvedAllItems, visibleGalleryItems, selectionMode) {
-        if (selectionMode && selectedKeys.isNotEmpty() && resolvedAllItems.isNotEmpty()) {
-            val presentKeys = visibleGalleryItems.mapTo(HashSet(visibleGalleryItems.size)) { it.stableKey }
-            val stillPresent = selectedKeys.filterTo(mutableSetOf()) { it in presentKeys }
-            if (stillPresent.size != selectedKeys.size) {
-                selectedKeys = stillPresent
-            }
-        }
     }
 
     fun launchDeviceAndCloudDelete(
@@ -1232,6 +1267,7 @@ fun GooglePhotosGalleryScreen(
             }
 
             if (activeSubTab != GallerySubTab.SEARCH &&
+                !selectionMode &&
                 (permissionState != GalleryPermissionState.DENIED || resolvedAllItems.isNotEmpty())
             ) {
                 GallerySyncStatusStrip(
@@ -1298,8 +1334,8 @@ fun GooglePhotosGalleryScreen(
                         activeTopChip == GalleryTopChip.NOT_BACKED_UP -> "photos_${GalleryBackupFilter.NOT_BACKED_UP.name}"
                         else -> "photos_${activeBackupFilter.name}"
                     }
-                    val isSyncingCloud = syncState.isSyncing ||
-                        syncState.phase == com.example.sync.GallerySyncPhase.CHECKING
+                    val isSyncingCloud = !selectionMode &&
+                        (syncState.isSyncing || syncState.phase == com.example.sync.GallerySyncPhase.CHECKING)
                     val personLongClickHandler: (UnifiedGalleryItem) -> Unit = remember(activePerson?.id, stableOnTileLongClick) {
                         if (activePerson != null) {
                             { item -> notThisPersonPhotoKey = item.stableKey }
@@ -1464,12 +1500,15 @@ fun GooglePhotosGalleryScreen(
         }
 
         if (selectionMode) {
-            val selectedSummary = remember(visibleGalleryItems, selectedKeys) {
-                MultiSelectLogic.computeSummary(
-                    visibleItems = visibleGalleryItems,
-                    selectedIds = selectedKeys,
-                    idOf = { it.stableKey },
-                    sizeOf = { it.sizeBytes }
+            val selectedSummary = remember(selectedItems, visibleGalleryItems, selectedKeys) {
+                val totalBytes = selectedItems.fold(0L) { acc, item -> acc + item.sizeBytes.coerceAtLeast(0L) }
+                val allVisibleSelected = visibleGalleryItems.isNotEmpty() &&
+                    selectedKeys.size >= visibleGalleryItems.size &&
+                    visibleGalleryItems.all { it.stableKey in selectedKeys }
+                MultiSelectSummary(
+                    count = selectedKeys.size,
+                    totalBytes = totalBytes,
+                    allSelected = allVisibleSelected
                 )
             }
             val allVisibleSelected = selectedSummary.allSelected
@@ -2564,7 +2603,7 @@ private fun UnifiedGalleryTimelineGrid(
         return
     }
 
-    val pagerScope = rememberCoroutineScope()
+    val gridScope = rememberCoroutineScope()
     var asyncTimelineIndex by remember(precomputedTimelineIndex, gridEntries) {
         mutableStateOf<GalleryTimelineIndex?>(
             precomputedTimelineIndex ?: if (gridEntries.size <= 200) {
@@ -2585,20 +2624,6 @@ private fun UnifiedGalleryTimelineGrid(
     }
     val timelineIndex = precomputedTimelineIndex ?: asyncTimelineIndex ?: GalleryTimelineIndex(totalEntries = gridEntries.size)
 
-    val pagerController = remember(gridScopeKey) {
-        UnifiedGalleryPagerFactory.StableGridPagerController(
-            initialEntries = gridEntries,
-            initialVersionToken = timelineVersionToken
-        )
-    }
-    LaunchedEffect(gridEntries, timelineVersionToken, pagerController) {
-        pagerController.updateEntries(gridEntries, versionToken = timelineVersionToken)
-    }
-    val pagedEntriesFlow = remember(pagerController, pagerScope) {
-        pagerController.pager.flow.cachedIn(pagerScope)
-    }
-    val lazyPagingItems = pagedEntriesFlow.collectAsLazyPagingItems()
-
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
         val density = LocalDensity.current
         val maxWidthPx = with(density) { maxWidth.toPx() }
@@ -2611,8 +2636,7 @@ private fun UnifiedGalleryTimelineGrid(
         val latestDefaultHeaderHeightPx by rememberUpdatedState(defaultHeaderHeightPx)
         val latestTimelineIndex by rememberUpdatedState(timelineIndex)
         val latestGridEntries by rememberUpdatedState(gridEntries)
-        val latestItemCount by rememberUpdatedState(lazyPagingItems.itemCount)
-        val latestPagingItems by rememberUpdatedState(lazyPagingItems)
+        val latestItemCount by rememberUpdatedState(gridEntries.size)
         val latestHasPeopleRow by rememberUpdatedState(peopleRowContent != null)
 
         // Exact downsampled bucket matched to settled column count; upgrades only after pinch settles
@@ -2640,7 +2664,7 @@ private fun UnifiedGalleryTimelineGrid(
         //   LIFO queue so they download strictly top-to-bottom, left-to-right (Row 1 L->R, Row 2 L->R).
         // - Triggers GalleryWaveRevealCoordinator in exact row-major reading order.
         val activeGridState = activeLayer.gridState
-        LaunchedEffect(activeGridState, lazyPagingItems, timelineIndex.totalEntries, settledTilePx, waveCoordinator, activeLayer.columns) {
+        LaunchedEffect(activeGridState, gridEntries, timelineIndex.totalEntries, settledTilePx, waveCoordinator, activeLayer.columns) {
             val velocityTracker = GalleryScrollVelocityTracker()
             val activePrefetches = LinkedHashMap<String, Disposable>()
             val headerOffset = if (peopleRowContent != null) 1 else 0
@@ -2692,7 +2716,7 @@ private fun UnifiedGalleryTimelineGrid(
                         delay(16L)
                     }
 
-                    val totalSize = lazyPagingItems.itemCount
+                    val totalSize = gridEntries.size
                     if (totalSize <= 0) return@collect
 
                     val cols = activeLayer.columns
@@ -2712,9 +2736,7 @@ private fun UnifiedGalleryTimelineGrid(
                         for (info in sortedInfos) {
                             val entryIdx = info.index - headerOffset
                             if (entryIdx !in 0 until totalSize) continue
-                            val raw = runCatching { lazyPagingItems.peek(entryIdx) }.getOrNull()
-                                ?: latestGridEntries.getOrNull(entryIdx)
-                            val tileEntry = raw as? UnifiedGalleryGridEntry.MediaTile ?: continue
+                            val tileEntry = gridEntries.getOrNull(entryIdx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
                             sortedVisibleEntries.add(entryIdx to tileEntry)
                         }
                     }
@@ -2813,9 +2835,7 @@ private fun UnifiedGalleryTimelineGrid(
                     for (idx in boundedAhead) {
                         val entryIdx = idx - headerOffset
                         if (entryIdx !in 0 until totalSize || entryIdx in visibleEntryIndices) continue
-                        val rawEntry = runCatching { lazyPagingItems.peek(entryIdx) }.getOrNull()
-                            ?: latestGridEntries.getOrNull(entryIdx)
-                        val tileEntry = rawEntry as? UnifiedGalleryGridEntry.MediaTile ?: continue
+                        val tileEntry = gridEntries.getOrNull(entryIdx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
                         val dev = tileEntry.item.deviceItem
                         if (dev != null) {
                             val cacheKey = DeviceMediaThumbnailFetcher.computeThumbnailCacheKeyPure(
@@ -2906,8 +2926,14 @@ private fun UnifiedGalleryTimelineGrid(
             }
         }
 
-        val resolveMonthLabel = remember(timelineIndex) {
-            { idx: Int -> timelineIndex.resolveLabelForGridIndex(idx) }
+        val resolveMonthLabel = remember(gridEntries, timelineIndex) {
+            { idx: Int ->
+                when (val entry = gridEntries.getOrNull(idx)) {
+                    is UnifiedGalleryGridEntry.MonthHeader -> entry.label
+                    is UnifiedGalleryGridEntry.MediaTile -> entry.sectionLabel
+                    null -> timelineIndex.resolveLabelForGridIndex(idx)
+                }
+            }
         }
         val placeholderTileBg = colors.surfaceMuted
         val hasPeopleRow = peopleRowContent != null
@@ -3021,18 +3047,13 @@ private fun UnifiedGalleryTimelineGrid(
 
                                                     val padTop = latestContentPaddingTopPx
                                                     val visibleInfos = sourceLayer.gridState.layoutInfo.visibleItemsInfo
-                                                    val pagingSnapshot = latestPagingItems
                                                     val entriesSnapshot = latestGridEntries
                                                     val candidates = ArrayList<GalleryPinchZoomLogic.AnchorCandidate>(visibleInfos.size)
                                                     val headerOffset = if (latestHasPeopleRow) 1 else 0
                                                     for (info in visibleInfos) {
                                                         val entryIdx = info.index - headerOffset
                                                         if (entryIdx < 0) continue
-                                                        val peeked = (if (entryIdx in 0 until pagingSnapshot.itemCount) {
-                                                            runCatching { pagingSnapshot.peek(entryIdx) }.getOrNull()
-                                                        } else {
-                                                            null
-                                                        }) ?: entriesSnapshot.getOrNull(entryIdx)
+                                                        val peeked = entriesSnapshot.getOrNull(entryIdx)
                                                         if (peeked != null) {
                                                             val isHeader = peeked is UnifiedGalleryGridEntry.MonthHeader
                                                             if (isHeader && info.size.height > 0) {
@@ -3069,10 +3090,9 @@ private fun UnifiedGalleryTimelineGrid(
 
                                                     transitionController.activeTransitionJob?.cancel()
                                                     var newJob: Job? = null
-                                                    newJob = pagerScope.launch {
+                                                    newJob = gridScope.launch {
                                                         try {
                                                             val countNow = latestItemCount
-                                                            val pagingNow = latestPagingItems
                                                             val entriesNow = latestGridEntries
                                                             val scrollTarget = if (anchor != null && countNow > 0) {
                                                                 val keyMap = GalleryPinchZoomLogic.buildLoadedKeyIndexMap(
@@ -3080,12 +3100,7 @@ private fun UnifiedGalleryTimelineGrid(
                                                                     centerIndex = anchor.fallbackIndex,
                                                                     windowRadius = 36
                                                                 ) { idx ->
-                                                                    val entry = (if (idx in 0 until pagingNow.itemCount) {
-                                                                        runCatching { pagingNow.peek(idx) }.getOrNull()
-                                                                    } else {
-                                                                        null
-                                                                    }) ?: entriesNow.getOrNull(idx)
-                                                                    entry?.gridKey
+                                                                    entriesNow.getOrNull(idx)?.gridKey
                                                                 }
                                                                 val resolvedIdx = GalleryPinchZoomLogic.resolveAnchorIndex(
                                                                     anchor = anchor,
@@ -3198,7 +3213,7 @@ private fun UnifiedGalleryTimelineGrid(
                                 val startScale = GalleryPinchZoomLogic.clampPreviewScale(pinchPreviewScale.floatValue)
                                 if (abs(startScale - 1f) > 0.002f) {
                                     transitionController.activeSettleJob?.cancel()
-                                    transitionController.activeSettleJob = pagerScope.launch {
+                                    transitionController.activeSettleJob = gridScope.launch {
                                         try {
                                             val settleAnim = Animatable(startScale)
                                             settleAnim.animateTo(
@@ -3285,33 +3300,25 @@ private fun UnifiedGalleryTimelineGrid(
                             }
                         }
                         items(
-                            count = lazyPagingItems.itemCount,
-                            key = lazyPagingItems.itemKey { entry -> entry.gridKey },
+                            count = gridEntries.size,
+                            key = { idx -> gridEntries[idx].gridKey },
                             span = { idx ->
-                                val peeked = (if (idx in 0 until lazyPagingItems.itemCount) {
-                                    runCatching { lazyPagingItems.peek(idx) }.getOrNull()
-                                } else {
-                                    null
-                                }) ?: latestGridEntries.getOrNull(idx)
-                                if (peeked is UnifiedGalleryGridEntry.MonthHeader) {
+                                if (gridEntries.getOrNull(idx) is UnifiedGalleryGridEntry.MonthHeader) {
                                     GridItemSpan(maxLineSpan)
                                 } else {
                                     GridItemSpan(1)
                                 }
                             },
-                            contentType = lazyPagingItems.itemContentType { entry ->
-                                when (entry) {
+                            contentType = { idx ->
+                                when (val entry = gridEntries.getOrNull(idx)) {
                                     is UnifiedGalleryGridEntry.MonthHeader -> "gallery_month_header"
-                                    is UnifiedGalleryGridEntry.MediaTile -> if (entry.item.isVideo) "gallery_video_tile" else "gallery_image_tile"
+                                    is UnifiedGalleryGridEntry.MediaTile ->
+                                        if (entry.item.isVideo) "gallery_video_tile" else "gallery_image_tile"
+                                    null -> "gallery_placeholder"
                                 }
                             }
                         ) { idx ->
-                            val pagedEntry = if (idx in 0 until lazyPagingItems.itemCount) {
-                                runCatching { lazyPagingItems[idx] }.getOrNull()
-                            } else {
-                                null
-                            }
-                            val entry = pagedEntry ?: latestGridEntries.getOrNull(idx)
+                            val entry = gridEntries.getOrNull(idx)
                             when (entry) {
                                 null -> {
                                     Box(
@@ -3380,7 +3387,7 @@ private fun UnifiedGalleryTimelineGrid(
         val headerOffsetForScrollbar = if (peopleRowContent != null) 1 else 0
         GalleryVerticalFastScrollbar(
             gridState = activeLayer.gridState,
-            totalEntries = timelineIndex.totalEntries + headerOffsetForScrollbar,
+            totalEntries = gridEntries.size + headerOffsetForScrollbar,
             resolveDateLabel = { idx ->
                 resolveMonthLabel((idx - headerOffsetForScrollbar).coerceAtLeast(0))
             },
@@ -3880,6 +3887,14 @@ private fun UnifiedGallerySquareTileContent(
         placeholderColor
     }
 
+    val isTileReady = hasLoadedOnce || coilLoadFailed || isPermMissing
+    val latestItem by rememberUpdatedState(item)
+    val latestSelectionMode by rememberUpdatedState(selectionMode)
+    val latestIsSelected by rememberUpdatedState(isSelected)
+    val latestIsTileReady by rememberUpdatedState(isTileReady)
+    val latestOnItemClick by rememberUpdatedState(onItemClick)
+    val latestOnItemLongClick by rememberUpdatedState(onItemLongClick)
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -3891,10 +3906,18 @@ private fun UnifiedGallerySquareTileContent(
                 }
             }
             .combinedClickable(
-                onClick = { onItemClick(item) },
+                onClick = {
+                    if (latestSelectionMode && !latestIsTileReady && !latestIsSelected) {
+                        return@combinedClickable
+                    }
+                    latestOnItemClick(latestItem)
+                },
                 onLongClick = {
+                    if (!latestIsTileReady) {
+                        return@combinedClickable
+                    }
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onItemLongClick(item)
+                    latestOnItemLongClick(latestItem)
                 }
             )
             .testTag("gallery_tile_${item.stableKey}")

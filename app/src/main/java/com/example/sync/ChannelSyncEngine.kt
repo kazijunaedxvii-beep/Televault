@@ -247,6 +247,9 @@ class ChannelSyncEngine @Inject constructor(
     @Volatile
     private var activeScrollGate: GalleryScrollGate = GalleryScrollGate.shared
 
+    @Volatile
+    private var gallerySelectionActive: Boolean = false
+
     fun attachScrollGate(gate: GalleryScrollGate) {
         activeScrollGate = gate
     }
@@ -256,6 +259,12 @@ class ChannelSyncEngine @Inject constructor(
     }
 
     fun isGalleryScrolling(): Boolean = activeScrollGate.isScrolling.value
+
+    fun setGallerySelectionActive(active: Boolean) {
+        gallerySelectionActive = active
+    }
+
+    fun isGallerySelectionActive(): Boolean = gallerySelectionActive
 
     suspend fun reconstructFromChannelHistory(channelIdOverride: Long? = null): Result<SyncProgressState> =
         syncMutex.withLock {
@@ -683,6 +692,14 @@ class ChannelSyncEngine @Inject constructor(
 
             for (pageIdx in 0 until INCREMENTAL_MAX_PAGES) {
                 activeScrollGate.awaitIdle(SCROLL_YIELD_MAX_WAIT_MS)
+                if (gallerySelectionActive) {
+                    _syncState.value = _syncState.value.copy(
+                        isSyncing = false,
+                        phase = GallerySyncPhase.IDLE,
+                        errorMessage = null
+                    )
+                    return@withContext Result.success(_syncState.value)
+                }
                 val page = tdLibGateway.getChatHistoryPage(
                     chatId = channelId,
                     fromMessageId = fromMessageId,

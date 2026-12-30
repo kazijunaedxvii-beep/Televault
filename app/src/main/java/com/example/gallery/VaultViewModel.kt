@@ -1028,7 +1028,8 @@ class VaultViewModel @Inject constructor(
                 if (authState.value is TelegramAuthState.Ready &&
                     snap.selectedChannelId != null &&
                     !syncState.value.isSyncing &&
-                    !channelSyncEngine.isGalleryScrolling()
+                    !channelSyncEngine.isGalleryScrolling() &&
+                    !channelSyncEngine.isGallerySelectionActive()
                 ) {
                     channelSyncEngine.syncIncremental()
                 }
@@ -1428,6 +1429,10 @@ class VaultViewModel @Inject constructor(
 
     fun setGalleryScrolling(isScrolling: Boolean) {
         channelSyncEngine.setGalleryScrolling(isScrolling)
+    }
+
+    fun setGallerySelectionActive(isActive: Boolean) {
+        channelSyncEngine.setGallerySelectionActive(isActive)
     }
 
     fun ensureThumbnail(file: CloudFileEntity, priority: Int = com.example.storage.MediaPreloadManager.PRIORITY_VISIBLE_THUMB) {

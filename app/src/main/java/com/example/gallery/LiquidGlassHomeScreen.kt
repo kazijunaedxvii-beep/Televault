@@ -265,6 +265,7 @@ fun HomeScreen(
     onCancelCloudThumb: (CloudFileEntity) -> Unit = {},
     onRetainCloudThumbKeys: (Set<String>) -> Unit = {},
     onGalleryScrollingChanged: (Boolean) -> Unit = {},
+    onGallerySelectionModeChanged: (Boolean) -> Unit = {},
     thumbnailReadyEvents: kotlinx.coroutines.flow.SharedFlow<Pair<String, String>>? = null,
     peekReadyThumbnailPath: (String) -> String? = { null },
     peekMicroThumbnailBytes: (CloudFileEntity) -> ByteArray? = { null },
@@ -544,7 +545,10 @@ fun HomeScreen(
                 onOptimisticallyHideCloudFiles = onOptimisticallyHideCloudFiles,
                 onRollbackHiddenCloudFiles = onRollbackHiddenCloudFiles,
                 onReportBrokenDeviceUri = onReportBrokenDeviceUri,
-                onSelectionModeChanged = { gallerySelectionActive = it },
+                onSelectionModeChanged = {
+                    gallerySelectionActive = it
+                    onGallerySelectionModeChanged(it)
+                },
                 onOpenBackupDashboard = onOpenBackupDashboard,
                 onOpenUploadMenu = { showUploadMenu = true },
                 onOpenSettings = onOpenSettings,
@@ -903,11 +907,13 @@ fun HomeScreen(
                         NeuNavDestination.FILES -> {
                             selectedIds = emptySet()
                             gallerySelectionActive = false
+                            onGallerySelectionModeChanged(false)
                             onOpenMyFiles()
                         }
                         NeuNavDestination.MUSIC -> {
                             selectedIds = emptySet()
                             gallerySelectionActive = false
+                            onGallerySelectionModeChanged(false)
                             onOpenMusicPlayer()
                         }
                         NeuNavDestination.GALLERY,
@@ -916,6 +922,7 @@ fun HomeScreen(
                             if (tab != activeTab) {
                                 selectedIds = emptySet()
                                 gallerySelectionActive = false
+                                onGallerySelectionModeChanged(false)
                                 isSearchActive = false
                                 searchQuery = ""
                             }

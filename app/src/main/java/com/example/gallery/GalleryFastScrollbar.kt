@@ -213,7 +213,12 @@ fun GalleryVerticalFastScrollbar(
                     visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(6)
                 )
             } else {
-                gridState.firstVisibleItemIndex.coerceIn(0, totalEntries - 1)
+                val visibleInfos = gridState.layoutInfo.visibleItemsInfo
+                val meaningful = visibleInfos.firstOrNull { info ->
+                    val h = info.size.height
+                    if (h <= 0) true else (info.offset.y + h) > (h * 0.25f)
+                }?.index ?: gridState.firstVisibleItemIndex
+                meaningful.coerceIn(0, totalEntries - 1)
             }
         }
     }

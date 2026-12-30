@@ -192,6 +192,7 @@ object UnifiedGalleryMerger {
         val coveredSha256s = HashSet<String>(confirmedCloudFiles.size)
         val merged = ArrayList<UnifiedGalleryItem>(deduplicatedDevice.size + confirmedCloudFiles.size)
 
+        val seenStableKeys = HashSet<String>(deduplicatedDevice.size + confirmedCloudFiles.size)
         for (dev in deduplicatedDevice) {
             val devSha = localSha256ByKey[dev.uniqueKey]?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
 
@@ -241,9 +242,12 @@ object UnifiedGalleryMerger {
                 }
             }
 
+            val localStableKey = "local_${dev.uniqueKey}"
+            if (!seenStableKeys.add(localStableKey)) continue
+
             merged.add(
                 UnifiedGalleryItem(
-                    stableKey = "local_${dev.uniqueKey}",
+                    stableKey = localStableKey,
                     deviceItem = dev,
                     cloudFile = matchedCloud,
                     isBackedUp = matchedCloud != null,
@@ -269,9 +273,12 @@ object UnifiedGalleryMerger {
                 if (!seenCloudOnlyShas.add(cloudSha)) continue
             }
 
+            val cloudStableKey = "cloud_${cloud.internalId}"
+            if (!seenStableKeys.add(cloudStableKey)) continue
+
             merged.add(
                 UnifiedGalleryItem(
-                    stableKey = "cloud_${cloud.internalId}",
+                    stableKey = cloudStableKey,
                     deviceItem = null,
                     cloudFile = cloud,
                     isBackedUp = true,
@@ -420,6 +427,8 @@ object UnifiedGalleryMerger {
             h = h * 31L + (item.cloudFile?.thumbnailLocalPath?.hashCode()?.toLong() ?: 0L)
             h = h * 31L + (item.deviceItem?.dateModifiedSec ?: 0L)
             h = h * 31L + item.sizeBytes
+            h = h * 31L + (if (item.isVideo) 1L else 0L)
+            h = h * 31L + item.displayName.hashCode()
         }
         return h
     }
