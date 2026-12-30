@@ -329,7 +329,7 @@ fun VideoPlayerTopBar(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                "Cancel Download (${transferState?.progressPercent ?: 0}%)",
+                                "Cancel Download (${transferState.progressPercent}%)",
                                 fontFamily = RobotoBoldFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.errorTint

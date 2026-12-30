@@ -19,6 +19,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import com.example.gallery.NegativeThumbnailCache
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -164,13 +166,21 @@ class MediaPreloadManager @Inject constructor(
         preloadGalleryWindow(files, maxPhotos = maxPhotos, maxVideos = maxVideos)
     }
 
+    private class ActiveThumbnailEntry(
+        val key: String,
+        val internalId: String,
+        var priority: Int,
+        val lookaheadGeneration: Long,
+        @Volatile var cancelled: Boolean = false,
+        var job: Job? = null
+    )
+
     private val thumbQueue = LifoThumbnailRequestQueue<CloudFileEntity>(maxPending = MAX_PENDING_THUMBS)
-    private val activeThumbnailJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
-    private val activeThumbnailKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val activeThumbnailInternalIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val thumbStateLock = Any()
+    private val activeThumbnailEntries = HashMap<String, ActiveThumbnailEntry>()
+    private var lookaheadGeneration: Long = 0L
     private val negativeThumbCache = NegativeThumbnailCache(maxEntries = 4_096)
     private val thumbWakeSignal = Channel<Unit>(Channel.CONFLATED)
-    private val thumbWorkerLock = Any()
     private var thumbWorkersStarted = false
 
     val thumbnailReadyEvents get() = storageRepository.thumbnailReadyEvents
@@ -185,27 +195,36 @@ class MediaPreloadManager @Inject constructor(
         storageRepository.isThumbnailPermanentlyMissing(file)
 
     private fun startThumbWorkersIfNeeded() {
-        synchronized(thumbWorkerLock) {
+        synchronized(thumbStateLock) {
             if (thumbWorkersStarted) return
             thumbWorkersStarted = true
         }
         repeat(THUMB_WORKER_COUNT) {
             scope.launch {
                 while (true) {
-                    val next = pollNextThumbnail()
-                    if (next == null) {
+                    val dispatched = pollNextThumbnail()
+                    if (dispatched == null) {
                         thumbWakeSignal.receive()
                         continue
                     }
+                    val (next, activeEntry) = dispatched
                     val file = next.payload
                     val itemJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                         try {
+                            currentCoroutineContext().ensureActive()
+                            if (!isThumbnailEntryStillActive(activeEntry)) {
+                                return@launch
+                            }
                             val hasLocalCached = file.localCachedPath?.let { path ->
                                 val f = File(path)
                                 MediaIdentityUtils.doesCachePathMatchEntityVersion(path, file) &&
                                     MediaIdentityUtils.validateCachedMediaFile(f, file.fileSize, file.sha256Hash, verifySha256 = false)
                             } == true
                             if (hasLocalCached || canPreloadNow()) {
+                                currentCoroutineContext().ensureActive()
+                                if (!isThumbnailEntryStillActive(activeEntry)) {
+                                    return@launch
+                                }
                                 val resultPath = storageRepository.ensureThumbnail(file)
                                 if (resultPath.isNullOrBlank()) {
                                     // Avoid hammering Telegram for missing thumbs during scrolls.
@@ -222,12 +241,25 @@ class MediaPreloadManager @Inject constructor(
                         } catch (_: Throwable) {
                             negativeThumbCache.markUnavailable(next.key, reason = "error", ttlMs = 90_000L)
                         } finally {
-                            activeThumbnailJobs.remove(next.key)
-                            activeThumbnailKeys.remove(next.key)
-                            activeThumbnailInternalIds.remove(next.key)
+                            synchronized(thumbStateLock) {
+                                if (activeThumbnailEntries[next.key] === activeEntry) {
+                                    activeThumbnailEntries.remove(next.key)
+                                }
+                            }
                         }
                     }
-                    activeThumbnailJobs[next.key] = itemJob
+                    val shouldStart = synchronized(thumbStateLock) {
+                        if (!activeEntry.cancelled && activeThumbnailEntries[next.key] === activeEntry) {
+                            activeEntry.job = itemJob
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!shouldStart) {
+                        itemJob.cancel()
+                        continue
+                    }
                     itemJob.start()
                     try {
                         itemJob.join()
@@ -240,11 +272,38 @@ class MediaPreloadManager @Inject constructor(
         }
     }
 
-    private fun pollNextThumbnail(): LifoThumbnailRequestQueue.Entry<CloudFileEntity>? {
-        val next = thumbQueue.pollNext() ?: return null
-        activeThumbnailKeys.add(next.key)
-        activeThumbnailInternalIds[next.key] = next.payload.internalId
-        return next
+    private fun isThumbnailEntryStillActive(entry: ActiveThumbnailEntry): Boolean {
+        synchronized(thumbStateLock) {
+            if (entry.cancelled) return false
+            if (activeThumbnailEntries[entry.key] !== entry) return false
+            if (entry.priority < PRIORITY_VISIBLE_THUMB && entry.lookaheadGeneration != lookaheadGeneration) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private fun pollNextThumbnail(): Pair<LifoThumbnailRequestQueue.Entry<CloudFileEntity>, ActiveThumbnailEntry>? {
+        val result: Pair<LifoThumbnailRequestQueue.Entry<CloudFileEntity>, ActiveThumbnailEntry>?
+        val hasMore: Boolean
+        synchronized(thumbStateLock) {
+            val next = thumbQueue.pollNext() ?: return null
+            val entry = ActiveThumbnailEntry(
+                key = next.key,
+                internalId = next.payload.internalId,
+                priority = next.priority,
+                lookaheadGeneration = lookaheadGeneration
+            )
+            activeThumbnailEntries[next.key] = entry
+            hasMore = thumbQueue.size() > 0
+            result = next to entry
+        }
+        // Propagate wakeup across sibling workers when multiple items were enqueued back-to-back
+        // into the CONFLATED wake channel.
+        if (hasMore) {
+            thumbWakeSignal.trySend(Unit)
+        }
+        return result
     }
 
     /**
@@ -256,16 +315,24 @@ class MediaPreloadManager @Inject constructor(
     }
 
     private fun cancelThumbnailKey(key: String, internalId: String? = null) {
-        thumbQueue.remove(key)
-        val activeJob = activeThumbnailJobs.remove(key)
-        val resolvedInternalId = internalId ?: activeThumbnailInternalIds.remove(key)
-        if (activeJob != null) {
-            activeJob.cancel()
-            activeThumbnailKeys.remove(key)
-            if (!resolvedInternalId.isNullOrBlank()) {
-                scope.launch {
-                    storageRepository.cancelActiveThumbnailDownload(resolvedInternalId)
+        var jobToCancel: Job? = null
+        var resolvedInternalId: String? = internalId
+        synchronized(thumbStateLock) {
+            thumbQueue.remove(key)
+            val activeEntry = activeThumbnailEntries.remove(key)
+            if (activeEntry != null) {
+                activeEntry.cancelled = true
+                jobToCancel = activeEntry.job
+                if (resolvedInternalId.isNullOrBlank()) {
+                    resolvedInternalId = activeEntry.internalId
                 }
+            }
+        }
+        jobToCancel?.cancel()
+        val idToCancel = resolvedInternalId
+        if (jobToCancel != null && !idToCancel.isNullOrBlank()) {
+            scope.launch {
+                storageRepository.cancelActiveThumbnailDownload(idToCancel)
             }
         }
     }
@@ -275,38 +342,86 @@ class MediaPreloadManager @Inject constructor(
      * visible/lookahead window so newly visible rows immediately win network & decode slots.
      */
     fun retainOnlyThumbnailKeys(activeKeys: Set<String>) {
-        thumbQueue.retainOnlyKeys(activeKeys)
-        if (activeThumbnailJobs.isEmpty()) return
-        val toCancel = ArrayList<Pair<String, String?>>()
-        for ((key, _) in activeThumbnailJobs) {
-            if (key !in activeKeys) {
-                toCancel.add(key to activeThumbnailInternalIds[key])
+        val toCancel = ArrayList<Pair<Job?, String>>()
+        synchronized(thumbStateLock) {
+            thumbQueue.retainOnlyKeys(activeKeys)
+            val iter = activeThumbnailEntries.entries.iterator()
+            while (iter.hasNext()) {
+                val (key, entry) = iter.next()
+                if (key !in activeKeys) {
+                    entry.cancelled = true
+                    iter.remove()
+                    toCancel.add(entry.job to entry.internalId)
+                }
             }
         }
-        for ((key, internalId) in toCancel) {
-            cancelThumbnailKey(key, internalId)
+        for ((job, internalId) in toCancel) {
+            job?.cancel()
+            if (job != null && internalId.isNotBlank()) {
+                scope.launch {
+                    storageRepository.cancelActiveThumbnailDownload(internalId)
+                }
+            }
         }
     }
 
     /**
-     * Immediately drops queued offscreen lookahead thumbnail requests (used on fast fling or
-     * scroll direction reversal so visible items always win network & decode bandwidth).
+     * Immediately drops queued offscreen lookahead thumbnail requests and cancels any dispatched
+     * lookahead jobs from older generations (used on fast fling or scroll direction reversal so
+     * visible items always win network & decode bandwidth).
      */
     fun cancelLookaheadThumbnails() {
-        thumbQueue.removeBelowPriority(PRIORITY_VISIBLE_THUMB)
+        val toCancel = ArrayList<Pair<Job?, String>>()
+        synchronized(thumbStateLock) {
+            lookaheadGeneration++
+            thumbQueue.removeBelowPriority(PRIORITY_VISIBLE_THUMB)
+            val iter = activeThumbnailEntries.entries.iterator()
+            while (iter.hasNext()) {
+                val (_, entry) = iter.next()
+                if (entry.priority < PRIORITY_VISIBLE_THUMB) {
+                    entry.cancelled = true
+                    iter.remove()
+                    toCancel.add(entry.job to entry.internalId)
+                }
+            }
+        }
+        for ((job, internalId) in toCancel) {
+            job?.cancel()
+            if (job != null && internalId.isNotBlank()) {
+                scope.launch {
+                    storageRepository.cancelActiveThumbnailDownload(internalId)
+                }
+            }
+        }
     }
 
     fun trimMemory(aggressive: Boolean) {
         if (aggressive) {
-            thumbQueue.clear()
-            for ((key, _) in activeThumbnailJobs.entries.toList()) {
-                cancelThumbnailKey(key)
+            val toCancel = ArrayList<Pair<Job?, String>>()
+            synchronized(thumbStateLock) {
+                lookaheadGeneration++
+                thumbQueue.clear()
+                val iter = activeThumbnailEntries.entries.iterator()
+                while (iter.hasNext()) {
+                    val (_, entry) = iter.next()
+                    entry.cancelled = true
+                    iter.remove()
+                    toCancel.add(entry.job to entry.internalId)
+                }
+            }
+            for ((job, internalId) in toCancel) {
+                job?.cancel()
+                if (job != null && internalId.isNotBlank()) {
+                    scope.launch {
+                        storageRepository.cancelActiveThumbnailDownload(internalId)
+                    }
+                }
             }
             negativeThumbCache.clear()
             storageRepository.trimThumbnailCaches(aggressive = true)
             pauseActiveJobsOnly()
         } else {
-            thumbQueue.removeBelowPriority(PRIORITY_VISIBLE_THUMB)
+            cancelLookaheadThumbnails()
             storageRepository.trimThumbnailCaches(aggressive = false)
         }
     }
@@ -324,7 +439,6 @@ class MediaPreloadManager @Inject constructor(
         if (negativeThumbCache.isSuppressed(dedupeKey)) return
         val hasThumbHandle = file.thumbnailFileId != null || !file.thumbnailRemoteFileId.isNullOrBlank()
         if (!hasThumbHandle && storageRepository.isThumbnailPermanentlyMissing(file)) return
-        if (dedupeKey in activeThumbnailKeys) return
 
         val cachedFile = file.localCachedPath?.let { File(it) }
         val hasLocalCached = cachedFile != null &&
@@ -335,7 +449,18 @@ class MediaPreloadManager @Inject constructor(
         if (!hasLocalCached && !canPreloadNow()) return
 
         startThumbWorkersIfNeeded()
-        if (thumbQueue.enqueue(dedupeKey, file, priority)) {
+        val shouldWake = synchronized(thumbStateLock) {
+            val active = activeThumbnailEntries[dedupeKey]
+            if (active != null && !active.cancelled) {
+                // Promote in-flight lookahead entry when it becomes visible so fling cancellation preserves it.
+                if (active.priority < priority) {
+                    active.priority = priority
+                }
+                return@synchronized false
+            }
+            thumbQueue.enqueue(dedupeKey, file, priority)
+        }
+        if (shouldWake) {
             thumbWakeSignal.trySend(Unit)
         }
     }

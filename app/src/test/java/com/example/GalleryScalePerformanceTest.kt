@@ -40,6 +40,7 @@ import com.example.telegram.TelegramAuthState
 import com.example.telegram.TelegramChannelInfo
 import com.example.telegram.TelegramMessageRecord
 import com.example.telegram.TelegramUserInfo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -48,6 +49,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -63,6 +65,7 @@ import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.measureNanoTime
@@ -564,9 +567,9 @@ class GalleryScalePerformanceTest {
             delay(100L)
             assertEquals(hitsAfterFirst, fakeGateway.downloadedFileIds.count { it == 1002 })
 
-            // 3. Cancel lookahead thumbnails under worker saturation (3 workers busy with visible items)
-            fakeGateway.downloadDelayMs = 120L
-            val visibleItems = (1..3).map { i ->
+            // 3. Cancel lookahead thumbnails under full worker saturation (all THUMB_WORKER_COUNT
+            //    workers deterministically held busy with visible items via a gate).
+            val visibleItems = (1..MediaPreloadManager.THUMB_WORKER_COUNT).map { i ->
                 CloudFileEntity(
                     internalId = "cf_vis_$i",
                     telegramChannelId = -1001L,
@@ -595,15 +598,36 @@ class GalleryScalePerformanceTest {
                 syncStatus = SyncStatus.SYNCED.name
             ).also { db.cloudFileDao().upsert(it) }
 
-            visibleItems.forEach {
-                preloadManager.enqueueThumbnailPreload(it, MediaPreloadManager.PRIORITY_VISIBLE_THUMB)
+            val visibleGate = CompletableDeferred<Unit>()
+            val allVisibleStarted = CompletableDeferred<Unit>()
+            val startedVisibleIds = ConcurrentHashMap.newKeySet<Int>()
+            fakeGateway.downloadDelayMs = 0L
+            fakeGateway.gatedFileIds.clear()
+            fakeGateway.gatedFileIds.addAll(visibleItems.mapNotNull { it.thumbnailFileId })
+            fakeGateway.onDownloadStarted = { fileId ->
+                if (startedVisibleIds.add(fileId) && startedVisibleIds.size == visibleItems.size) {
+                    allVisibleStarted.complete(Unit)
+                }
             }
-            delay(15L) // Let 3 workers claim the 3 visible items
-            preloadManager.enqueueThumbnailPreload(lookaheadItem, MediaPreloadManager.PRIORITY_LOOKAHEAD_THUMB)
-            preloadManager.cancelLookaheadThumbnails()
+            fakeGateway.downloadGate = visibleGate
+            try {
+                visibleItems.forEach {
+                    preloadManager.enqueueThumbnailPreload(it, MediaPreloadManager.PRIORITY_VISIBLE_THUMB)
+                }
+                withTimeout(5_000L) {
+                    allVisibleStarted.await()
+                }
+                preloadManager.enqueueThumbnailPreload(lookaheadItem, MediaPreloadManager.PRIORITY_LOOKAHEAD_THUMB)
+                preloadManager.cancelLookaheadThumbnails()
+            } finally {
+                fakeGateway.downloadGate = null
+                fakeGateway.onDownloadStarted = null
+                fakeGateway.gatedFileIds.clear()
+                visibleGate.complete(Unit)
+            }
 
             waited = 0
-            while (waited < 60 && visibleItems.any { item ->
+            while (waited < 200 && visibleItems.any { item ->
                     db.cloudFileDao().getFileById(item.internalId)?.thumbnailLocalPath == null
                 }
             ) {
@@ -644,7 +668,10 @@ private class FakeThumbGateway(
 ) : TdLibGateway {
     val downloadedFileIds = CopyOnWriteArrayList<Int>()
     val missingFileIds = mutableSetOf<Int>()
+    val gatedFileIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     @Volatile var downloadDelayMs: Long = 0L
+    @Volatile var downloadGate: CompletableDeferred<Unit>? = null
+    @Volatile var onDownloadStarted: ((Int) -> Unit)? = null
 
     private val _authState = MutableStateFlow<TelegramAuthState>(TelegramAuthState.Uninitialized)
     override val authState: StateFlow<TelegramAuthState> = _authState.asStateFlow()
@@ -679,6 +706,11 @@ private class FakeThumbGateway(
     override suspend fun getMessageLink(chatId: Long, messageId: Long) = Result.success("")
 
     override suspend fun downloadFile(fileId: Int, priority: Int): Result<String> {
+        val gate = downloadGate
+        if (gate != null && fileId in gatedFileIds) {
+            onDownloadStarted?.invoke(fileId)
+            gate.await()
+        }
         val delayMs = downloadDelayMs
         if (delayMs > 0L) delay(delayMs)
         downloadedFileIds.add(fileId)
