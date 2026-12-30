@@ -385,6 +385,12 @@ class MediaStoreReliabilityTest {
             wdb.execSQL("DROP TABLE IF EXISTS `cloud_duplicate_scan_checkpoints`")
             wdb.execSQL("DROP TABLE IF EXISTS `cloud_duplicate_delete_logs`")
             wdb.execSQL("DROP TABLE IF EXISTS `transfer_records`")
+            wdb.execSQL("DROP TABLE IF EXISTS `search_index_fts`")
+            wdb.execSQL("DROP TABLE IF EXISTS `search_index_entries`")
+            wdb.execSQL("DROP TABLE IF EXISTS `search_index_state`")
+            wdb.execSQL("DROP TABLE IF EXISTS `search_index_meta`")
+            wdb.execSQL("DROP TABLE IF EXISTS `takeout_import_jobs`")
+            wdb.execSQL("DROP TABLE IF EXISTS `takeout_import_entries`")
             wdb.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS `transfer_records` (
@@ -442,7 +448,9 @@ class MediaStoreReliabilityTest {
                 CloudDatabase.MIGRATION_9_10,
                 CloudDatabase.MIGRATION_10_11,
                 CloudDatabase.MIGRATION_11_12,
-                CloudDatabase.MIGRATION_12_13
+                CloudDatabase.MIGRATION_12_13,
+                CloudDatabase.MIGRATION_13_14,
+                CloudDatabase.MIGRATION_14_15
             )
             .allowMainThreadQueries()
             .build()
