@@ -281,7 +281,7 @@ object VideoMetadataExtractor {
                 scheme == ContentResolver.SCHEME_CONTENT && uri != null -> {
                     "Device Storage (${uri.authority ?: "MediaStore"})"
                 }
-                scheme == "http" || scheme == "https" -> uri?.host?.let { "Remote Stream ($it)" }
+                scheme == "http" || scheme == "https" -> uri.host?.let { "Remote Stream ($it)" }
                 else -> null
             }
         }

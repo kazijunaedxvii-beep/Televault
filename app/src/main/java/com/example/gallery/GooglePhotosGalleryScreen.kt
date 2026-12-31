@@ -3989,8 +3989,6 @@ private fun UnifiedGallerySquareTileContent(
     @Suppress("UNUSED_EXPRESSION")
     suppressWaveReveal
 
-    var hasLoadedOnce by remember(item.stableKey, activeCacheKey) { mutableStateOf(false) }
-
     val tileShape = if (isSelected) SelectedTileShape else RectangleShape
     val placeholderColor = colors.surfaceMuted
     val tileContainerBg = if (isSelected) {
@@ -3999,11 +3997,7 @@ private fun UnifiedGallerySquareTileContent(
         placeholderColor
     }
 
-    val isTileReady = hasLoadedOnce || coilLoadFailed || isPermMissing
     val latestItem by rememberUpdatedState(item)
-    val latestSelectionMode by rememberUpdatedState(selectionMode)
-    val latestIsSelected by rememberUpdatedState(isSelected)
-    val latestIsTileReady by rememberUpdatedState(isTileReady)
     val latestOnItemClick by rememberUpdatedState(onItemClick)
     val latestOnItemLongClick by rememberUpdatedState(onItemLongClick)
 
@@ -4019,15 +4013,9 @@ private fun UnifiedGallerySquareTileContent(
             }
             .combinedClickable(
                 onClick = {
-                    if (latestSelectionMode && !latestIsTileReady && !latestIsSelected) {
-                        return@combinedClickable
-                    }
                     latestOnItemClick(latestItem)
                 },
                 onLongClick = {
-                    if (!latestIsTileReady) {
-                        return@combinedClickable
-                    }
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     latestOnItemLongClick(latestItem)
                 }
@@ -4047,7 +4035,6 @@ private fun UnifiedGallerySquareTileContent(
             smoothReveal = false,
             externalAlphaProvider = null,
             onSuccess = {
-                hasLoadedOnce = true
                 coilLoadFailed = false
             },
             onError = {
