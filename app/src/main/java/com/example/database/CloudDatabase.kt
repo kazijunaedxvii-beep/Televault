@@ -21,18 +21,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CloudFileFingerprintEntity::class,
         CloudDuplicateScanCheckpointEntity::class,
         CloudDuplicateDeleteLogEntity::class,
-        com.example.people.data.PersonEntity::class,
-        com.example.people.data.FaceInstanceEntity::class,
-        com.example.people.data.FaceScanStateEntity::class,
-        com.example.people.data.FaceScanMetaEntity::class,
-        com.example.search.index.SearchIndexEntryEntity::class,
-        com.example.search.index.SearchIndexFtsEntity::class,
-        com.example.search.index.SearchIndexStateEntity::class,
-        com.example.search.index.SearchIndexMetaEntity::class,
         com.example.takeout.TakeoutImportJobEntity::class,
         com.example.takeout.TakeoutImportEntryEntity::class
     ],
-    version = 15,
+    version = 16,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -50,8 +42,6 @@ abstract class CloudDatabase : RoomDatabase() {
     abstract fun cloudFileFingerprintDao(): CloudFileFingerprintDao
     abstract fun cloudDuplicateCheckpointDao(): CloudDuplicateCheckpointDao
     abstract fun cloudDuplicateDeleteLogDao(): CloudDuplicateDeleteLogDao
-    abstract fun peopleDao(): com.example.people.data.PeopleDao
-    abstract fun searchIndexDao(): com.example.search.index.SearchIndexDao
     abstract fun takeoutImportDao(): com.example.takeout.TakeoutImportDao
 
     companion object {
@@ -546,6 +536,36 @@ abstract class CloudDatabase : RoomDatabase() {
                     "CREATE INDEX IF NOT EXISTS `index_takeout_import_entries_sha256Hash` " +
                         "ON `takeout_import_entries` (`sha256Hash`)"
                 )
+            }
+        }
+
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Drop obsolete OCR / object-search FTS triggers and tables safely
+                db.execSQL("DROP TRIGGER IF EXISTS `room_fts_content_sync_search_index_fts_BEFORE_UPDATE`")
+                db.execSQL("DROP TRIGGER IF EXISTS `room_fts_content_sync_search_index_fts_BEFORE_DELETE`")
+                db.execSQL("DROP TRIGGER IF EXISTS `room_fts_content_sync_search_index_fts_AFTER_UPDATE`")
+                db.execSQL("DROP TRIGGER IF EXISTS `room_fts_content_sync_search_index_fts_AFTER_INSERT`")
+                db.execSQL("DROP TABLE IF EXISTS `search_index_fts`")
+                db.execSQL("DROP INDEX IF EXISTS `index_search_index_entries_sourceKey`")
+                db.execSQL("DROP INDEX IF EXISTS `index_search_index_entries_cloudInternalId`")
+                db.execSQL("DROP INDEX IF EXISTS `index_search_index_entries_sourceKind_pageNumber`")
+                db.execSQL("DROP TABLE IF EXISTS `search_index_entries`")
+                db.execSQL("DROP INDEX IF EXISTS `index_search_index_state_status`")
+                db.execSQL("DROP TABLE IF EXISTS `search_index_state`")
+                db.execSQL("DROP TABLE IF EXISTS `search_index_meta`")
+
+                // Drop obsolete People / Face recognition tables and indexes safely
+                db.execSQL("DROP INDEX IF EXISTS `index_face_instances_photoKey`")
+                db.execSQL("DROP INDEX IF EXISTS `index_face_instances_personId`")
+                db.execSQL("DROP INDEX IF EXISTS `index_face_instances_personId_photoTimestampMs`")
+                db.execSQL("DROP TABLE IF EXISTS `face_instances`")
+                db.execSQL("DROP INDEX IF EXISTS `index_face_scan_state_scanStatus`")
+                db.execSQL("DROP TABLE IF EXISTS `face_scan_state`")
+                db.execSQL("DROP TABLE IF EXISTS `face_scan_meta`")
+                db.execSQL("DROP INDEX IF EXISTS `index_people_isHidden`")
+                db.execSQL("DROP INDEX IF EXISTS `index_people_faceCount`")
+                db.execSQL("DROP TABLE IF EXISTS `people`")
             }
         }
 

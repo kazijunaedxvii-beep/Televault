@@ -32,59 +32,16 @@
 }
 -keep @androidx.hilt.work.HiltWorker class * { *; }
 -keep class com.example.backup.** { *; }
--keep class com.example.people.** { *; }
 
-# Keep bundled ML Kit Face Detection & internal Firebase registrars
--keep class com.google.mlkit.** { *; }
--dontwarn com.google.mlkit.**
--keep class com.google.android.gms.internal.mlkit_vision_face.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_face.**
--keep class com.google.android.gms.internal.mlkit_vision_face_bundled.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_face_bundled.**
--keep class com.google.android.gms.vision.** { *; }
--dontwarn com.google.android.gms.vision.**
--keep class com.google.android.odml.** { *; }
--dontwarn com.google.android.odml.**
--keepclassmembers class * {
-    @com.google.mlkit.** <methods>;
-}
+# Keep Firebase ComponentRegistrars (used by Firebase AI Logic / App Check)
 -keep class * implements com.google.firebase.components.ComponentRegistrar {
     public <init>();
 }
 
-# Keep LiteRT / TensorFlow Lite JNI Interpreter classes
--keep class com.google.ai.edge.litert.** { *; }
--dontwarn com.google.ai.edge.litert.**
--keep class org.tensorflow.lite.** { *; }
--keepclassmembers class org.tensorflow.lite.** { *; }
--dontwarn org.tensorflow.lite.**
-
-# Keep ML Kit Text Recognition (Latin) bundled classes
--keep class com.google.mlkit.vision.text.** { *; }
--dontwarn com.google.mlkit.vision.text.**
--keep class com.google.android.gms.internal.mlkit_vision_text_common.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_text_common.**
--keep class com.google.android.gms.internal.mlkit_vision_text_bundled_common.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_text_bundled_common.**
-
-# Keep Tesseract4Android & Leptonica JNI classes
--keep class com.googlecode.tesseract.android.** { *; }
--keepclassmembers class com.googlecode.tesseract.android.** { *; }
--dontwarn com.googlecode.tesseract.android.**
--keep class com.googlecode.leptonica.android.** { *; }
--keepclassmembers class com.googlecode.leptonica.android.** { *; }
--dontwarn com.googlecode.leptonica.android.**
--keep class com.example.search.index.** { *; }
-
-# Keep ML Kit Image Labeling (bundled on-device model)
--keep class com.google.mlkit.vision.label.** { *; }
--dontwarn com.google.mlkit.vision.label.**
--keep class com.google.android.gms.internal.mlkit_vision_label.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_label.**
--keep class com.google.android.gms.internal.mlkit_vision_label_common.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_label_common.**
--keep class com.google.android.gms.internal.mlkit_vision_label_bundled_common.** { *; }
--dontwarn com.google.android.gms.internal.mlkit_vision_label_bundled_common.**
+# Keep Room generated database implementations safe under R8
+-keep class * extends androidx.room.RoomDatabase
+-dontwarn androidx.room.paging.**
+-dontwarn androidx.media3.**
 
 # Keep Google Takeout import worker, entities, and sidecar matcher
 -keep class com.example.takeout.** { *; }

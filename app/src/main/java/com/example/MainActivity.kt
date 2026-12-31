@@ -368,8 +368,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                         id: String,
                         scope: ViewerScope,
                         albumId: String? = null,
-                        initialPage: Int = 0,
-                        highlightQuery: String? = null
+                        initialPage: Int = 0
                     ) {
                         val candidate = viewModel.allFiles.value.find { it.internalId == id }
                             ?: viewModel.vaultFiles.value.find { it.internalId == id }
@@ -396,8 +395,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             internalId = id,
                             scope = scope.name,
                             albumId = albumId,
-                            initialPage = initialPage,
-                            highlightQuery = highlightQuery
+                            initialPage = initialPage
                         )
                         navController.navigate(targetRoute) {
                             launchSingleTop = true
@@ -523,8 +521,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val freeSpaceSummary by viewModel.freeSpaceSummary.collectAsStateWithLifecycle()
                                 val duplicateScanState by viewModel.deviceDuplicateScanState.collectAsStateWithLifecycle()
                                 val profilePhotoPath by viewModel.profilePhotoPath.collectAsStateWithLifecycle()
-                                val peopleUiState by viewModel.peopleUiState.collectAsStateWithLifecycle()
-                                val selectedPersonPhotoKeys by viewModel.selectedPersonPhotoKeys.collectAsStateWithLifecycle()
 
                                 HomeScreen(
                                     allFiles = allFiles,
@@ -677,15 +673,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onRemoveBackupFolder = viewModel::removeBackupFolder,
                                     onFreeSpaceMediaStoreDeleted = viewModel::onMediaStoreFreeSpaceCompleted,
                                     onFreeSpaceSafDelete = viewModel::executeSafFreeSpaceCleanup,
-                                    onSetPhotoGridColumns = viewModel::setPhotoGridColumns,
-                                    peopleUiState = peopleUiState,
-                                    selectedPersonPhotoKeys = selectedPersonPhotoKeys,
-                                    onSelectPerson = viewModel::selectPerson,
-                                    onRenamePerson = viewModel::renamePerson,
-                                    onMergePeople = viewModel::mergePeople,
-                                    onHidePerson = viewModel::hidePerson,
-                                    onRemovePhotoFromPerson = viewModel::removePhotoFromPerson,
-                                    onRequestPeopleScan = viewModel::requestPeopleScan
+                                    onSetPhotoGridColumns = viewModel::setPhotoGridColumns
                                 )
                             }
 
@@ -709,8 +697,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val unifiedGalleryTimeline by viewModel.unifiedGalleryTimeline.collectAsStateWithLifecycle()
                                 val galleryBackupOverlays by viewModel.galleryBackupOverlays.collectAsStateWithLifecycle()
                                 val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
-                                val peopleUiState by viewModel.peopleUiState.collectAsStateWithLifecycle()
-                                val selectedPersonPhotoKeys by viewModel.selectedPersonPhotoKeys.collectAsStateWithLifecycle()
 
                                 PhotosScreen(
                                     photos = images,
@@ -804,15 +790,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onRollbackHiddenCloudFiles = viewModel::rollbackHiddenCloudFiles,
                                     onReportBrokenDeviceUri = viewModel::reportBrokenDeviceMediaUri,
                                     onNotifyUser = viewModel::emitGalleryMessage,
-                                    onBack = { navController.popBackStack() },
-                                    peopleUiState = peopleUiState,
-                                    selectedPersonPhotoKeys = selectedPersonPhotoKeys,
-                                    onSelectPerson = viewModel::selectPerson,
-                                    onRenamePerson = viewModel::renamePerson,
-                                    onMergePeople = viewModel::mergePeople,
-                                    onHidePerson = viewModel::hidePerson,
-                                    onRemovePhotoFromPerson = viewModel::removePhotoFromPerson,
-                                    onRequestPeopleScan = viewModel::requestPeopleScan
+                                    onBack = { navController.popBackStack() }
                                 )
                             }
 
@@ -1293,7 +1271,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                             onOpenExternal = viewModel::openFileExternally,
                                             onBackupLocalFile = viewModel::backupLocalFile,
                                             initialPage = route.initialPage,
-                                            highlightQuery = route.highlightQuery,
                                             castUiState = castUiState,
                                             castController = viewModel.castMediaController
                                         )
@@ -1356,7 +1333,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         onOpenExternal = viewModel::openFileExternally,
                                         onBackupLocalFile = viewModel::backupLocalFile,
                                         initialPage = route.initialPage,
-                                        highlightQuery = route.highlightQuery,
                                         castUiState = castUiState,
                                         castController = viewModel.castMediaController
                                     )
@@ -1538,9 +1514,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val allFiles by viewModel.allFiles.collectAsStateWithLifecycle()
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
                                 val audioTrackMetaMap by viewModel.audioTrackMetaMap.collectAsStateWithLifecycle()
-                                val contentIndexMeta by viewModel.contentIndexMeta.collectAsStateWithLifecycle()
-                                val contentIndexActive by viewModel.contentIndexActive.collectAsStateWithLifecycle()
-                                val banglaTessStatus by viewModel.banglaTessStatus.collectAsStateWithLifecycle()
                                 SmartSearchScreen(
                                     allFiles = allFiles,
                                     folders = folders,
@@ -1551,30 +1524,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onShareMultiple = viewModel::shareMultipleFiles,
                                     onDeleteFiles = viewModel::moveToRecycleBin,
                                     onRequestThumb = viewModel::ensureThumbnail,
-                                    audioTrackMetaMap = audioTrackMetaMap,
-                                    contentIndexMeta = contentIndexMeta,
-                                    contentIndexActive = contentIndexActive,
-                                    banglaTessStatus = banglaTessStatus,
-                                    onSearchInsideFiles = { query, scope -> viewModel.searchInsideFiles(query, scope) },
-                                    onOpenContentMatch = { id, page, query ->
-                                        openMediaViewer(
-                                            id = id,
-                                            scope = ViewerScope.DRIVE,
-                                            initialPage = page,
-                                            highlightQuery = query
-                                        )
-                                    },
-                                    onOpenLocalContentMatch = { uniqueKey ->
-                                        navController.navigate(DeviceMediaViewerRoute(uniqueKey, null)) {
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    onStartContentIndexing = { viewModel.startContentIndexing(requireBatteryNotLow = false) },
-                                    onStopContentIndexing = viewModel::stopContentIndexing,
-                                    onImportBanglaTessData = viewModel::importBanglaTessData,
-                                    onDownloadBanglaTessDataWifi = viewModel::downloadBanglaTessDataWifi,
-                                    onRemoveBanglaTessData = viewModel::removeBanglaTessData,
-                                    onClearContentIndex = viewModel::clearContentIndex
+                                    audioTrackMetaMap = audioTrackMetaMap
                                 )
                             }
 

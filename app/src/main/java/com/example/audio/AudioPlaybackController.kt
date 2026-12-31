@@ -826,13 +826,17 @@ class AudioPlaybackController @Inject constructor(
                 current.copy(trackMetadataMap = merged)
             }
 
-            // Batch updates to prevent recomposition storms on large (1,000+ track) libraries.
+            // Batch updates smoothly: emit the first viewport-sized batch (40 tracks) immediately
+            // so Music feels instant on first install, then chunk remaining tracks in batches of 40
+            // to prevent recomposition storms on 1,000+ track libraries.
             val pendingBatch = LinkedHashMap<String, AudioTrackMeta>()
             var lastFlushMs = System.currentTimeMillis()
+            var flushedCount = 0
             fun flushBatch() {
                 if (pendingBatch.isEmpty()) return
                 val snapshot = LinkedHashMap(pendingBatch)
                 pendingBatch.clear()
+                flushedCount += snapshot.size
                 lastFlushMs = System.currentTimeMillis()
                 _state.update { current ->
                     val updatedMap = current.trackMetadataMap.toMutableMap()
@@ -857,7 +861,9 @@ class AudioPlaybackController @Inject constructor(
                 val meta = audioMetadataReader.readMetadata(track, forceVerify = forceRefresh)
                 pendingBatch[track.internalId] = meta
                 val now = System.currentTimeMillis()
-                if (pendingBatch.size >= 8 || now - lastFlushMs >= 120L) {
+                val batchTarget = 40
+                val flushIntervalMs = if (flushedCount == 0) 150L else 250L
+                if (pendingBatch.size >= batchTarget || now - lastFlushMs >= flushIntervalMs) {
                     flushBatch()
                 }
             }
@@ -877,7 +883,8 @@ class AudioPlaybackController @Inject constructor(
         streamBackfillJob?.cancel()
         streamBackfillJob = scope.launch(Dispatchers.IO) {
             if (!forceRefresh) {
-                delay(150L)
+                // Defer remote tag backfill slightly so first-install UI & playback startup stay snappy.
+                delay(450L)
             }
             val candidates = tracks.filter { track ->
                 !track.isDeleted &&

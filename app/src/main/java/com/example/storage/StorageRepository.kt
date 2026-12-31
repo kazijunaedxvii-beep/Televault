@@ -2849,8 +2849,8 @@ class StorageRepository @Inject constructor(
                             expectedSha256 = entity.sha256Hash,
                             verifySha256 = !entity.isClientEncrypted && entity.sha256Hash.isNotBlank() && entity.fileSize <= 32L * 1024L * 1024L
                         )
-                    if (isAlreadyVerified) {
-                        val size = cachedFile!!.length().coerceAtLeast(rec.totalBytes)
+                    if (isAlreadyVerified && cachedFile != null) {
+                        val size = cachedFile.length().coerceAtLeast(rec.totalBytes)
                         transferRecordDao.upsert(
                             rec.copy(
                                 transferredBytes = size,

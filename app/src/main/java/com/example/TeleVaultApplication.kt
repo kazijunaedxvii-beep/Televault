@@ -79,6 +79,11 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
         deviceMediaRepository.ensureObserving()
         backupFolderMonitor.startObserving()
         appScope.launch {
+            runCatching {
+                val wm = androidx.work.WorkManager.getInstance(this@TeleVaultApplication)
+                wm.cancelUniqueWork("televault_people_face_scan")
+                wm.cancelUniqueWork("televault_content_search_index")
+            }
             storageRepository.cleanupOrphanedUploadTempFiles()
             storageRepository.cleanupTemporaryViewingCachesOnStartup()
             storageRepository.reconcileInterruptedDownloadsOnStartup()

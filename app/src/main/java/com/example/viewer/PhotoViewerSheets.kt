@@ -562,9 +562,9 @@ fun PhotoVaultVerifyDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (pinError != null) {
+                pinError?.let { errorMessage ->
                     Text(
-                        text = pinError!!,
+                        text = errorMessage,
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,

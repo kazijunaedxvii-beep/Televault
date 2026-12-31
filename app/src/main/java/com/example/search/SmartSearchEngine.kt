@@ -1,6 +1,5 @@
 package com.example.search
 
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
@@ -9,15 +8,7 @@ import com.example.database.CloudFileEntity
 import com.example.database.VirtualFolderEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -46,18 +37,21 @@ data class LocalContentExtractionResult(
 )
 
 /**
- * Pure search & filter matcher operating over filenames, relative folder paths, MIME categories,
- * local EXIF metadata, PDF text/summary, and optional AI labels.
+ * Pure search & filter matcher operating over filenames, relative folder paths,
+ * folder names, MIME categories, date ranges, and EXIF camera summary.
  */
 object SmartSearchEngine {
+    private val whitespaceRegex = Regex("\\s+")
+
     fun filterFiles(
         files: List<CloudFileEntity>,
         folders: List<VirtualFolderEntity>,
-        query: SearchFilterQuery
+        query: SearchFilterQuery,
+        extraTextById: (CloudFileEntity) -> String? = { null }
     ): List<CloudFileEntity> {
         val foldersById = folders.associateBy { it.folderId }
         val normalizedTerms = query.text.trim().lowercase()
-            .split(Regex("\\s+"))
+            .split(whitespaceRegex)
             .filter { it.isNotBlank() }
 
         return files.filter { file ->
@@ -82,14 +76,16 @@ object SmartSearchEngine {
             if (normalizedTerms.isEmpty()) return@filter true
 
             val folderName = file.folderId?.let { foldersById[it]?.name }.orEmpty()
+            val extra = extraTextById(file).orEmpty()
             val haystack = buildString {
                 append(file.originalFilename).append(' ')
                 append(file.relativePath.orEmpty()).append(' ')
                 append(folderName).append(' ')
                 append(file.mimeType).append(' ')
-                append(file.ocrText.orEmpty()).append(' ')
-                append(file.aiLabels.orEmpty()).append(' ')
                 append(file.exifSummary.orEmpty())
+                if (extra.isNotBlank()) {
+                    append(' ').append(extra)
+                }
             }.lowercase()
 
             normalizedTerms.all { term -> haystack.contains(term) }
@@ -99,16 +95,10 @@ object SmartSearchEngine {
 
 @Singleton
 class ContentIndexer @Inject constructor() {
-    private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .build()
-    }
 
     /**
-     * Extracts real on-device EXIF camera details, text files content, or PDF page metrics
-     * strictly from actual file bytes — never fabricates AI captions when no cloud model is enabled.
+     * Extracts lightweight on-device EXIF camera details and PDF page metrics
+     * strictly from file metadata headers without OCR or object detection.
      */
     suspend fun extractOnDeviceMetadata(
         file: File,
@@ -143,19 +133,18 @@ class ContentIndexer @Inject constructor() {
                 }
                 if (parts.isNotEmpty()) {
                     exifSummary = parts.joinToString(" • ")
-                    if (camTag(make, model) != null) tags.add(camTag(make, model)!!)
+                    camTag(make, model)?.let { tags.add(it) }
                 }
             }
             if (originalName.contains("screenshot", ignoreCase = true)) tags.add("screenshot")
             if (originalName.contains("scan", ignoreCase = true)) tags.add("document")
 
-            // Compute basic color tone tag directly from downsampled pixel luminance
             runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
-                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
-                if (bmp != null) {
-                    if (bmp.width > bmp.height) tags.add("landscape") else if (bmp.height > bmp.width) tags.add("portrait")
-                    bmp.recycle()
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    if (opts.outWidth > opts.outHeight) tags.add("landscape")
+                    else if (opts.outHeight > opts.outWidth) tags.add("portrait")
                 }
             }
         } else if (mimeType.equals("application/pdf", ignoreCase = true) || originalName.endsWith(".pdf", true)) {
@@ -167,23 +156,6 @@ class ContentIndexer @Inject constructor() {
                         tags.add("$pages pages")
                         extractedText = "PDF document ($pages page${if (pages == 1) "" else "s"})"
                     }
-                }
-            }
-        } else if (mimeType.startsWith("text/", ignoreCase = true) ||
-            originalName.endsWith(".txt", true) ||
-            originalName.endsWith(".md", true) ||
-            originalName.endsWith(".csv", true) ||
-            originalName.endsWith(".json", true)
-        ) {
-            runCatching {
-                val snippet = file.inputStream().bufferedReader().use { reader ->
-                    val chars = CharArray(1200)
-                    val read = reader.read(chars)
-                    if (read > 0) String(chars, 0, read).trim() else ""
-                }
-                if (snippet.isNotBlank()) {
-                    extractedText = snippet
-                    tags.add("text")
                 }
             }
         }
@@ -198,80 +170,5 @@ class ContentIndexer @Inject constructor() {
     private fun camTag(make: String?, model: String?): String? {
         val v = listOfNotNull(make, model).joinToString(" ").trim()
         return v.takeIf { it.isNotBlank() }
-    }
-
-    /**
-     * Optional user-authorized Gemini cloud semantic analysis (runs only when user explicitly opts in
-     * and provides a Gemini API key after reading the privacy notice).
-     */
-    suspend fun enrichImageWithUserGeminiKey(
-        imageFile: File,
-        geminiApiKey: String
-    ): Result<String> = withContext(Dispatchers.IO) {
-        if (geminiApiKey.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("No Gemini API key configured"))
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-        val bmp = BitmapFactory.decodeFile(imageFile.absolutePath, opts)
-            ?: return@withContext Result.failure(IllegalStateException("Unable to decode image"))
-        val jpegBytes = ByteArrayOutputStream().use { out ->
-            bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
-            bmp.recycle()
-            out.toByteArray()
-        }
-        val base64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
-
-        val requestJson = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put(
-                        "parts",
-                        JSONArray()
-                            .put(
-                                JSONObject().put(
-                                    "text",
-                                    "List up to 8 concise comma-separated search tags describing objects, scene, and any visible text in this image."
-                                )
-                            )
-                            .put(
-                                JSONObject().put(
-                                    "inline_data",
-                                    JSONObject()
-                                        .put("mime_type", "image/jpeg")
-                                        .put("data", base64)
-                                )
-                            )
-                    )
-                )
-            )
-        }
-
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$geminiApiKey"
-        val request = Request.Builder()
-            .url(url)
-            .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        runCatching {
-            httpClient.newCall(request).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Gemini API HTTP ${resp.code}")
-                }
-                val root = JSONObject(bodyStr)
-                val candidates = root.optJSONArray("candidates")
-                val text = candidates
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    ?.trim()
-                    .orEmpty()
-                if (text.isBlank()) throw IllegalStateException("Empty Gemini response")
-                text
-            }
-        }
     }
 }

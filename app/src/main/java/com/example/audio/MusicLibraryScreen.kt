@@ -582,7 +582,8 @@ fun MusicLibraryScreen(
                     ) {
                         items(
                             items = visibleTracks,
-                            key = { it.id }
+                            key = { it.id },
+                            contentType = { "music_track_row" }
                         ) { track ->
                             val isActive = track.id == activeTrack?.id
                             val isSelected = track.id in selectedIds

@@ -31,8 +31,7 @@ data class MediaViewerRoute(
     val internalId: String,
     val scope: String = ViewerScope.PHOTOS.name,
     val albumId: String? = null,
-    val initialPage: Int = 0,
-    val highlightQuery: String? = null
+    val initialPage: Int = 0
 )
 
 @Serializable

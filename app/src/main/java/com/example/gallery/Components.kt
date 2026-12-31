@@ -1578,7 +1578,7 @@ fun ShareOptionsBottomSheet(
                     }
                     shareLink != null -> {
                         Text(
-                            text = shareLink!!,
+                            text = shareLink.orEmpty(),
                             fontFamily = RobotoBoldFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,

@@ -93,9 +93,6 @@ android {
       useLegacyPackaging = true
     }
   }
-  androidResources {
-    noCompress += listOf("tflite", "traineddata")
-  }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
@@ -184,12 +181,6 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.tdlib.android.core)
-  implementation(libs.haze)
-  implementation(libs.mlkit.face.detection)
-  implementation(libs.mlkit.text.recognition)
-  implementation(libs.mlkit.image.labeling)
-  implementation(libs.tesseract4android)
-  implementation(libs.litert)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.play.services.cast.framework)
   implementation(libs.androidx.mediarouter)

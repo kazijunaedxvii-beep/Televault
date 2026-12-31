@@ -402,9 +402,10 @@ fun PrivateVaultScreen(
                                     .testTag("vault_confirm_pin_input")
                             )
                         }
-                        if (!pinError.isNullOrBlank()) {
+                        val activePinError = pinError
+                        if (!activePinError.isNullOrBlank()) {
                             Text(
-                                text = pinError!!,
+                                text = activePinError,
                                 fontFamily = RobotoBoldFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
@@ -1082,7 +1083,7 @@ fun DocumentScannerScreen(
                     .padding(12.dp)
             ) {
                 Text(
-                    text = cameraDeniedMessage!!,
+                    text = cameraDeniedMessage.orEmpty(),
                     fontFamily = RobotoBoldFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp,

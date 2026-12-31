@@ -673,7 +673,8 @@ class MediaRepository @Inject constructor(
             val dupIds = ArrayList<String>()
             val groupedByUri = validRows
                 .filter { !it.localUri.isNullOrBlank() && it.trashedAt == null }
-                .groupBy { it.localUri!!.trim() }
+                .groupBy { it.localUri.orEmpty().trim() }
+                .filterKeys { it.isNotEmpty() }
             for ((_, group) in groupedByUri) {
                 if (group.size <= 1) continue
                 val keeper = group.maxWithOrNull(

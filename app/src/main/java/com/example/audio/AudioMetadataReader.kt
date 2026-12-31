@@ -1090,8 +1090,9 @@ class AudioMetadataReader @Inject constructor(
                     }
                 }
                 sourceUri != null -> {
-                    if (sourceUri.scheme == "file" && sourceUri.path != null) {
-                        val f = File(sourceUri.path!!)
+                    val uriPath = sourceUri.path
+                    if (sourceUri.scheme == "file" && !uriPath.isNullOrBlank()) {
+                        val f = File(uriPath)
                         if (f.exists()) {
                             RangeByteSourceFactory.createForFile(f).use { rbs ->
                                 AudioTagReader.parse(rbs).toParsedAudioTags()

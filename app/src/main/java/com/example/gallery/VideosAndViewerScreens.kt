@@ -825,9 +825,9 @@ fun VideosScreen(
                     val statusLabel = when (statusUi) {
                         VideoBackupUiStatus.BACKED_UP -> "Backed Up"
                         VideoBackupUiStatus.UPLOADING -> {
-                            val pct = if ((matchingPending?.fileSize ?: 0L) > 0L) {
-                                ((matchingPending!!.bytesUploaded * 100L) / matchingPending.fileSize).toInt().coerceIn(0, 100)
-                            } else 0
+                            val pct = matchingPending?.takeIf { it.fileSize > 0L }?.let { pending ->
+                                ((pending.bytesUploaded * 100L) / pending.fileSize).toInt().coerceIn(0, 100)
+                            } ?: 0
                             "Uploading $pct%"
                         }
                         VideoBackupUiStatus.QUEUED -> "Queued"
@@ -1200,7 +1200,6 @@ fun MediaViewerScreen(
     onOpenExternal: (String) -> Unit = onShareFileIntent,
     onBackupLocalFile: (String) -> Unit = {},
     initialPage: Int = 0,
-    highlightQuery: String? = null,
     castUiState: com.example.cast.CastUiState = com.example.cast.CastUiState(),
     castController: com.example.cast.CastMediaController? = null
 ) {
@@ -1918,7 +1917,6 @@ fun MediaViewerScreen(
                                     cloudPdfStream = activePdfStreamTarget,
                                     onOpenCloudPdfProxy = onOpenCloudPdfProxy,
                                     initialPage = if (pageFile.internalId == targetId) initialPage else 0,
-                                    highlightQuery = if (pageFile.internalId == targetId) highlightQuery else null,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -1945,7 +1943,6 @@ fun MediaViewerScreen(
                                         }
                                     },
                                     initialPage = if (pageFile.internalId == targetId) initialPage else 0,
-                                    highlightQuery = if (pageFile.internalId == targetId) highlightQuery else null,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -2403,12 +2400,6 @@ fun MediaViewerScreen(
                 if (!activeFile.exifSummary.isNullOrBlank()) {
                     MetadataRow("Camera / EXIF", activeFile.exifSummary)
                 }
-                if (!activeFile.aiLabels.isNullOrBlank()) {
-                    MetadataRow("Indexed Tags", activeFile.aiLabels)
-                }
-                if (!activeFile.ocrText.isNullOrBlank()) {
-                    MetadataRow("Indexed Text", activeFile.ocrText)
-                }
                 if (!activeFile.conflictNote.isNullOrBlank()) {
                     MetadataRow("Sync Note", activeFile.conflictNote)
                 }
@@ -2420,7 +2411,7 @@ fun MediaViewerScreen(
                     Icon(Icons.Default.AutoAwesome, null, tint = colors.accent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Scan Metadata / Search Index",
+                        text = "Scan Camera / EXIF Metadata",
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,

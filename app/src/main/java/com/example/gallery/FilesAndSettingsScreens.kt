@@ -348,12 +348,13 @@ fun FilesScreen(
             }
             FilesNavTab.DOCUMENT -> allFiles.filter { it.isDedicatedDocument }
             FilesNavTab.ALL_FILES -> allFiles
-            FilesNavTab.RECENT -> allFiles.sortedByDescending { maxOf(it.lastViewedAt ?: 0L, it.uploadTimestamp) }
+            FilesNavTab.RECENT -> allFiles.sortedByDescending { maxOf(it.lastViewedAt, it.uploadTimestamp) }
         }
         val filtered = if (searchQuery.isNotBlank()) {
             scoped.filter {
                 it.originalFilename.contains(searchQuery, ignoreCase = true) ||
-                    it.ocrText?.contains(searchQuery, ignoreCase = true) == true
+                    it.relativePath?.contains(searchQuery, ignoreCase = true) == true ||
+                    it.mimeType.contains(searchQuery, ignoreCase = true)
             }
         } else {
             scoped

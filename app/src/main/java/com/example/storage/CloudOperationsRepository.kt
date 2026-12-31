@@ -457,7 +457,7 @@ class CloudOperationsRepository @Inject constructor(
 
     suspend fun enrichFileSearchMetadata(
         internalId: String,
-        useCloudGeminiIfConfigured: Boolean
+        @Suppress("UNUSED_PARAMETER") useCloudGeminiIfConfigured: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
         val file = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
@@ -465,24 +465,15 @@ class CloudOperationsRepository @Inject constructor(
             ?: return@withContext Result.failure(IllegalStateException("Download file first to inspect metadata"))
 
         val extracted = contentIndexer.extractOnDeviceMetadata(local, file.mimeType, file.originalFilename)
-        var aiTags = extracted.visualTags
-        if (useCloudGeminiIfConfigured && file.isImage) {
-            val apiKey = cryptoManager.readEncryptedString(KeystoreCryptoManager.KEY_GEMINI_API_KEY)
-            if (!apiKey.isNullOrBlank()) {
-                contentIndexer.enrichImageWithUserGeminiKey(local, apiKey).onSuccess { geminiTags ->
-                    aiTags = geminiTags
-                }
-            }
-        }
         cloudFileDao.updateSearchEnrichment(
             internalId = internalId,
-            ocrText = extracted.extractedTextOrSummary ?: file.ocrText,
-            aiLabels = aiTags ?: file.aiLabels,
+            ocrText = file.ocrText,
+            aiLabels = file.aiLabels,
             exifSummary = extracted.exifSummary ?: file.exifSummary
         )
-        val summary = listOfNotNull(extracted.exifSummary, aiTags, extracted.extractedTextOrSummary)
-            .joinToString(" • ")
-            .ifBlank { "No additional EXIF or document metadata found" }
+        val summary = extracted.exifSummary
+            ?: extracted.extractedTextOrSummary
+            ?: "No additional EXIF metadata found"
         Result.success(summary)
     }
 

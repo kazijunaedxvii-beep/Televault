@@ -134,7 +134,7 @@ class TeleVaultFeaturesTest {
     }
 
     @Test
-    fun `smart search filters across text exif ocr folders dates favorites and excludes vault or deleted`() {
+    fun `smart search filters across filename exif folders dates favorites music metadata and excludes ocr ai vault or deleted`() {
         val folders = listOf(VirtualFolderEntity("fld_tax", "Taxes", null, 100L))
         val files = listOf(
             CloudFileEntity(
@@ -152,6 +152,9 @@ class TeleVaultFeaturesTest {
             CloudFileEntity(
                 "4", -1L, 4L, 4, null, "Deleted_Mountain.jpg", "image/jpeg", 900L, "h4", 8_000L,
                 isDeleted = true
+            ),
+            CloudFileEntity(
+                "5", -1L, 5L, 5, null, "track_01.flac", "audio/flac", 24_000L, "h5", 9_000L
             )
         )
 
@@ -161,19 +164,34 @@ class TeleVaultFeaturesTest {
         val screenshotResults = SmartSearchEngine.filterFiles(files, folders, SearchFilterQuery(category = SearchCategory.SCREENSHOTS))
         assertEquals(listOf("2"), screenshotResults.map { it.internalId })
 
-        val ocrAndFolder = SmartSearchEngine.filterFiles(
+        val filenameAndFolder = SmartSearchEngine.filterFiles(
             files,
             folders,
-            SearchFilterQuery(text = "invoice taxes", folderId = "fld_tax")
+            SearchFilterQuery(text = "screenshot taxes", folderId = "fld_tax")
         )
-        assertEquals(listOf("2"), ocrAndFolder.map { it.internalId })
+        assertEquals(listOf("2"), filenameAndFolder.map { it.internalId })
 
-        val exifAndAi = SmartSearchEngine.filterFiles(
+        val exifAndName = SmartSearchEngine.filterFiles(
             files,
             folders,
-            SearchFilterQuery(text = "pixel mountain", dateFromMillis = 4_500L)
+            SearchFilterQuery(text = "pixel alps", dateFromMillis = 4_500L)
         )
-        assertEquals(listOf("1"), exifAndAi.map { it.internalId })
+        assertEquals(listOf("1"), exifAndName.map { it.internalId })
+
+        // Removed OCR / AI object label columns must no longer influence search matches
+        val removedOcr = SmartSearchEngine.filterFiles(files, folders, SearchFilterQuery(text = "invoice"))
+        assertTrue(removedOcr.isEmpty())
+        val removedAi = SmartSearchEngine.filterFiles(files, folders, SearchFilterQuery(text = "mountain"))
+        assertTrue(removedAi.isEmpty())
+
+        // Music metadata search via extraTextById continues to match song title/artist/album
+        val musicMatch = SmartSearchEngine.filterFiles(
+            files = files,
+            folders = folders,
+            query = SearchFilterQuery(text = "midnight synth", category = SearchCategory.AUDIO),
+            extraTextById = { f -> if (f.internalId == "5") "Midnight Drive Synthwave" else null }
+        )
+        assertEquals(listOf("5"), musicMatch.map { it.internalId })
     }
 
     @Test

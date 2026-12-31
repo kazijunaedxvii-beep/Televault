@@ -1395,15 +1395,15 @@ fun TeleVaultPhotoViewer(
         )
     }
 
-    if (saveEditDialogKind != null && activePhoto != null) {
-        val kind = saveEditDialogKind!!
-        val canReplace = !activePhoto.localUri.isNullOrBlank() && activePhoto.localUri!!.startsWith("content://")
+    val activeEditKind = saveEditDialogKind
+    if (activeEditKind != null && activePhoto != null) {
+        val canReplace = activePhoto.localUri?.startsWith("content://") == true
         PhotoSaveEditModeDialog(
-            title = if (kind == "rotate") "Save Rotated Photo" else "Save Cropped Photo",
+            title = if (activeEditKind == "rotate") "Save Rotated Photo" else "Save Cropped Photo",
             canReplaceOriginal = canReplace,
             onSelectMode = { mode ->
                 saveEditDialogKind = null
-                commitRotateOrCrop(activePhoto, mode, kind)
+                commitRotateOrCrop(activePhoto, mode, activeEditKind)
             },
             onDismiss = { saveEditDialogKind = null }
         )

@@ -166,19 +166,7 @@ fun SmartSearchScreen(
     onShareMultiple: (List<String>) -> Unit = {},
     onDeleteFiles: (List<String>) -> Unit = {},
     onRequestThumb: (CloudFileEntity) -> Unit = {},
-    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap(),
-    contentIndexMeta: com.example.search.index.SearchIndexMetaEntity? = null,
-    contentIndexActive: Boolean = false,
-    banglaTessStatus: com.example.search.index.TessDataStatus = com.example.search.index.TessDataStatus.Missing,
-    onSearchInsideFiles: suspend (String, com.example.search.index.ContentSearchScope) -> List<com.example.search.index.ContentSearchHit> = { _, _ -> emptyList() },
-    onOpenContentMatch: (cloudInternalId: String, pageNumber: Int, query: String) -> Unit = { id, _, _ -> onOpenViewer(id) },
-    onOpenLocalContentMatch: (localUniqueKey: String) -> Unit = {},
-    onStartContentIndexing: () -> Unit = {},
-    onStopContentIndexing: () -> Unit = {},
-    onImportBanglaTessData: (Uri) -> Unit = {},
-    onDownloadBanglaTessDataWifi: () -> Unit = {},
-    onRemoveBanglaTessData: () -> Unit = {},
-    onClearContentIndex: () -> Unit = {}
+    audioTrackMetaMap: Map<String, AudioTrackMeta> = emptyMap()
 ) {
     val palette = LocalVaultColors.current
     var queryText by remember { mutableStateOf("") }
@@ -187,34 +175,13 @@ fun SmartSearchScreen(
     var datePreset by remember { mutableStateOf(DatePreset.ALL) }
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     var pendingDeleteTargets by remember { mutableStateOf<List<CloudFileEntity>>(emptyList()) }
-    var showIndexSettingsDialog by remember { mutableStateOf(false) }
-    var contentScope by remember { mutableStateOf(com.example.search.index.ContentSearchScope.ALL) }
-    var contentHits by remember { mutableStateOf<List<com.example.search.index.ContentSearchHit>>(emptyList()) }
     val selectionMode = selectedIds.isNotEmpty()
-
-    val banglaImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            onImportBanglaTessData(uri)
-        }
-    }
-
-    LaunchedEffect(queryText, contentScope, contentIndexMeta?.indexedCount, contentIndexMeta?.lastCompletedAt) {
-        val trimmed = queryText.trim()
-        if (trimmed.length < 2) {
-            contentHits = emptyList()
-            return@LaunchedEffect
-        }
-        delay(150L)
-        contentHits = onSearchInsideFiles(trimmed, contentScope)
-    }
 
     BackHandler(enabled = selectionMode) {
         selectedIds = emptySet()
     }
 
-    val syncSmallResults = remember(allFiles, folders, queryText, category, selectedFolderId, datePreset) {
+    val syncSmallResults = remember(allFiles, folders, queryText, category, selectedFolderId, datePreset, audioTrackMetaMap) {
         if (allFiles.size <= 150) {
             val now = System.currentTimeMillis()
             SmartSearchEngine.filterFiles(
@@ -225,14 +192,19 @@ fun SmartSearchScreen(
                     category = category,
                     folderId = selectedFolderId,
                     dateFromMillis = datePreset.deltaMs?.let { now - it }
-                )
+                ),
+                extraTextById = { file ->
+                    audioTrackMetaMap[file.internalId]?.let { meta ->
+                        listOfNotNull(meta.title, meta.artist, meta.album, meta.albumArtist).joinToString(" ")
+                    }
+                }
             )
         } else {
             null
         }
     }
     var asyncLargeResults by remember { mutableStateOf<List<CloudFileEntity>>(emptyList()) }
-    LaunchedEffect(allFiles, folders, queryText, category, selectedFolderId, datePreset) {
+    LaunchedEffect(allFiles, folders, queryText, category, selectedFolderId, datePreset, audioTrackMetaMap) {
         if (allFiles.size <= 150) return@LaunchedEffect
         if (queryText.isNotEmpty()) {
             delay(80L)
@@ -247,14 +219,18 @@ fun SmartSearchScreen(
                     category = category,
                     folderId = selectedFolderId,
                     dateFromMillis = datePreset.deltaMs?.let { now - it }
-                )
+                ),
+                extraTextById = { file ->
+                    audioTrackMetaMap[file.internalId]?.let { meta ->
+                        listOfNotNull(meta.title, meta.artist, meta.album, meta.albumArtist).joinToString(" ")
+                    }
+                }
             )
         }
         asyncLargeResults = computed
     }
     val results = syncSmallResults ?: asyncLargeResults
-    val showMetadataMatches = contentScope == com.example.search.index.ContentSearchScope.ALL
-    val visibleMetadataResults = if (showMetadataMatches) results else emptyList()
+    val visibleMetadataResults = results
     val selectionSummary = remember(results, selectedIds) {
         MultiSelectLogic.computeSummary(
             visibleItems = results,
@@ -319,7 +295,7 @@ fun SmartSearchScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "${visibleMetadataResults.size + contentHits.size} found",
+                        text = "${visibleMetadataResults.size} found",
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -331,7 +307,7 @@ fun SmartSearchScreen(
             NeuTextField(
                 value = queryText,
                 onValueChange = { queryText = it },
-                placeholder = "Search files, PDF text, objects (dog, car, বিড়াল)...",
+                placeholder = "Search filenames, folders, type, or camera metadata...",
                 leadingIcon = {
                     Icon(Icons.Default.Search, contentDescription = null, tint = palette.mutedText)
                 },
@@ -347,22 +323,6 @@ fun SmartSearchScreen(
                 },
                 modifier = Modifier.testTag("smart_search_input")
             )
-            if (!selectionMode) {
-                Spacer(Modifier.height(10.dp))
-                com.example.search.index.ContentIndexStatusStrip(
-                    meta = contentIndexMeta,
-                    tessStatus = banglaTessStatus,
-                    isWorkActive = contentIndexActive,
-                    onStartIndex = onStartContentIndexing,
-                    onStopIndex = onStopContentIndexing,
-                    onOpenSettings = { showIndexSettingsDialog = true }
-                )
-                Spacer(Modifier.height(8.dp))
-                com.example.search.index.ContentSearchScopeFilterRow(
-                    selectedScope = contentScope,
-                    onSelectScope = { contentScope = it }
-                )
-            }
         }
 
         // Categories
@@ -414,31 +374,10 @@ fun SmartSearchScreen(
             }
         }
 
-        if (visibleMetadataResults.isEmpty() && contentHits.isEmpty()) {
-            val trimmed = queryText.trim()
-            val (emptyTitle, emptySubtitle) = when {
-                trimmed.length < 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
-                    "Search Text Inside Files" to
-                        "Enter 2 or more characters to search extracted text inside PDFs, documents, and images."
-                trimmed.length < 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
-                    "Search Objects in Photos" to
-                        "Enter 2 or more characters (e.g. dog, car, sunset, mountain) to find offline-labeled photos."
-                trimmed.length >= 2 && (contentIndexMeta?.indexedCount ?: 0) == 0 ->
-                    "No Results" to
-                        "Tap Index above to search text and objects inside local PDFs, text files, and photos."
-                trimmed.length >= 2 && contentScope == com.example.search.index.ContentSearchScope.OBJECTS ->
-                    "No Results" to
-                        "No indexed object labels matched \"$trimmed\". Try synonyms or switch to All."
-                trimmed.length >= 2 && contentScope == com.example.search.index.ContentSearchScope.TEXT ->
-                    "No Results" to
-                        "No indexed text matched \"$trimmed\". Try Objects or All."
-                else ->
-                    "No Results" to
-                        "Try clearing filters or indexing local files for text & object search."
-            }
+        if (visibleMetadataResults.isEmpty()) {
             EmptyCloudState(
-                title = emptyTitle,
-                subtitle = emptySubtitle,
+                title = "No Results",
+                subtitle = "Try another filename, folder, file type, or clear active filters.",
                 modifier = Modifier
                     .weight(1f)
                     .navigationBarsPadding()
@@ -453,49 +392,6 @@ fun SmartSearchScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                if (contentHits.isNotEmpty() && queryText.trim().length >= 2) {
-                    val sectionTitle = when (contentScope) {
-                        com.example.search.index.ContentSearchScope.OBJECTS -> "Objects (${contentHits.size})"
-                        com.example.search.index.ContentSearchScope.TEXT -> "Text Inside Files (${contentHits.size})"
-                        com.example.search.index.ContentSearchScope.ALL -> "Inside Files (${contentHits.size})"
-                    }
-                    item(key = "inside_files_header", contentType = "section_header") {
-                        Text(
-                            text = sectionTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.text,
-                            modifier = Modifier.padding(top = 2.dp)
-                        )
-                    }
-                    items(
-                        items = contentHits,
-                        key = { hit -> "fts_${hit.sourceKey}_${hit.sourceKind}_p${hit.pageNumber}" },
-                        contentType = { "content_hit" }
-                    ) { hit ->
-                        com.example.search.index.ContentSearchHitCard(
-                            hit = hit,
-                            onClick = {
-                                val cloudId = hit.cloudInternalId
-                                val localKey = hit.localUniqueKey
-                                if (cloudId != null) {
-                                    onOpenContentMatch(cloudId, hit.pageNumber, queryText.trim())
-                                } else if (localKey != null) {
-                                    onOpenLocalContentMatch(localKey)
-                                }
-                            }
-                        )
-                    }
-                    if (visibleMetadataResults.isNotEmpty()) {
-                        item(key = "files_matches_header", contentType = "section_header") {
-                            Text(
-                                text = "Files & Metadata (${visibleMetadataResults.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = palette.text,
-                                modifier = Modifier.padding(top = 6.dp)
-                            )
-                        }
-                    }
-                }
                 itemsIndexed(
                     items = visibleMetadataResults,
                     key = { _, it -> it.internalId },
@@ -675,9 +571,7 @@ fun SmartSearchScreen(
                                 } else {
                                     listOfNotNull(
                                         HashUtils.formatBytes(file.fileSize),
-                                        file.exifSummary,
-                                        file.aiLabels,
-                                        file.ocrText?.take(48)
+                                        file.exifSummary
                                     ).joinToString(" • ")
                                 }
                                 Text(
@@ -740,23 +634,6 @@ fun SmartSearchScreen(
                 pendingDeleteTargets = emptyList()
             },
             onDismiss = { pendingDeleteTargets = emptyList() }
-        )
-    }
-
-    if (showIndexSettingsDialog) {
-        com.example.search.index.ContentIndexSettingsDialog(
-            meta = contentIndexMeta,
-            tessStatus = banglaTessStatus,
-            isWorkActive = contentIndexActive,
-            onDismiss = { showIndexSettingsDialog = false },
-            onStartIndex = onStartContentIndexing,
-            onStopIndex = onStopContentIndexing,
-            onImportBanglaFile = {
-                banglaImportLauncher.launch(arrayOf("application/octet-stream", "*/*"))
-            },
-            onDownloadBanglaWifi = onDownloadBanglaTessDataWifi,
-            onRemoveBangla = onRemoveBanglaTessData,
-            onClearIndex = onClearContentIndex
         )
     }
 }

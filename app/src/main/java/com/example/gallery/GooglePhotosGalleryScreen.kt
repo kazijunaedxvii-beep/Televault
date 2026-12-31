@@ -215,14 +215,7 @@ import com.example.ui.theme.neuPressed
 import com.example.ui.theme.neuRaised
 import com.example.ui.theme.rememberEntranceSession
 import com.example.ui.theme.teleVaultEnter
-import com.example.people.data.PeoplePersonUi
-import com.example.people.data.PeopleUiState
-import com.example.people.ui.GalleryPeopleRow
-import com.example.people.ui.MergePersonPickerDialog
-import com.example.people.ui.NotThisPersonDialog
-import com.example.people.ui.PersonActionsDialog
-import com.example.people.ui.RenamePersonDialog
-import com.example.people.ui.SelectedPersonHeaderBar
+import com.example.gallery.GalleryTopChip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -347,14 +340,6 @@ fun GooglePhotosGalleryScreen(
     profilePhotoPath: String? = null,
     onMenuClick: (() -> Unit)? = null,
     onAvatarClick: (() -> Unit)? = null,
-    peopleUiState: PeopleUiState = PeopleUiState(),
-    selectedPersonPhotoKeys: Set<String> = emptySet(),
-    onSelectPerson: (String?) -> Unit = {},
-    onRenamePerson: (String, String?) -> Unit = { _, _ -> },
-    onMergePeople: (String, String) -> Unit = { _, _ -> },
-    onHidePerson: (String) -> Unit = {},
-    onRemovePhotoFromPerson: (String, String) -> Unit = { _, _ -> },
-    onRequestPeopleScan: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
@@ -390,49 +375,6 @@ fun GooglePhotosGalleryScreen(
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchFilter by rememberSaveable { mutableStateOf(GallerySearchFilter.ALL) }
-    var selectedPersonId by rememberSaveable { mutableStateOf<String?>(null) }
-    var actionTargetPersonId by remember { mutableStateOf<String?>(null) }
-    var renameTargetPersonId by remember { mutableStateOf<String?>(null) }
-    var mergeSourcePersonId by remember { mutableStateOf<String?>(null) }
-    var notThisPersonPhotoKey by remember { mutableStateOf<String?>(null) }
-    val selectedPerson = remember(selectedPersonId, peopleUiState.people) {
-        selectedPersonId?.let { id -> peopleUiState.people.firstOrNull { it.id == id } }
-    }
-    val actionTargetPerson = remember(actionTargetPersonId, peopleUiState.people) {
-        actionTargetPersonId?.let { id -> peopleUiState.people.firstOrNull { it.id == id } }
-    }
-    val renameTargetPerson = remember(renameTargetPersonId, peopleUiState.people) {
-        renameTargetPersonId?.let { id -> peopleUiState.people.firstOrNull { it.id == id } }
-    }
-    val mergeSourcePerson = remember(mergeSourcePersonId, peopleUiState.people) {
-        mergeSourcePersonId?.let { id -> peopleUiState.people.firstOrNull { it.id == id } }
-    }
-    LaunchedEffect(selectedPersonId) {
-        onSelectPerson(selectedPersonId)
-    }
-    val cachedCloudImageCount = remember(cloudFiles) {
-        cloudFiles.count {
-            it.isImage &&
-                (!it.thumbnailLocalPath.isNullOrBlank() || !it.localCachedPath.isNullOrBlank())
-        }
-    }
-    LaunchedEffect(
-        permissionState,
-        activeSubTab,
-        activeTopChip,
-        deviceMediaItems.size,
-        unifiedGalleryItems.size,
-        cachedCloudImageCount
-    ) {
-        val hasAnyItems = unifiedGalleryItems.isNotEmpty() ||
-            deviceMediaItems.isNotEmpty() ||
-            cachedCloudImageCount > 0
-        if (activeSubTab == GallerySubTab.PHOTOS &&
-            (permissionState != GalleryPermissionState.DENIED || hasAnyItems)
-        ) {
-            onRequestPeopleScan()
-        }
-    }
 
     val selectionModeState = remember { derivedStateOf { selectedKeysState.value.isNotEmpty() } }
     val selectionMode by selectionModeState
@@ -581,14 +523,12 @@ fun GooglePhotosGalleryScreen(
 
     BackHandler(
         enabled = selectionMode ||
-            selectedPerson != null ||
             selectedBucketFilter != null ||
             activeSubTab != GallerySubTab.PHOTOS ||
             onBackToHome != null
     ) {
         when {
             selectionMode -> selectedKeys = emptySet()
-            selectedPerson != null -> selectedPersonId = null
             selectedBucketFilter != null -> selectedBucketFilter = null
             activeSubTab != GallerySubTab.PHOTOS -> {
                 activeSubTab = GallerySubTab.PHOTOS
@@ -1346,30 +1286,7 @@ fun GooglePhotosGalleryScreen(
                     )
                 }
                 activeSubTab == GallerySubTab.PHOTOS -> {
-                    val activePerson = if (activeTopChip == GalleryTopChip.PHOTOS) selectedPerson else null
-                    val personFilteredItems = remember(activePerson, filteredTimelineItems, selectedPersonPhotoKeys) {
-                        if (activePerson == null) null
-                        else filteredTimelineItems
-                            .filter { it.stableKey in selectedPersonPhotoKeys }
-                            .sortedByDescending { it.sortTimestampMs }
-                    }
-                    val personEntries = remember(personFilteredItems) {
-                        personFilteredItems?.let { list ->
-                            UnifiedGalleryMerger.buildFlattenedGridEntries(
-                                UnifiedGalleryMerger.groupByMonthYear(list)
-                            )
-                        }
-                    }
-                    val personTimelineIndex = remember(personEntries) {
-                        personEntries?.let { UnifiedGalleryPagerFactory.buildTimelineIndex(it) }
-                    }
-                    val showPeopleRowSlot = activeTopChip == GalleryTopChip.PHOTOS &&
-                        activePerson == null &&
-                        peopleUiState.shouldShowRow
-
                     val (emptyTitle, emptySubtitle) = when {
-                        activePerson != null -> "No Photos For ${activePerson.displayName}" to
-                            "Photos matching this person will appear here."
                         activeTopChip == GalleryTopChip.PHOTOS -> "No Photos Found" to
                             "Photos from your device and TeleVault cloud backups appear here automatically."
                         activeTopChip == GalleryTopChip.VIDEOS -> "No Videos Found" to
@@ -1380,7 +1297,6 @@ fun GooglePhotosGalleryScreen(
                             "Photos and videos from your device and TeleVault cloud backups appear here automatically."
                     }
                     val activeGridScopeKey = when {
-                        activePerson != null -> "person_${activePerson.id}"
                         activeTopChip == GalleryTopChip.PHOTOS -> "photos_IMAGES_ONLY"
                         activeTopChip == GalleryTopChip.VIDEOS -> "photos_VIDEOS_ONLY"
                         activeTopChip == GalleryTopChip.NOT_BACKED_UP -> "photos_${GalleryBackupFilter.NOT_BACKED_UP.name}"
@@ -1388,32 +1304,12 @@ fun GooglePhotosGalleryScreen(
                     }
                     val isSyncingCloud = !selectionMode &&
                         (syncState.isSyncing || syncState.phase == com.example.sync.GallerySyncPhase.CHECKING)
-                    val personLongClickHandler: (UnifiedGalleryItem) -> Unit = remember(activePerson?.id, stableOnTileLongClick) {
-                        if (activePerson != null) {
-                            { item -> notThisPersonPhotoKey = item.stableKey }
-                        } else {
-                            stableOnTileLongClick
-                        }
-                    }
-
-                    if (activePerson != null) {
-                        SelectedPersonHeaderBar(
-                            person = activePerson,
-                            onBack = { selectedPersonId = null },
-                            onRenameClick = { renameTargetPersonId = activePerson.id },
-                            onManageClick = { actionTargetPersonId = activePerson.id }
-                        )
-                    }
 
                     UnifiedGalleryTimelineGrid(
-                        items = personFilteredItems ?: filteredTimelineItems,
-                        precomputedEntries = personEntries ?: filteredTimelineEntries,
-                        precomputedTimelineIndex = personTimelineIndex ?: filteredTimelineIndex,
-                        timelineVersionToken = if (activePerson != null) {
-                            (personFilteredItems?.size ?: 0).toLong() xor activePerson.id.hashCode().toLong()
-                        } else {
-                            filteredTimelineVersion
-                        },
+                        items = filteredTimelineItems,
+                        precomputedEntries = filteredTimelineEntries,
+                        precomputedTimelineIndex = filteredTimelineIndex,
+                        timelineVersionToken = filteredTimelineVersion,
                         backupOverlaysState = backupOverlaysState,
                         uploadProgressSource = uploadProgressSource,
                         isLoading = isLoadingMedia || isMediaTypeComputing,
@@ -1438,25 +1334,8 @@ fun GooglePhotosGalleryScreen(
                         peekMicroThumbnailBytes = stablePeekMicroThumbnailBytes,
                         isThumbnailPermanentlyMissing = stableIsThumbPermMissing,
                         onItemClick = stableOnTileClick,
-                        onItemLongClick = personLongClickHandler,
+                        onItemLongClick = stableOnTileLongClick,
                         onToggleSectionKeys = stableOnToggleSectionKeys,
-                        peopleRowContent = if (showPeopleRowSlot) {
-                            {
-                                GalleryPeopleRow(
-                                    state = peopleUiState,
-                                    onPersonClick = { person ->
-                                        selectedKeys = emptySet()
-                                        selectedPersonId = person.id
-                                    },
-                                    onPersonLongClick = { person ->
-                                        actionTargetPersonId = person.id
-                                    },
-                                    onScanClick = onRequestPeopleScan
-                                )
-                            }
-                        } else {
-                            null
-                        },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -1862,71 +1741,6 @@ fun GooglePhotosGalleryScreen(
                 }
             }
         }
-    }
-
-    actionTargetPerson?.let { person ->
-        PersonActionsDialog(
-            person = person,
-            canMerge = peopleUiState.people.size >= 2,
-            onDismiss = { actionTargetPersonId = null },
-            onRename = {
-                actionTargetPersonId = null
-                renameTargetPersonId = person.id
-            },
-            onMerge = {
-                actionTargetPersonId = null
-                mergeSourcePersonId = person.id
-            },
-            onHide = {
-                actionTargetPersonId = null
-                if (selectedPersonId == person.id) selectedPersonId = null
-                onHidePerson(person.id)
-                onNotifyUser("Hidden ${person.displayName}")
-            }
-        )
-    }
-
-    renameTargetPerson?.let { person ->
-        RenamePersonDialog(
-            person = person,
-            onDismiss = { renameTargetPersonId = null },
-            onSave = { newName ->
-                renameTargetPersonId = null
-                onRenamePerson(person.id, newName)
-            }
-        )
-    }
-
-    mergeSourcePerson?.let { source ->
-        val candidates = peopleUiState.people.filter { it.id != source.id }
-        if (candidates.isEmpty()) {
-            mergeSourcePersonId = null
-        } else {
-            MergePersonPickerDialog(
-                sourcePerson = source,
-                candidates = candidates,
-                onDismiss = { mergeSourcePersonId = null },
-                onSelectTarget = { target ->
-                    mergeSourcePersonId = null
-                    if (selectedPersonId == source.id) selectedPersonId = target.id
-                    onMergePeople(source.id, target.id)
-                    onNotifyUser("Merged into ${target.displayName}")
-                }
-            )
-        }
-    }
-
-    val pendingNotThisPhotoKey = notThisPersonPhotoKey
-    if (pendingNotThisPhotoKey != null && selectedPerson != null) {
-        NotThisPersonDialog(
-            personName = selectedPerson.displayName,
-            onDismiss = { notThisPersonPhotoKey = null },
-            onConfirmNotThisPerson = {
-                notThisPersonPhotoKey = null
-                onRemovePhotoFromPerson(pendingNotThisPhotoKey, selectedPerson.id)
-                onNotifyUser("Removed from ${selectedPerson.displayName}")
-            }
-        )
     }
     }
 }
@@ -2469,7 +2283,6 @@ private fun UnifiedGalleryTimelineGrid(
     onItemClick: (UnifiedGalleryItem) -> Unit,
     onItemLongClick: (UnifiedGalleryItem) -> Unit,
     onToggleSectionKeys: (List<String>, Boolean) -> Unit,
-    peopleRowContent: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
@@ -2638,32 +2451,16 @@ private fun UnifiedGalleryTimelineGrid(
     val gridEntries = precomputedEntries ?: asyncFallbackEntries
 
     if ((isLoading && items.isEmpty()) || (items.isNotEmpty() && gridEntries == null)) {
-        if (peopleRowContent != null) {
-            Column(modifier = modifier) {
-                peopleRowContent()
-                GallerySkeletonGrid(
-                    gridColumns = currentColumns,
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                )
-            }
-        } else {
-            GallerySkeletonGrid(
-                gridColumns = currentColumns,
-                bottomPadding = bottomPadding,
-                modifier = modifier
-            )
-        }
+        GallerySkeletonGrid(
+            gridColumns = currentColumns,
+            bottomPadding = bottomPadding,
+            modifier = modifier
+        )
         return
     }
 
     if (items.isEmpty() || gridEntries.isNullOrEmpty()) {
         Column(modifier = modifier) {
-            if (peopleRowContent != null) {
-                peopleRowContent()
-            }
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -2746,7 +2543,6 @@ private fun UnifiedGalleryTimelineGrid(
         val latestTimelineIndex by rememberUpdatedState(timelineIndex)
         val latestGridEntries by rememberUpdatedState(gridEntries)
         val latestItemCount by rememberUpdatedState(gridEntries.size)
-        val latestHasPeopleRow by rememberUpdatedState(peopleRowContent != null)
 
         // Exact downsampled bucket matched to settled column count; upgrades only after pinch settles
         // while keeping the previous column tier as placeholderMemoryCacheKey for zero blank flashes.
@@ -2776,7 +2572,7 @@ private fun UnifiedGalleryTimelineGrid(
         LaunchedEffect(activeGridState, gridEntries, timelineIndex.totalEntries, settledTilePx, waveCoordinator, activeLayer.columns) {
             val velocityTracker = GalleryScrollVelocityTracker()
             val activePrefetches = LinkedHashMap<String, Disposable>()
-            val headerOffset = if (peopleRowContent != null) 1 else 0
+            val headerOffset = 0
             val useHardwareBitmaps = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
             try {
                 snapshotFlow {
@@ -3061,17 +2857,6 @@ private fun UnifiedGalleryTimelineGrid(
             }
         }
         val placeholderTileBg = colors.surfaceMuted
-        val hasPeopleRow = peopleRowContent != null
-        var hadPeopleRow by remember(gridScopeKey) { mutableStateOf(hasPeopleRow) }
-        LaunchedEffect(hasPeopleRow, gridScopeKey) {
-            if (hasPeopleRow && !hadPeopleRow) {
-                val gs = activeLayer.gridState
-                if (gs.firstVisibleItemIndex <= 1 && gs.firstVisibleItemScrollOffset == 0) {
-                    gs.scrollToItem(0, 0)
-                }
-            }
-            hadPeopleRow = hasPeopleRow
-        }
 
         val layersToRender = remember(outgoingLayer, activeLayer) {
             val out = outgoingLayer
@@ -3174,9 +2959,8 @@ private fun UnifiedGalleryTimelineGrid(
                                                     val visibleInfos = sourceLayer.gridState.layoutInfo.visibleItemsInfo
                                                     val entriesSnapshot = latestGridEntries
                                                     val candidates = ArrayList<GalleryPinchZoomLogic.AnchorCandidate>(visibleInfos.size)
-                                                    val headerOffset = if (latestHasPeopleRow) 1 else 0
                                                     for (info in visibleInfos) {
-                                                        val entryIdx = info.index - headerOffset
+                                                        val entryIdx = info.index
                                                         if (entryIdx < 0) continue
                                                         val peeked = entriesSnapshot.getOrNull(entryIdx)
                                                         if (peeked != null) {
@@ -3371,7 +3155,7 @@ private fun UnifiedGalleryTimelineGrid(
                     val isOutgoingMorph = !isIncomingActive
                     val isMorphingLayer = layersToRender.size > 1
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(layer.columns),
+                        columns = GridCells.Fixed(GalleryPinchZoomLogic.clampColumns(layer.columns)),
                         state = layer.gridState,
                         userScrollEnabled = isIncomingActive && !isPinchingState.value && !isMorphingLayer,
                         contentPadding = PaddingValues(start = 0.dp, end = 0.dp, top = 2.dp, bottom = bottomPadding),
@@ -3415,15 +3199,6 @@ private fun UnifiedGalleryTimelineGrid(
                             }
                             .then(if (isIncomingActive) Modifier.testTag("device_gallery_grid") else Modifier)
                     ) {
-                        if (peopleRowContent != null) {
-                            item(
-                                key = "people_face_row",
-                                span = { GridItemSpan(maxLineSpan) },
-                                contentType = "people_face_row"
-                            ) {
-                                peopleRowContent()
-                            }
-                        }
                         items(
                             count = gridEntries.size,
                             key = { idx -> gridEntries.getOrNull(idx)?.gridKey ?: "placeholder_$idx" },
@@ -3509,12 +3284,11 @@ private fun UnifiedGalleryTimelineGrid(
             }
         }
 
-        val headerOffsetForScrollbar = if (peopleRowContent != null) 1 else 0
         GalleryVerticalFastScrollbar(
             gridState = activeLayer.gridState,
-            totalEntries = gridEntries.size + headerOffsetForScrollbar,
+            totalEntries = gridEntries.size,
             resolveDateLabel = { idx ->
-                resolveMonthLabel((idx - headerOffsetForScrollbar).coerceAtLeast(0))
+                resolveMonthLabel(idx.coerceAtLeast(0))
             },
             bottomPadding = bottomPadding,
             onDraggingChanged = {},
@@ -4882,7 +4656,8 @@ private fun GallerySearchContent(
                     if (matchingUnifiedItems.isNotEmpty()) {
                         items(
                             items = matchingUnifiedItems,
-                            key = { "search_unified_${it.stableKey}" }
+                            key = { "search_unified_${it.stableKey}" },
+                            contentType = { if (it.isVideo) "gallery_video_tile" else "gallery_image_tile" }
                         ) { item ->
                             val overlay = UnifiedGalleryBackupOverlayResolver.resolveTileOverlay(
                                 item = item,
@@ -5178,7 +4953,6 @@ private fun filterGallerySearchResults(
             item.displayName.contains(q, ignoreCase = true) ||
                 item.bucketName.contains(q, ignoreCase = true) ||
                 (item.deviceItem?.relativePath?.contains(q, ignoreCase = true) == true) ||
-                (item.cloudFile?.aiLabels?.contains(q, ignoreCase = true) == true) ||
                 (item.cloudFile?.exifSummary?.contains(q, ignoreCase = true) == true)
         }
     }
@@ -5194,7 +4968,7 @@ private fun filterGallerySearchResults(
         }
         if (typeOk && (
                 f.originalFilename.contains(q, ignoreCase = true) ||
-                    (f.aiLabels?.contains(q, ignoreCase = true) == true) ||
+                    (f.relativePath?.contains(q, ignoreCase = true) == true) ||
                     (f.exifSummary?.contains(q, ignoreCase = true) == true)
                 )
         ) {

@@ -190,8 +190,7 @@ object VideoMetadataExtractor {
         // 1. Direct File inspection (local file URI or local cached copy)
         val localFile: File? = when {
             scheme == "file" -> uri?.path?.let(::File)?.takeIf { it.exists() }
-            !cloudFile?.localCachedPath.isNullOrBlank() -> File(cloudFile!!.localCachedPath!!).takeIf { it.exists() }
-            else -> null
+            else -> cloudFile?.localCachedPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
         }
         if (localFile != null) {
             if (resolvedFilename.isNullOrBlank()) resolvedFilename = localFile.name
@@ -414,8 +413,9 @@ object VideoMetadataExtractor {
     private fun probeMediaExtractor(context: Context, uri: Uri): ExtractorInfo? {
         val extractor = MediaExtractor()
         return try {
-            if (uri.scheme == "file" && uri.path != null) {
-                extractor.setDataSource(uri.path!!)
+            val filePath = uri.path
+            if (uri.scheme == "file" && !filePath.isNullOrBlank()) {
+                extractor.setDataSource(filePath)
             } else {
                 extractor.setDataSource(context, uri, null)
             }
@@ -472,8 +472,9 @@ object VideoMetadataExtractor {
     private fun probeMediaMetadataRetriever(context: Context, uri: Uri): RetrieverInfo? {
         val mmr = MediaMetadataRetriever()
         return try {
-            if (uri.scheme == "file" && uri.path != null) {
-                mmr.setDataSource(uri.path!!)
+            val filePath = uri.path
+            if (uri.scheme == "file" && !filePath.isNullOrBlank()) {
+                mmr.setDataSource(filePath)
             } else {
                 mmr.setDataSource(context, uri)
             }
@@ -548,7 +549,7 @@ object VideoMetadataExtractor {
                 c.startsWith("av01") || m == "video/av01" -> "AV1"
                 c.startsWith("mp4v") || m == "video/mp4v-es" -> "MPEG-4 Visual"
                 c.startsWith("dvh") || m == "video/dolby-vision" -> "Dolby Vision"
-                c.isNotBlank() -> codecs!!.trim()
+                c.isNotBlank() -> codecs?.trim().orEmpty().ifBlank { UNAVAILABLE }
                 m.startsWith("video/") -> m.removePrefix("video/").uppercase(Locale.US)
                 else -> UNAVAILABLE
             }
@@ -563,7 +564,7 @@ object VideoMetadataExtractor {
                 c.startsWith("flac") || m == "audio/flac" -> "FLAC"
                 c.startsWith("dtsc") || m.contains("dts") -> "DTS"
                 m.startsWith("audio/raw") -> "PCM"
-                c.isNotBlank() -> codecs!!.trim()
+                c.isNotBlank() -> codecs?.trim().orEmpty().ifBlank { UNAVAILABLE }
                 m.startsWith("audio/") -> m.removePrefix("audio/").uppercase(Locale.US)
                 else -> UNAVAILABLE
             }

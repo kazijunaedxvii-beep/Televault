@@ -7,16 +7,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.chrisbanes.haze.HazeState
-
-val LocalHazeState = compositionLocalOf<HazeState?> { null }
 
 /**
  * Compatibility surface container upgraded to Soft Neumorphism (borderless raised surface).
@@ -25,7 +21,6 @@ val LocalHazeState = compositionLocalOf<HazeState?> { null }
 fun GlassSurface(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(TeleVaultTheme.Radii.Card),
-    @Suppress("UNUSED_PARAMETER") hazeState: HazeState? = LocalHazeState.current,
     @Suppress("UNUSED_PARAMETER") blurRadius: Dp = 14.dp,
     @Suppress("UNUSED_PARAMETER") useBackdropBlur: Boolean = false,
     fillColor: Color? = null,
@@ -82,8 +77,6 @@ fun LiquidGlassBackdrop(
             .fillMaxSize()
             .background(colors.background)
     ) {
-        CompositionLocalProvider(LocalHazeState provides null) {
-            content()
-        }
+        content()
     }
 }
