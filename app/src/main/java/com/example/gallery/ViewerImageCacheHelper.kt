@@ -255,7 +255,7 @@ object ViewerImageCacheHelper {
         )
     }
 
-    private val THUMB_LOOKUP_BUCKETS = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420)
+    private val THUMB_LOOKUP_BUCKETS = listOf(560, 420, 360, 352, 320, 288, 280, 256, 240, 224, 192)
 
     /**
      * Resolves an already-cached grid thumbnail's Coil memory cache key so full-screen viewers

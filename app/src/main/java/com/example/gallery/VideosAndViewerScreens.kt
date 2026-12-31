@@ -1568,7 +1568,6 @@ fun MediaViewerScreen(
                     }
                 }
                 val cachedLocal = memCached ?: diskCached
-                val isFetching = fetchingState[pageIdentityKey] == true
                 val fetchFailed = failedState[pageIdentityKey] == true
                 val errorText = errorMessages[pageIdentityKey]
                 val retryAttempt = retryCounts[pageIdentityKey] ?: 0
@@ -1579,6 +1578,23 @@ fun MediaViewerScreen(
                 val autoPreview = remember(viewerKind, pageFile.fileSize) {
                     DocumentParsers.isAutoPreviewSupported(viewerKind, pageFile.fileSize)
                 }
+                val activeStreamTarget = videoStreamTargets[pageIdentityKey]
+                val activePdfStreamTarget = pdfStreamTargets[pageIdentityKey]
+                val shouldAutoOpenCloud = viewerKind != DocumentViewerKind.AUDIO &&
+                    !fetchFailed &&
+                    (autoPreview ||
+                        (onOpenCloudTarget == null &&
+                            pageFile.isVideo &&
+                            !pageFile.isClientEncrypted &&
+                            onPrepareVideoStreamTarget != null &&
+                            onCreateTdLibStreamFactory != null))
+                val isFetching = fetchingState[pageIdentityKey] == true ||
+                    (shouldAutoOpenCloud &&
+                        fetchingState[pageIdentityKey] == null &&
+                        cachedLocal == null &&
+                        memImageBytes == null &&
+                        activeStreamTarget == null &&
+                        activePdfStreamTarget == null)
 
                 LaunchedEffect(
                     pageIdentityKey,
@@ -1743,9 +1759,6 @@ fun MediaViewerScreen(
                     }
                 }
 
-                val activeStreamTarget = videoStreamTargets[pageIdentityKey]
-                val activePdfStreamTarget = pdfStreamTargets[pageIdentityKey]
-
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -1828,14 +1841,30 @@ fun MediaViewerScreen(
                             val viewerImageKey = remember(pageIdentityKey, memImageBytes.size) {
                                 MediaIdentityUtils.coilCacheKey("viewer_cloud_mem_${memImageBytes.size}", pageFile, null)
                             }
-                            val cloudThumbPlaceholderKey = remember<String?>(pageIdentityKey, pageFile.thumbnailLocalPath) {
-                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: return@remember null
-                                val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                            val cloudThumbPlaceholderKey = remember<String?>(
+                                pageIdentityKey,
+                                pageFile.thumbnailRemoteFileId,
+                                pageFile.telegramRemoteFileId,
+                                pageFile.thumbnailLocalPath
+                            ) {
+                                val buckets = listOf(560, 420, 360, 352, 320, 288, 280, 256, 240, 224, 192)
+                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+                                val candidates = buildList {
+                                    for (px in buckets) {
+                                        add(MediaIdentityUtils.buildStableThumbnailCacheKey(pageFile, px))
+                                    }
+                                    if (thumbPath != null) {
+                                        val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                                        for (px in buckets) {
+                                            add("${base}_$px")
+                                        }
+                                    }
+                                }
                                 ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                                     context = viewerContext,
                                     deviceUniqueKey = null,
                                     sizeBytes = pageFile.fileSize,
-                                    additionalKeyCandidates = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420).map { "${base}_$it" }
+                                    additionalKeyCandidates = candidates
                                 )
                             }
                             key(viewerImageKey) {
@@ -1865,14 +1894,30 @@ fun MediaViewerScreen(
                             ) {
                                 MediaIdentityUtils.coilCacheKey("viewer_orig", pageFile, cachedLocal)
                             }
-                            val cloudThumbPlaceholderKey = remember<String?>(pageIdentityKey, pageFile.thumbnailLocalPath) {
-                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() } ?: return@remember null
-                                val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                            val cloudThumbPlaceholderKey = remember<String?>(
+                                pageIdentityKey,
+                                pageFile.thumbnailRemoteFileId,
+                                pageFile.telegramRemoteFileId,
+                                pageFile.thumbnailLocalPath
+                            ) {
+                                val buckets = listOf(560, 420, 360, 352, 320, 288, 280, 256, 240, 224, 192)
+                                val thumbPath = pageFile.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+                                val candidates = buildList {
+                                    for (px in buckets) {
+                                        add(MediaIdentityUtils.buildStableThumbnailCacheKey(pageFile, px))
+                                    }
+                                    if (thumbPath != null) {
+                                        val base = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", pageFile, thumbPath)
+                                        for (px in buckets) {
+                                            add("${base}_$px")
+                                        }
+                                    }
+                                }
                                 ViewerImageCacheHelper.resolveCachedThumbnailMemoryCacheKeyForItem(
                                     context = viewerContext,
                                     deviceUniqueKey = null,
                                     sizeBytes = pageFile.fileSize,
-                                    additionalKeyCandidates = listOf(192, 224, 240, 256, 280, 288, 320, 352, 360, 420).map { "${base}_$it" }
+                                    additionalKeyCandidates = candidates
                                 )
                             }
                             key(viewerImageKey) {

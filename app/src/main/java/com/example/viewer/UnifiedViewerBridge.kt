@@ -365,16 +365,19 @@ fun TeleVaultPhotoViewerRouteHost(
         resolver
     }
     val resolveCloudThumbMemoryKeys: (MediaItemEntity) -> List<String> = remember {
-        val gridBuckets = listOf(192, 224, 256, 288, 320, 352)
+        val gridBuckets = listOf(560, 420, 360, 352, 320, 288, 280, 256, 240, 224, 192)
         val resolver: (MediaItemEntity) -> List<String> = { item ->
             val cloudId = item.cloudInternalId
             val cloud = if (cloudId != null) latestCloudFilesById[cloudId] else null
-            val thumbPath = cloud?.thumbnailLocalPath?.takeIf { it.isNotBlank() }
-            val cachedPath = cloud?.localCachedPath?.takeIf { it.isNotBlank() && it != thumbPath }
-            if (cloud == null || (thumbPath == null && cachedPath == null)) {
+            if (cloud == null) {
                 emptyList()
             } else {
+                val thumbPath = cloud.thumbnailLocalPath?.takeIf { it.isNotBlank() }
+                val cachedPath = cloud.localCachedPath?.takeIf { it.isNotBlank() && it != thumbPath }
                 buildList {
+                    for (px in gridBuckets) {
+                        add(MediaIdentityUtils.buildStableThumbnailCacheKey(cloud, px))
+                    }
                     if (thumbPath != null) {
                         val prefix = MediaIdentityUtils.coilCacheKeyNoStat("unified_gallery_cloud", cloud, thumbPath)
                         for (px in gridBuckets) add("${prefix}_$px")
