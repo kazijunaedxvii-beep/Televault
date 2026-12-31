@@ -784,8 +784,6 @@ class VaultViewModel @Inject constructor(
             backupScheduler.schedulePeriodicTrashPurge()
             delay(600L)
             refreshCacheSize(force = true)
-            delay(2_000L)
-            documentIndexScheduler.enqueueIndexing(replace = false, requireBatteryNotLow = true)
         }
         viewModelScope.launch {
             combine(
@@ -3404,7 +3402,6 @@ class VaultViewModel @Inject constructor(
     fun refreshDeviceGallery() {
         deviceMediaRepository.refreshAsync(force = true)
         syncCloudSilently(reconcileIfStale = false)
-        documentIndexScheduler.enqueueIndexing(replace = false, requireBatteryNotLow = true)
     }
 
     fun optimisticallyDeleteDeviceMedia(uniqueKeys: Collection<String>) {

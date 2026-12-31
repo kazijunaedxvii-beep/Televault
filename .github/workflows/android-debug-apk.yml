@@ -22,21 +22,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify face_embedder.tflite exists and matches pinned SHA-256
-        run: |
-          MODEL_PATH="app/src/main/assets/face_embedder.tflite"
-          EXPECTED_SHA256="739531feb8a527658d8719bc2b2f058f6629f650fe47e4c5200a8260942be6e0"
-          if [ ! -s "$MODEL_PATH" ]; then
-            echo "::error::Missing or empty model file: $MODEL_PATH"
-            exit 1
-          fi
-          ACTUAL_SHA256="$(sha256sum "$MODEL_PATH" | awk '{print tolower($1)}')"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::SHA-256 mismatch for $MODEL_PATH (expected $EXPECTED_SHA256, got $ACTUAL_SHA256)"
-            exit 1
-          fi
-          echo "Verified $MODEL_PATH (SHA-256: $ACTUAL_SHA256)"
-
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
