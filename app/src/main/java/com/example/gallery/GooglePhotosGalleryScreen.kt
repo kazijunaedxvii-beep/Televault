@@ -2572,7 +2572,6 @@ private fun UnifiedGalleryTimelineGrid(
         LaunchedEffect(activeGridState, gridEntries, timelineIndex.totalEntries, settledTilePx, waveCoordinator, activeLayer.columns) {
             val velocityTracker = GalleryScrollVelocityTracker()
             val activePrefetches = LinkedHashMap<String, Disposable>()
-            val headerOffset = 0
             val useHardwareBitmaps = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
             try {
                 snapshotFlow {
@@ -2641,7 +2640,7 @@ private fun UnifiedGalleryTimelineGrid(
                             )
                         )
                         for (info in sortedInfos) {
-                            val entryIdx = info.index - headerOffset
+                            val entryIdx = info.index
                             if (entryIdx !in 0 until totalSize) continue
                             val tileEntry = gridEntries.getOrNull(entryIdx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
                             sortedVisibleEntries.add(entryIdx to tileEntry)
@@ -2732,7 +2731,7 @@ private fun UnifiedGalleryTimelineGrid(
                     // Bounded lookahead (~2 rows ahead of scroll direction) so next swipe feels instant.
                     val boundedAhead = plan.aheadIndices.take(cols * 2)
                     for (idx in boundedAhead) {
-                        val entryIdx = idx - headerOffset
+                        val entryIdx = idx
                         if (entryIdx !in 0 until totalSize || entryIdx in visibleEntryIndices) continue
                         val tileEntry = gridEntries.getOrNull(entryIdx) as? UnifiedGalleryGridEntry.MediaTile ?: continue
                         val dev = tileEntry.item.deviceItem
@@ -3033,9 +3032,9 @@ private fun UnifiedGalleryTimelineGrid(
                                                                 null
                                                             }
 
-                                                            val maxTarget = (countNow + headerOffset - 1).coerceAtLeast(0)
+                                                            val maxTarget = (countNow - 1).coerceAtLeast(0)
                                                             val targetIdx = if (scrollTarget != null && countNow > 0) {
-                                                                (scrollTarget.index + headerOffset).coerceIn(0, maxTarget)
+                                                                scrollTarget.index.coerceIn(0, maxTarget)
                                                             } else {
                                                                 sourceLayer.gridState.firstVisibleItemIndex.coerceIn(0, maxTarget)
                                                             }
