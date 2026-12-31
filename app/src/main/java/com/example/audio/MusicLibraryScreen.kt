@@ -31,6 +31,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -570,14 +573,34 @@ fun MusicLibraryScreen(
                 }
                 else -> {
                     val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    val libraryListState = rememberLazyListState()
+                    val libraryDragActive = remember { BooleanArray(1) }
+                    val orderedTrackIds = remember(visibleTracks) { visibleTracks.map { it.id } }
+                    val listBottomInset = (if (activeTrack != null) 88.dp else 20.dp) + navBarBottomInset
                     LazyColumn(
+                        state = libraryListState,
                         contentPadding = PaddingValues(
                             top = 4.dp,
-                            bottom = (if (activeTrack != null) 88.dp else 20.dp) + navBarBottomInset
+                            bottom = listBottomInset
                         ),
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .dragSelectForList(
+                                listState = libraryListState,
+                                orderedSelectableKeysProvider = { orderedTrackIds },
+                                selectedKeysProvider = { selectedIds },
+                                isSelectionModeProvider = { selectionMode },
+                                onSelectionChanged = { next ->
+                                    if (next.isNotEmpty() && !selectionMode) selectionMode = true
+                                    selectedIds = next
+                                },
+                                onDragSelectActiveChanged = { libraryDragActive[0] = it },
+                                resetKey = "${debouncedQuery}_${activeChip.name}",
+                                bottomInsetDp = listBottomInset,
+                                checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                                checkboxHitZoneDp = 56.dp
+                            )
                             .testTag("library_song_list")
                     ) {
                         items(
@@ -604,8 +627,10 @@ fun MusicLibraryScreen(
                                     }
                                 },
                                 onRowLongClick = {
-                                    if (!selectionMode) selectionMode = true
-                                    selectedIds = selectedIds + track.id
+                                    if (!libraryDragActive[0]) {
+                                        if (!selectionMode) selectionMode = true
+                                        selectedIds = selectedIds + track.id
+                                    }
                                 },
                                 onPlayNext = { onPlayNext(track.id) },
                                 onAddToQueue = { onAddToQueue(track.id) },

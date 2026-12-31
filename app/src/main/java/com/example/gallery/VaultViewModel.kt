@@ -33,9 +33,6 @@ import com.example.backup.FreeSpaceSummary
 import com.example.core.prefs.AppSettings
 import com.example.core.prefs.AppSettingsRepository
 import com.example.core.security.KeystoreCryptoManager
-import com.example.core.update.AppUpdateCheckState
-import com.example.core.update.AppUpdateChecker
-import com.example.core.update.InstalledAppVersion
 import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.HashUtils
 import com.example.database.BackupFileStatus
@@ -174,7 +171,6 @@ class VaultViewModel @Inject constructor(
     private val transferManager: TransferManager,
     private val deviceDuplicateScanner: DeviceDuplicateScanner,
     private val cloudDuplicateEngine: CloudDuplicateEngine,
-    private val appUpdateChecker: AppUpdateChecker,
     private val sharedMediaImportManager: SharedMediaImportManager,
     private val takeoutImportDao: com.example.takeout.TakeoutImportDao,
     private val takeoutImportScheduler: com.example.takeout.TakeoutImportScheduler,
@@ -714,10 +710,6 @@ class VaultViewModel @Inject constructor(
     private val _isScannerBusy = MutableStateFlow(false)
     val isScannerBusy: StateFlow<Boolean> = _isScannerBusy.asStateFlow()
 
-    // Optional AI key status (hydrated asynchronously off Main thread)
-    private val _hasGeminiApiKey = MutableStateFlow(false)
-    val hasGeminiApiKey: StateFlow<Boolean> = _hasGeminiApiKey.asStateFlow()
-
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 24)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -734,7 +726,8 @@ class VaultViewModel @Inject constructor(
         channelSyncEngine.attachedAudioMetadataReader = audioMetadataReader
         viewModelScope.launch(Dispatchers.IO) {
             _hasVaultPin.value = cryptoManager.hasVaultPin()
-            _hasGeminiApiKey.value = !cryptoManager.readEncryptedString(KeystoreCryptoManager.KEY_GEMINI_API_KEY).isNullOrBlank()
+            // Purge any previously stored optional Gemini API key after feature removal.
+            cryptoManager.removeEncryptedKey("gemini_optional_api_key_enc")
         }
         authManager.startIfCredentialsAvailable()
         backupFolderMonitor.startObserving()
@@ -2476,35 +2469,16 @@ class VaultViewModel @Inject constructor(
         }
     }
 
-    // ---- Search / Metadata / Opt-In AI ----
+    // ---- Search / On-Device Metadata ----
 
     fun enrichFileMetadata(internalId: String) {
         viewModelScope.launch {
-            val useCloud = settings.value.aiCloudEnrichmentEnabled
-            cloudOperationsRepository.enrichFileSearchMetadata(internalId, useCloud)
+            cloudOperationsRepository.enrichFileSearchMetadata(internalId)
                 .onSuccess { summary ->
                     _snackbarEvents.tryEmit("Indexed: $summary")
                 }
                 .onFailure { _snackbarEvents.tryEmit(it.message ?: "Indexing failed") }
         }
-    }
-
-    fun saveGeminiApiKey(key: String) {
-        val trimmed = key.trim()
-        if (trimmed.isEmpty()) {
-            cryptoManager.removeEncryptedKey(KeystoreCryptoManager.KEY_GEMINI_API_KEY)
-            _hasGeminiApiKey.value = false
-            viewModelScope.launch { settingsRepository.setAiCloudEnrichmentEnabled(false) }
-            _snackbarEvents.tryEmit("Cleared Gemini API key")
-        } else {
-            cryptoManager.saveEncryptedString(KeystoreCryptoManager.KEY_GEMINI_API_KEY, trimmed)
-            _hasGeminiApiKey.value = true
-            _snackbarEvents.tryEmit("Saved Gemini API key in encrypted storage")
-        }
-    }
-
-    fun setAiCloudEnrichmentEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setAiCloudEnrichmentEnabled(enabled) }
     }
 
     // ---- Document Scanner ----
@@ -3443,29 +3417,6 @@ class VaultViewModel @Inject constructor(
 
     fun emitGalleryMessage(message: String) {
         _snackbarEvents.tryEmit(message)
-    }
-
-    private val _updateCheckState = MutableStateFlow<AppUpdateCheckState>(AppUpdateCheckState.Idle)
-    val updateCheckState: StateFlow<AppUpdateCheckState> = _updateCheckState.asStateFlow()
-
-    val installedAppVersion: InstalledAppVersion
-        get() = appUpdateChecker.getInstalledVersion()
-
-    private var updateCheckJob: Job? = null
-
-    fun checkForAppUpdates() {
-        if (_updateCheckState.value is AppUpdateCheckState.Checking) return
-        updateCheckJob?.cancel()
-        updateCheckJob = viewModelScope.launch {
-            _updateCheckState.value = AppUpdateCheckState.Checking
-            _updateCheckState.value = appUpdateChecker.checkForUpdates()
-        }
-    }
-
-    fun dismissUpdateDialog() {
-        if (_updateCheckState.value is AppUpdateCheckState.UpdateAvailable) {
-            _updateCheckState.value = AppUpdateCheckState.Idle
-        }
     }
 
     fun shareUnifiedGalleryItems(items: List<UnifiedGalleryItem>) {

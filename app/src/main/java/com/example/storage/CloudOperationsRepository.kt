@@ -456,8 +456,7 @@ class CloudOperationsRepository @Inject constructor(
     }
 
     suspend fun enrichFileSearchMetadata(
-        internalId: String,
-        @Suppress("UNUSED_PARAMETER") useCloudGeminiIfConfigured: Boolean
+        internalId: String
     ): Result<String> = withContext(Dispatchers.IO) {
         val file = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))

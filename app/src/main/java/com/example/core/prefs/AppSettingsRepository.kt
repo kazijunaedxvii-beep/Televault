@@ -44,7 +44,6 @@ data class AppSettings(
     val vaultBiometricEnabled: Boolean = true,
     val vaultEncryptUploads: Boolean = true,
     val vaultAutoLockSeconds: Int = 60,
-    val aiCloudEnrichmentEnabled: Boolean = false,
     val driveGridView: Boolean = false,
     val maxConcurrentTransfers: Int = 3,
     val duplicateScanWifiOnly: Boolean = true,
@@ -78,7 +77,6 @@ class AppSettingsRepository @Inject constructor(
         val VAULT_BIOMETRIC_ENABLED = booleanPreferencesKey("vault_biometric_enabled")
         val VAULT_ENCRYPT_UPLOADS = booleanPreferencesKey("vault_encrypt_uploads")
         val VAULT_AUTO_LOCK_SECONDS = intPreferencesKey("vault_auto_lock_seconds")
-        val AI_CLOUD_ENRICHMENT_ENABLED = booleanPreferencesKey("ai_cloud_enrichment_enabled")
         val DRIVE_GRID_VIEW = booleanPreferencesKey("drive_grid_view")
         val MAX_CONCURRENT_TRANSFERS = intPreferencesKey("max_concurrent_transfers")
         val DUPLICATE_SCAN_WIFI_ONLY = booleanPreferencesKey("duplicate_scan_wifi_only")
@@ -109,7 +107,6 @@ class AppSettingsRepository @Inject constructor(
             vaultBiometricEnabled = prefs[Keys.VAULT_BIOMETRIC_ENABLED] ?: true,
             vaultEncryptUploads = prefs[Keys.VAULT_ENCRYPT_UPLOADS] ?: true,
             vaultAutoLockSeconds = prefs[Keys.VAULT_AUTO_LOCK_SECONDS] ?: 60,
-            aiCloudEnrichmentEnabled = prefs[Keys.AI_CLOUD_ENRICHMENT_ENABLED] ?: false,
             driveGridView = prefs[Keys.DRIVE_GRID_VIEW] ?: false,
             maxConcurrentTransfers = (prefs[Keys.MAX_CONCURRENT_TRANSFERS] ?: 3).coerceIn(1, 5),
             duplicateScanWifiOnly = prefs[Keys.DUPLICATE_SCAN_WIFI_ONLY] ?: true,
@@ -260,10 +257,6 @@ class AppSettingsRepository @Inject constructor(
 
     suspend fun setVaultAutoLockSeconds(seconds: Int) {
         context.dataStore.edit { it[Keys.VAULT_AUTO_LOCK_SECONDS] = seconds.coerceIn(0, 600) }
-    }
-
-    suspend fun setAiCloudEnrichmentEnabled(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.AI_CLOUD_ENRICHMENT_ENABLED] = enabled }
     }
 
     suspend fun setDriveGridView(grid: Boolean) {

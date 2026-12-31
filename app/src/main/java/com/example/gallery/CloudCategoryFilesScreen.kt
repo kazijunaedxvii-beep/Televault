@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -289,12 +292,28 @@ fun CloudCategoryFilesScreen(
                 }
             }
         } else {
+            val categoryListState = rememberLazyListState()
+            val categoryDragActive = remember { BooleanArray(1) }
+            val orderedCategoryIds = remember(categoryFiles) { categoryFiles.map { it.internalId } }
             LazyColumn(
+                state = categoryListState,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .dragSelectForList(
+                        listState = categoryListState,
+                        orderedSelectableKeysProvider = { orderedCategoryIds },
+                        selectedKeysProvider = { selectedIds },
+                        isSelectionModeProvider = { selectionMode },
+                        onSelectionChanged = { selectedIds = it },
+                        onDragSelectActiveChanged = { categoryDragActive[0] = it },
+                        resetKey = category.name,
+                        bottomInsetDp = 28.dp,
+                        checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                        checkboxHitZoneDp = 56.dp
+                    )
                     .testTag("cloud_category_list")
             ) {
                 items(
@@ -316,7 +335,9 @@ fun CloudCategoryFilesScreen(
                             }
                         },
                         onLongClick = {
-                            selectedIds = selectedIds + file.internalId
+                            if (!categoryDragActive[0]) {
+                                selectedIds = selectedIds + file.internalId
+                            }
                         },
                         onDownload = { onDownloadFile(file.internalId) },
                         onShare = { onShareFile(file) },

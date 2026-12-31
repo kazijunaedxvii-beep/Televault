@@ -10,8 +10,10 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.pm.PackageInfoCompat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,11 +39,16 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForGrid
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,9 +61,7 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.ViewList
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Analytics
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
@@ -87,7 +92,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.Description
@@ -125,7 +129,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
@@ -147,8 +154,6 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.core.prefs.AppSettings
-import com.example.core.update.AppUpdateCheckState
-import com.example.core.update.InstalledAppVersion
 import com.example.core.util.FastDateFormatter
 import com.example.core.util.HashUtils
 import com.example.core.util.rememberVerifiedMediaFile
@@ -170,8 +175,6 @@ import com.example.ui.theme.NeuHeader
 import com.example.ui.theme.CoverThumb
 import com.example.ui.theme.NeuIconWell
 import com.example.ui.theme.NeuPillButton
-import com.example.ui.theme.NeuProgressBar
-import com.example.ui.theme.NeuSwitch
 import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.SyncProgressBanner
@@ -829,7 +832,17 @@ fun FilesScreen(
             }
         } else if (isGridView) {
             val gridFolderSession = rememberEntranceSession("files_grid_${currentFolderId ?: "root"}")
+            val filesGridState = rememberLazyGridState()
+            val filesGridDragActive = remember { BooleanArray(1) }
+            val orderedCombinedKeys = remember(visibleFolders, visibleFiles) {
+                visibleFolders.map { "folder_${it.folderId}" } + visibleFiles.map { it.internalId }
+            }
+            val combinedSelectedKeys = remember(selectedFolderIds, selectedIds) {
+                if (selectedFolderIds.isEmpty()) selectedIds
+                else selectedFolderIds.mapTo(HashSet(selectedFolderIds.size + selectedIds.size)) { "folder_$it" }.apply { addAll(selectedIds) }
+            }
             LazyVerticalGrid(
+                state = filesGridState,
                 columns = GridCells.Fixed(2),
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 140.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -838,6 +851,29 @@ fun FilesScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .dragSelectForGrid(
+                        gridState = filesGridState,
+                        orderedSelectableKeysProvider = { orderedCombinedKeys },
+                        selectedKeysProvider = { combinedSelectedKeys },
+                        isSelectionModeProvider = { selectionMode },
+                        onSelectionChanged = { nextKeys ->
+                            val nextFolders = HashSet<String>()
+                            val nextFiles = HashSet<String>()
+                            for (k in nextKeys) {
+                                if (k.startsWith("folder_")) nextFolders.add(k.removePrefix("folder_"))
+                                else nextFiles.add(k)
+                            }
+                            selectedFolderIds = nextFolders
+                            selectedIds = nextFiles
+                        },
+                        onDragSelectActiveChanged = { filesGridDragActive[0] = it },
+                        isSelectableKey = { k -> k != "created_folders_header_grid" },
+                        resetKey = "${currentFolderId ?: "root"}_${activeNavTab.name}_grid",
+                        bottomInsetDp = 120.dp,
+                        checkboxCorner = DragSelectCheckboxCorner.TOP_START,
+                        checkboxHitZoneDp = 56.dp,
+                        enableHorizontalSwipeInSelectionMode = true
+                    )
             ) {
                 if (isFolderRootTab && visibleFolders.isNotEmpty()) {
                     item(
@@ -891,7 +927,9 @@ fun FilesScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedFolderIds = selectedFolderIds + folder.folderId
+                                    if (!filesGridDragActive[0]) {
+                                        selectedFolderIds = selectedFolderIds + folder.folderId
+                                    }
                                 }
                             )
                     ) {
@@ -1024,7 +1062,11 @@ fun FilesScreen(
                                         onOpenViewer(file.internalId)
                                     }
                                 },
-                                onLongClick = { selectedIds = selectedIds + file.internalId }
+                                onLongClick = {
+                                    if (!filesGridDragActive[0]) {
+                                        selectedIds = selectedIds + file.internalId
+                                    }
+                                }
                             )
                     ) {
                         val gridThumbKey = remember(
@@ -1170,13 +1212,45 @@ fun FilesScreen(
             }
         } else {
             val listFolderSession = rememberEntranceSession("files_list_${currentFolderId ?: "root"}")
+            val filesListState = rememberLazyListState()
+            val filesListDragActive = remember { BooleanArray(1) }
+            val orderedCombinedKeys = remember(visibleFolders, visibleFiles) {
+                visibleFolders.map { "folder_${it.folderId}" } + visibleFiles.map { it.internalId }
+            }
+            val combinedSelectedKeys = remember(selectedFolderIds, selectedIds) {
+                if (selectedFolderIds.isEmpty()) selectedIds
+                else selectedFolderIds.mapTo(HashSet(selectedFolderIds.size + selectedIds.size)) { "folder_$it" }.apply { addAll(selectedIds) }
+            }
             LazyColumn(
+                state = filesListState,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 140.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .dragSelectForList(
+                        listState = filesListState,
+                        orderedSelectableKeysProvider = { orderedCombinedKeys },
+                        selectedKeysProvider = { combinedSelectedKeys },
+                        isSelectionModeProvider = { selectionMode },
+                        onSelectionChanged = { nextKeys ->
+                            val nextFolders = HashSet<String>()
+                            val nextFiles = HashSet<String>()
+                            for (k in nextKeys) {
+                                if (k.startsWith("folder_")) nextFolders.add(k.removePrefix("folder_"))
+                                else nextFiles.add(k)
+                            }
+                            selectedFolderIds = nextFolders
+                            selectedIds = nextFiles
+                        },
+                        onDragSelectActiveChanged = { filesListDragActive[0] = it },
+                        isSelectableKey = { k -> k != "created_folders_header" },
+                        resetKey = "${currentFolderId ?: "root"}_${activeNavTab.name}_list",
+                        bottomInsetDp = 120.dp,
+                        checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                        checkboxHitZoneDp = 64.dp
+                    )
             ) {
                 if (isFolderRootTab && visibleFolders.isNotEmpty()) {
                     item(key = "created_folders_header") {
@@ -1229,7 +1303,9 @@ fun FilesScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedFolderIds = selectedFolderIds + folder.folderId
+                                    if (!filesListDragActive[0]) {
+                                        selectedFolderIds = selectedFolderIds + folder.folderId
+                                    }
                                 }
                             )
                     ) {
@@ -1407,7 +1483,9 @@ fun FilesScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedIds = selectedIds + file.internalId
+                                    if (!filesListDragActive[0]) {
+                                        selectedIds = selectedIds + file.internalId
+                                    }
                                 }
                             )
                     ) {
@@ -2119,18 +2197,12 @@ fun SettingsScreen(
     connectionStatus: ConnectionStatus,
     settings: AppSettings,
     cacheSizeBytes: Long,
-    hasGeminiKey: Boolean = false,
-    installedVersion: InstalledAppVersion? = null,
-    updateCheckState: AppUpdateCheckState = AppUpdateCheckState.Idle,
+    installedVersionName: String? = null,
     onBack: () -> Unit,
-    onSetAiCloudEnabled: (Boolean) -> Unit = {},
-    onSaveGeminiKey: (String) -> Unit = {},
     onSetThemePreference: (ThemePreference) -> Unit = {},
     onSetMaxCacheMb: (Int) -> Unit,
     onSetMaxConcurrentTransfers: (Int) -> Unit = {},
     onClearCache: () -> Unit,
-    onCheckForUpdates: () -> Unit = {},
-    onDismissUpdateDialog: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     onOpenTakeoutImport: () -> Unit = {},
     onDisconnectTelegram: () -> Unit
@@ -2139,11 +2211,10 @@ fun SettingsScreen(
     val colors = TeleVaultTheme.colors
     var showGuide by remember { mutableStateOf(false) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
-    var showAiKeyDialog by remember { mutableStateOf(false) }
     var emailCopiedFeedback by remember { mutableStateOf(false) }
 
-    val resolvedInstalledVersion = remember(installedVersion, context) {
-        installedVersion ?: runCatching {
+    val resolvedVersionName = remember(installedVersionName, context) {
+        installedVersionName?.takeIf { it.isNotBlank() } ?: runCatching {
             val pm = context.packageManager
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
@@ -2151,16 +2222,15 @@ fun SettingsScreen(
                 @Suppress("DEPRECATION")
                 pm.getPackageInfo(context.packageName, 0)
             }
-            InstalledAppVersion(
-                versionName = info.versionName?.takeIf { it.isNotBlank() } ?: com.example.BuildConfig.VERSION_NAME,
-                versionCode = PackageInfoCompat.getLongVersionCode(info)
-            )
-        }.getOrElse {
-            InstalledAppVersion(
-                versionName = com.example.BuildConfig.VERSION_NAME,
-                versionCode = com.example.BuildConfig.VERSION_CODE.toLong()
-            )
-        }
+            info.versionName?.takeIf { it.isNotBlank() } ?: com.example.BuildConfig.VERSION_NAME
+        }.getOrDefault(com.example.BuildConfig.VERSION_NAME)
+    }
+
+    val cardShape = remember { RoundedCornerShape(TeleVaultTheme.Radii.Card) }
+    val cardBorder = if (colors.borderSubtle.alpha > 0.05f) {
+        BorderStroke(1.dp, colors.borderSubtle)
+    } else {
+        null
     }
 
     LaunchedEffect(emailCopiedFeedback) {
@@ -2211,10 +2281,11 @@ fun SettingsScreen(
                 .navigationBarsPadding()
                 .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 128.dp)
         ) {
-            // Account & Connection
-            NeuCard(
-                cornerRadius = TeleVaultTheme.Radii.Card,
-                contentPadding = PaddingValues(16.dp),
+            // 1. Profile card with gradient, initials avatar, name, username, live status
+            SettingsProfileCard(
+                user = user,
+                connectionStatus = connectionStatus,
+                cardBorder = cardBorder,
                 modifier = Modifier
                     .fillMaxWidth()
                     .teleVaultEnter(
@@ -2224,56 +2295,13 @@ fun SettingsScreen(
                         delayMs = TeleVaultMotion.staggerDelay(0, TeleVaultMotion.HomeCardStaggerMs, 40),
                         sessionTracker = settingsSession
                     )
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    NeuIconWell(size = 48.dp) {
-                        Icon(
-                            Icons.Default.AccountCircle,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = user?.displayName ?: "Telegram Account",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            color = colors.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = buildString {
-                                val uname = user?.username
-                                if (!uname.isNullOrBlank()) append("@$uname • ")
-                                append(connectionStatus.name.replace('_', ' '))
-                            },
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = colors.mutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    NeuChip(
-                        label = if (connectionStatus == ConnectionStatus.READY) "Online" else "Connecting",
-                        selected = connectionStatus == ConnectionStatus.READY,
-                        onClick = {}
-                    )
-                }
-            }
+            )
 
-            // Appearance / Theme picker with visual previews
+            // 2. Appearance: three theme previews in one row
             SettingsAppearanceCard(
                 selectedTheme = settings.themePreference,
                 onSelectTheme = onSetThemePreference,
+                cardBorder = cardBorder,
                 modifier = Modifier
                     .fillMaxWidth()
                     .teleVaultEnter(
@@ -2286,203 +2314,53 @@ fun SettingsScreen(
                     .testTag("settings_appearance_card")
             )
 
-            // Local Cache & Simultaneous Uploads
-            NeuCard(
-                cornerRadius = TeleVaultTheme.Radii.Card,
-                contentPadding = PaddingValues(16.dp),
+            // 3. Local Cache: ring gauge with real usage & %, limit slider, Clear Non-Pinned Cache
+            SettingsLocalCacheCard(
+                cacheSizeBytes = cacheSizeBytes,
+                maxCacheSizeMb = settings.maxCacheSizeMb,
+                onSetMaxCacheMb = onSetMaxCacheMb,
+                onClearCache = onClearCache,
+                cardBorder = cardBorder,
                 modifier = Modifier
                     .fillMaxWidth()
                     .teleVaultEnter(
                         entranceKey = "settings_card_1",
                         offsetY = TeleVaultMotion.HomeCardRiseDp,
                         startScale = TeleVaultMotion.HomeCardStartScale,
-                        delayMs = TeleVaultMotion.staggerDelay(1, TeleVaultMotion.HomeCardStaggerMs, 40),
-                        sessionTracker = settingsSession
-                    )
-                    .testTag("settings_local_cache_card")
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    var sliderCacheMb by remember(settings.maxCacheSizeMb) {
-                        mutableFloatStateOf(settings.maxCacheSizeMb.toFloat().coerceIn(128f, 2048f))
-                    }
-                    val displayedLimitMb = sliderCacheMb.roundToInt().coerceIn(128, 2048)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.CleaningServices,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Local Cache: ${HashUtils.formatBytes(cacheSizeBytes)} / $displayedLimitMb MB",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = colors.text,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("local_cache_summary_text")
-                        )
-                    }
-                    val cacheCapBytes = (displayedLimitMb.toLong() * 1024L * 1024L).coerceAtLeast(1L)
-                    NeuProgressBar(progress = (cacheSizeBytes.toFloat() / cacheCapBytes.toFloat()).coerceIn(0f, 1f))
-                    Slider(
-                        value = sliderCacheMb,
-                        onValueChange = { next ->
-                            sliderCacheMb = next.coerceIn(128f, 2048f)
-                        },
-                        onValueChangeFinished = {
-                            onSetMaxCacheMb(sliderCacheMb.roundToInt().coerceIn(128, 2048))
-                        },
-                        valueRange = 128f..2048f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = colors.accent,
-                            activeTrackColor = colors.accent,
-                            inactiveTrackColor = colors.shadowDark.copy(alpha = 0.45f)
-                        ),
-                        modifier = Modifier.testTag("local_cache_slider")
-                    )
-                    NeuPillButton(
-                        onClick = onClearCache,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Clear Non-Pinned Cache", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.text)
-                    }
-
-                    Spacer(Modifier.height(2.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column {
-                            Text(
-                                text = "Simultaneous Uploads (${settings.maxConcurrentTransfers})",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                color = colors.text
-                            )
-                            Text(
-                                text = "Parallel workers for batch & folder uploads",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = colors.mutedText
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            (1..5).forEach { count ->
-                                NeuChip(
-                                    label = count.toString(),
-                                    selected = settings.maxConcurrentTransfers == count,
-                                    onClick = { onSetMaxConcurrentTransfers(count) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("concurrent_transfers_pill_$count")
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Optional AI Search Indexing (Opt-in with privacy disclosure)
-            NeuCard(
-                cornerRadius = TeleVaultTheme.Radii.Card,
-                contentPadding = PaddingValues(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .teleVaultEnter(
-                        entranceKey = "settings_card_2",
-                        offsetY = TeleVaultMotion.HomeCardRiseDp,
-                        startScale = TeleVaultMotion.HomeCardStartScale,
                         delayMs = TeleVaultMotion.staggerDelay(2, TeleVaultMotion.HomeCardStaggerMs, 40),
                         sessionTracker = settingsSession
                     )
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        NeuIconWell(size = 40.dp) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            "Smart Search & Indexing",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            color = colors.text
-                        )
-                    }
-                    Text(
-                        text = "Local EXIF camera metadata, PDF page detection, and text indexing run offline on-device. Optional Gemini cloud image tagging runs only when enabled with your own API key.",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        color = colors.mutedText
+                    .testTag("settings_local_cache_card")
+            )
+
+            // 4. Simultaneous Uploads: 1-5 segmented control
+            SettingsSimultaneousUploadsCard(
+                selectedCount = settings.maxConcurrentTransfers,
+                onSelectCount = onSetMaxConcurrentTransfers,
+                cardBorder = cardBorder,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .teleVaultEnter(
+                        entranceKey = "settings_card_uploads",
+                        offsetY = TeleVaultMotion.HomeCardRiseDp,
+                        startScale = TeleVaultMotion.HomeCardStartScale,
+                        delayMs = TeleVaultMotion.staggerDelay(3, TeleVaultMotion.HomeCardStaggerMs, 40),
+                        sessionTracker = settingsSession
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Cloud AI Image Tagging",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                color = colors.text
-                            )
-                            Text(
-                                text = if (hasGeminiKey) "Personal Gemini API key saved" else "Optional — requires your Gemini API key",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = colors.mutedText
-                            )
-                        }
-                        NeuSwitch(
-                            checked = settings.aiCloudEnrichmentEnabled,
-                            onCheckedChange = { checked ->
-                                if (checked && !hasGeminiKey) {
-                                    showAiKeyDialog = true
-                                } else {
-                                    onSetAiCloudEnabled(checked)
-                                }
-                            },
-                            contentDescription = "Cloud AI Image Tagging"
-                        )
-                    }
-                    NeuPillButton(
-                        onClick = { showAiKeyDialog = true },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (hasGeminiKey) "Update or Clear Gemini API Key" else "Configure Gemini API Key",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.text
-                        )
-                    }
-                }
-            }
+            )
 
-
-            // Google Takeout Import (flat, zero-neumorphic, theme tokens only)
-            val takeoutBorder = if (colors.borderSubtle.alpha > 0.05f) {
-                BorderStroke(1.dp, colors.borderSubtle)
-            } else {
-                BorderStroke(1.dp, colors.mutedText.copy(alpha = 0.24f))
-            }
+            // 5. Google Takeout Import row
             Surface(
-                shape = RoundedCornerShape(TeleVaultTheme.Radii.Card),
+                shape = cardShape,
                 color = colors.cardColor,
                 tonalElevation = 0.dp,
                 shadowElevation = 0.dp,
-                border = takeoutBorder,
+                border = cardBorder ?: BorderStroke(1.dp, colors.mutedText.copy(alpha = 0.14f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(TeleVaultTheme.Radii.Card))
+                    .clip(cardShape)
                     .clickable(onClick = onOpenTakeoutImport)
-                    .sizeIn(minHeight = 48.dp)
+                    .sizeIn(minHeight = 64.dp)
                     .testTag("settings_takeout_import_card")
             ) {
                 Row(
@@ -2490,26 +2368,30 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.FolderZip,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Google Takeout Import",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.text
-                        )
-                        Text(
-                            text = "Stream ZIPs or folders, match JSON sidecars, restore dates, GPS & albums",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.mutedText
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderZip,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
+                    Text(
+                        text = "Google Takeout Import",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = "Open Google Takeout Import",
@@ -2518,31 +2400,48 @@ fun SettingsScreen(
                 }
             }
 
-            // About TeleVault
+            // 6. About TeleVault: Developer, Version, email with copy button
             val developerName = "Kazi Junaed"
             val developerEmail = "kazijunaedxvii@gmail.com"
-            NeuCard(
-                cornerRadius = TeleVaultTheme.Radii.Card,
-                contentPadding = PaddingValues(16.dp),
+            Surface(
+                shape = cardShape,
+                color = colors.cardColor,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                border = cardBorder,
                 modifier = Modifier
                     .fillMaxWidth()
                     .teleVaultEnter(
-                        entranceKey = "settings_card_3",
+                        entranceKey = "settings_card_about",
                         offsetY = TeleVaultMotion.HomeCardRiseDp,
                         startScale = TeleVaultMotion.HomeCardStartScale,
-                        delayMs = TeleVaultMotion.staggerDelay(3, TeleVaultMotion.HomeCardStaggerMs, 40),
+                        delayMs = TeleVaultMotion.staggerDelay(4, TeleVaultMotion.HomeCardStaggerMs, 40),
                         sessionTracker = settingsSession
                     )
                     .testTag("settings_build_info_card")
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        NeuIconWell(size = 40.dp) {
-                            Icon(Icons.Default.Info, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            "About TeleVault",
+                            text = "About TeleVault",
                             fontFamily = RobotoBoldFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
@@ -2550,27 +2449,24 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+
                     SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsBuildInfoRow("Developer", developerName)
-                            SettingsBuildInfoRow("Version", resolvedInstalledVersion.versionName)
-                            SettingsBuildInfoRow("Build Number", resolvedInstalledVersion.versionCode.toString())
-                            SettingsBuildInfoRow("Build Time", com.example.BuildConfig.BUILD_TIMESTAMP)
-                            SettingsBuildInfoRow("Build ID", com.example.BuildConfig.BUILD_ID)
-                            SettingsBuildInfoRow("Package ID", com.example.BuildConfig.APPLICATION_ID)
+                            SettingsInfoRow(label = "Developer", value = developerName)
+                            SettingsInfoRow(label = "Version", value = resolvedVersionName)
                         }
                     }
 
-                    // Interactive developer email row: opens mail client on tap + copy button
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .neuPressed(shape = RoundedCornerShape(TeleVaultTheme.Radii.IconWell))
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.surfaceMuted)
                             .clickable {
                                 val mailIntent = Intent(Intent.ACTION_SENDTO).apply {
                                     data = Uri.parse("mailto:$developerEmail")
-                                    putExtra(Intent.EXTRA_SUBJECT, "TeleVault Android v${resolvedInstalledVersion.versionName}")
+                                    putExtra(Intent.EXTRA_SUBJECT, "TeleVault Android v$resolvedVersionName")
                                 }
                                 val launched = runCatching {
                                     context.startActivity(Intent.createChooser(mailIntent, "Email Developer"))
@@ -2592,12 +2488,12 @@ fun SettingsScreen(
                             tint = colors.accent,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Email",
                                 fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.Medium,
                                 fontSize = 11.sp,
                                 color = colors.mutedText
                             )
@@ -2607,7 +2503,8 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
                                 color = colors.accent,
-                                softWrap = true
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         IconButton(
@@ -2629,96 +2526,45 @@ fun SettingsScreen(
                             )
                         }
                     }
-
-                    val isCheckingUpdate = updateCheckState is AppUpdateCheckState.Checking
-                    NeuPillButton(
-                        onClick = onCheckForUpdates,
-                        enabled = !isCheckingUpdate,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("check_update_button")
-                    ) {
-                        if (isCheckingUpdate) {
-                            CircularProgressIndicator(
-                                color = colors.accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "Checking for Updates...",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.text
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.SystemUpdate,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "Check for Latest Update",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.text
-                            )
-                        }
-                    }
-
-                    when (updateCheckState) {
-                        is AppUpdateCheckState.UpToDate -> {
-                            Text(
-                                text = "You're up to date (v${updateCheckState.currentVersion.versionName}, build ${updateCheckState.currentVersion.versionCode}).",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = colors.accent,
-                                modifier = Modifier.testTag("update_status_text")
-                            )
-                        }
-                        is AppUpdateCheckState.NotConfigured -> {
-                            Text(
-                                text = updateCheckState.message,
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = colors.mutedText,
-                                modifier = Modifier.testTag("update_status_text")
-                            )
-                        }
-                        is AppUpdateCheckState.Error -> {
-                            Text(
-                                text = updateCheckState.message,
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = colors.errorTint,
-                                modifier = Modifier.testTag("update_status_text")
-                            )
-                        }
-                        else -> Unit
-                    }
                 }
             }
 
-            // Disconnect
-            NeuPillButton(
-                onClick = { showDisconnectConfirm = true },
+            // 7. Disconnect Telegram Account
+            Surface(
+                shape = RoundedCornerShape(TeleVaultTheme.Radii.Pill),
+                color = colors.errorContainer.copy(alpha = if (colors.isDark) 0.72f else 0.90f),
+                border = BorderStroke(1.dp, colors.errorTint.copy(alpha = 0.32f)),
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .sizeIn(minHeight = 52.dp)
+                    .clip(RoundedCornerShape(TeleVaultTheme.Radii.Pill))
+                    .clickable { showDisconnectConfirm = true }
                     .testTag("disconnect_telegram_button")
             ) {
-                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = colors.errorTint)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "Disconnect Telegram Account",
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    color = colors.errorTint
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = null,
+                        tint = colors.errorTint,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Disconnect Telegram Account",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = colors.errorTint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -2726,128 +2572,6 @@ fun SettingsScreen(
 
     if (showGuide) {
         BeginnerSetupGuideDialog(onDismiss = { showGuide = false })
-    }
-
-    if (showAiKeyDialog) {
-        var keyInput by remember { mutableStateOf("") }
-        NeuDialog(
-            onDismissRequest = { showAiKeyDialog = false },
-            title = "Cloud AI Image Tagging"
-        ) {
-            Text(
-                text = "Privacy Notice: When you run metadata indexing on a photo with AI enabled, a compressed preview is sent to Google Gemini using your own API key. Keys are stored encrypted in AndroidKeyStore.",
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                color = colors.mutedText
-            )
-            Spacer(Modifier.height(12.dp))
-            NeuTextField(
-                value = keyInput,
-                onValueChange = { keyInput = it },
-                placeholder = "Gemini API Key (leave blank to clear)"
-            )
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                NeuPillButton(onClick = { showAiKeyDialog = false }, modifier = Modifier.weight(1f)) {
-                    Text("Cancel", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.text)
-                }
-                NeuPillButton(
-                    onClick = {
-                        onSaveGeminiKey(keyInput)
-                        if (keyInput.isNotBlank()) onSetAiCloudEnabled(true)
-                        showAiKeyDialog = false
-                    },
-                    isAccent = true,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Save", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.onAccent)
-                }
-            }
-        }
-    }
-
-    if (updateCheckState is AppUpdateCheckState.UpdateAvailable) {
-        val release = updateCheckState.remoteRelease
-        val targetUrl = release.apkDownloadUrl ?: release.releaseUrl
-        NeuDialog(
-            onDismissRequest = onDismissUpdateDialog,
-            title = "Update Available"
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Installed: v${updateCheckState.currentVersion.versionName} (${updateCheckState.currentVersion.versionCode})",
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    color = colors.mutedText
-                )
-                Text(
-                    text = "Latest: v${release.versionName}" +
-                        (release.versionCode?.let { " ($it)" } ?: ""),
-                    fontFamily = RobotoBoldFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = colors.accent
-                )
-                if (release.releaseNotes.isNotBlank()) {
-                    Text(
-                        text = release.releaseNotes,
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        color = colors.text,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(120.dp)
-                            .verticalScroll(rememberScrollState())
-                    )
-                }
-                if (!release.sha256.isNullOrBlank()) {
-                    Text(
-                        text = "SHA-256: ${release.sha256.take(16)}...",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        color = colors.mutedText
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                    NeuPillButton(
-                        onClick = onDismissUpdateDialog,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Later", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.text)
-                    }
-                    if (targetUrl != null) {
-                        NeuPillButton(
-                            onClick = {
-                                val opened = runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-                                    true
-                                }.getOrDefault(false)
-                                if (!opened) {
-                                    onShowMessage("No browser available to open update link")
-                                }
-                                onDismissUpdateDialog()
-                            },
-                            isAccent = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("download_update_button")
-                        ) {
-                            Text(
-                                text = if (release.apkDownloadUrl != null) "Download APK" else "View Release",
-                                fontFamily = RobotoBoldFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.onAccent
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 
     if (showDisconnectConfirm) {
@@ -2883,29 +2607,455 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsBuildInfoRow(label: String, value: String) {
+private fun SettingsProfileCard(
+    user: TelegramUserInfo?,
+    connectionStatus: ConnectionStatus,
+    cardBorder: BorderStroke?,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val cardShape = remember { RoundedCornerShape(22.dp) }
+    val displayName = user?.displayName ?: "Telegram Account"
+    val initials = remember(user?.firstName, user?.lastName, user?.username, displayName) {
+        val parts = listOfNotNull(
+            user?.firstName?.trim()?.takeIf { it.isNotEmpty() },
+            user?.lastName?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        when {
+            parts.size >= 2 -> "${parts[0].first()}${parts[1].first()}".uppercase()
+            parts.size == 1 -> parts[0].take(2).uppercase()
+            else -> displayName
+                .split(' ')
+                .filter { it.isNotBlank() }
+                .take(2)
+                .map { it.first() }
+                .joinToString("")
+                .uppercase()
+                .ifBlank { "TV" }
+        }
+    }
+    val usernameText = user?.username?.trim()?.takeIf { it.isNotEmpty() }?.let { "@$it" }
+    val statusText = when (connectionStatus) {
+        ConnectionStatus.READY -> "Online"
+        ConnectionStatus.WAITING_FOR_NETWORK -> "Offline"
+        ConnectionStatus.UPDATING -> "Updating"
+        ConnectionStatus.CONNECTING, ConnectionStatus.CONNECTING_TO_PROXY -> "Connecting"
+    }
+    val statusColor = when (connectionStatus) {
+        ConnectionStatus.READY -> colors.successDot
+        ConnectionStatus.WAITING_FOR_NETWORK -> colors.errorTint
+        ConnectionStatus.UPDATING, ConnectionStatus.CONNECTING, ConnectionStatus.CONNECTING_TO_PROXY -> colors.accent
+    }
+    val headerBrush = remember(colors.accent, colors.cardColor, colors.isDark) {
+        Brush.linearGradient(
+            colors = listOf(
+                colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.16f),
+                colors.cardColor,
+                colors.cardColor
+            )
+        )
+    }
+    val avatarBrush = remember(colors.accent, colors.activeNavColor) {
+        Brush.linearGradient(
+            colors = listOf(colors.accent, colors.activeNavColor)
+        )
+    }
+
+    Surface(
+        shape = cardShape,
+        color = Color.Transparent,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = cardBorder,
+        modifier = modifier
+            .clip(cardShape)
+            .background(brush = headerBrush, shape = cardShape)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 18.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(avatarBrush)
+                    .border(2.dp, colors.cardColor, CircleShape)
+            ) {
+                Text(
+                    text = initials,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 20.sp,
+                    color = colors.onAccent,
+                    maxLines = 1
+                )
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = displayName,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (usernameText != null) {
+                    Text(
+                        text = usernameText,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        color = colors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Text(
+                        text = connectionStatus.name.replace('_', ' '),
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        color = colors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(TeleVaultTheme.Radii.Pill))
+                    .background(statusColor.copy(alpha = if (colors.isDark) 0.16f else 0.14f))
+                    .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(TeleVaultTheme.Radii.Pill))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusColor)
+                )
+                Text(
+                    text = statusText,
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    color = colors.text,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsLocalCacheCard(
+    cacheSizeBytes: Long,
+    maxCacheSizeMb: Int,
+    onSetMaxCacheMb: (Int) -> Unit,
+    onClearCache: () -> Unit,
+    cardBorder: BorderStroke?,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val cardShape = remember { RoundedCornerShape(TeleVaultTheme.Radii.Card) }
+    var sliderCacheMb by remember(maxCacheSizeMb) {
+        mutableFloatStateOf(maxCacheSizeMb.toFloat().coerceIn(128f, 2048f))
+    }
+    val displayedLimitMb = sliderCacheMb.roundToInt().coerceIn(128, 2048)
+    val cacheCapBytes = (displayedLimitMb.toLong() * 1024L * 1024L).coerceAtLeast(1L)
+    val rawFraction = (cacheSizeBytes.toFloat() / cacheCapBytes.toFloat()).coerceIn(0f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = rawFraction,
+        animationSpec = tween(durationMillis = 280),
+        label = "cache_ring_progress"
+    )
+    val percentLabel = "${(rawFraction * 100f).roundToInt()}%"
+    val formattedUsed = remember(cacheSizeBytes) { HashUtils.formatBytes(cacheSizeBytes) }
+
+    Surface(
+        shape = cardShape,
+        color = colors.cardColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = cardBorder,
+        modifier = modifier
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CleaningServices,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "Local Cache",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = colors.text,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(84.dp)
+                ) {
+                    val trackColor = colors.surfaceMuted
+                    val arcColor = colors.accent
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokeWidthPx = 9.dp.toPx()
+                        val inset = strokeWidthPx / 2f
+                        val arcSize = androidx.compose.ui.geometry.Size(
+                            width = (size.width - strokeWidthPx).coerceAtLeast(1f),
+                            height = (size.height - strokeWidthPx).coerceAtLeast(1f)
+                        )
+                        drawArc(
+                            color = trackColor,
+                            startAngle = 0f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokeWidthPx, cap = StrokeCap.Round)
+                        )
+                        val sweep = (animatedFraction * 360f).coerceIn(0f, 360f)
+                        if (sweep > 0.5f) {
+                            drawArc(
+                                color = arcColor,
+                                startAngle = -90f,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = Offset(inset, inset),
+                                size = arcSize,
+                                style = Stroke(width = strokeWidthPx, cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+                    Text(
+                        text = percentLabel,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = colors.text,
+                        maxLines = 1
+                    )
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "$formattedUsed / $displayedLimitMb MB",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = colors.text,
+                        modifier = Modifier.testTag("local_cache_summary_text")
+                    )
+                    Text(
+                        text = "Limit: $displayedLimitMb MB",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        color = colors.mutedText
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Slider(
+                    value = sliderCacheMb,
+                    onValueChange = { next ->
+                        sliderCacheMb = next.coerceIn(128f, 2048f)
+                    },
+                    onValueChangeFinished = {
+                        onSetMaxCacheMb(sliderCacheMb.roundToInt().coerceIn(128, 2048))
+                    },
+                    valueRange = 128f..2048f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
+                        inactiveTrackColor = colors.surfaceMuted
+                    ),
+                    modifier = Modifier.testTag("local_cache_slider")
+                )
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Text(
+                        text = "128 MB",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.sp,
+                        color = colors.mutedText
+                    )
+                    Text(
+                        text = "2 GB",
+                        fontFamily = RobotoBoldFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.sp,
+                        color = colors.mutedText
+                    )
+                }
+            }
+
+            NeuPillButton(
+                onClick = onClearCache,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .sizeIn(minHeight = 48.dp)
+            ) {
+                Text(
+                    text = "Clear Non-Pinned Cache",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.text
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSimultaneousUploadsCard(
+    selectedCount: Int,
+    onSelectCount: (Int) -> Unit,
+    cardBorder: BorderStroke?,
+    modifier: Modifier = Modifier
+) {
+    val colors = TeleVaultTheme.colors
+    val cardShape = remember { RoundedCornerShape(TeleVaultTheme.Radii.Card) }
+    val trackShape = remember { RoundedCornerShape(14.dp) }
+    val segmentShape = remember { RoundedCornerShape(10.dp) }
+
+    Surface(
+        shape = cardShape,
+        color = colors.cardColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = cardBorder,
+        modifier = modifier
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Simultaneous Uploads ($selectedCount)",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = colors.text
+                )
+                Text(
+                    text = "Parallel workers for batch & folder uploads",
+                    fontFamily = RobotoBoldFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 12.sp,
+                    color = colors.mutedText
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(trackShape)
+                    .background(colors.surfaceMuted)
+                    .padding(4.dp)
+            ) {
+                (1..5).forEach { count ->
+                    val selected = selectedCount == count
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minHeight = 48.dp)
+                            .clip(segmentShape)
+                            .background(if (selected) colors.accent else Color.Transparent)
+                            .clickable(role = Role.RadioButton) { onSelectCount(count) }
+                            .semantics {
+                                contentDescription = "$count simultaneous upload${if (count == 1) "" else "s"}${if (selected) ", selected" else ""}"
+                            }
+                            .testTag("concurrent_transfers_pill_$count")
+                    ) {
+                        Text(
+                            text = count.toString(),
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = if (selected) colors.onAccent else colors.text,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsInfoRow(label: String, value: String) {
     val colors = TeleVaultTheme.colors
     Row(
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(
             text = label,
             fontFamily = RobotoBoldFontFamily,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            color = colors.mutedText,
-            modifier = Modifier.width(96.dp)
+            fontWeight = FontWeight.Medium,
+            fontSize = 13.sp,
+            color = colors.mutedText
         )
         Text(
             text = value,
             fontFamily = RobotoBoldFontFamily,
             fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
             color = colors.text,
-            softWrap = true,
-            modifier = Modifier.weight(1f)
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -2914,9 +3064,11 @@ private fun SettingsBuildInfoRow(label: String, value: String) {
 private fun SettingsAppearanceCard(
     selectedTheme: ThemePreference,
     onSelectTheme: (ThemePreference) -> Unit,
+    cardBorder: BorderStroke?,
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
+    val cardShape = remember { RoundedCornerShape(TeleVaultTheme.Radii.Card) }
     val systemIsDark = isSystemInDarkTheme()
     val themes = remember {
         listOf(
@@ -2926,14 +3078,26 @@ private fun SettingsAppearanceCard(
         )
     }
 
-    NeuCard(
-        cornerRadius = TeleVaultTheme.Radii.Card,
-        contentPadding = PaddingValues(16.dp),
+    Surface(
+        shape = cardShape,
+        color = colors.cardColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = cardBorder,
         modifier = modifier
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                NeuIconWell(size = 40.dp) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f))
+                ) {
                     Icon(
                         imageVector = Icons.Default.Palette,
                         contentDescription = null,
@@ -2953,32 +3117,26 @@ private fun SettingsAppearanceCard(
                     Text(
                         text = selectedTheme.displayName,
                         fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.Medium,
                         fontSize = 12.sp,
                         color = colors.mutedText
                     )
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                themes.chunked(2).forEach { rowItems ->
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        rowItems.forEach { pref ->
-                            ThemePreviewOptionCard(
-                                preference = pref,
-                                selected = selectedTheme == pref,
-                                systemIsDark = systemIsDark,
-                                onClick = { onSelectTheme(pref) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (rowItems.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
+            // All three theme previews in a single row
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                themes.forEach { pref ->
+                    ThemePreviewOptionCard(
+                        preference = pref,
+                        selected = selectedTheme == pref,
+                        systemIsDark = systemIsDark,
+                        onClick = { onSelectTheme(pref) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
@@ -2997,144 +3155,136 @@ private fun ThemePreviewOptionCard(
     val previewPalette = remember(preference, systemIsDark) {
         vaultPaletteFor(preference, systemIsDark)
     }
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = remember { RoundedCornerShape(14.dp) }
+    val previewShape = remember { RoundedCornerShape(10.dp) }
     val borderColor = if (selected) activeColors.accent else activeColors.mutedText.copy(alpha = 0.22f)
     val borderWidth = if (selected) 2.dp else 1.dp
 
     Column(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
             .sizeIn(minHeight = 48.dp)
             .clip(cardShape)
-            .background(if (selected) activeColors.accent.copy(alpha = 0.12f) else activeColors.surfaceMuted.copy(alpha = if (activeColors.isFlat) 0.55f else 0.45f))
+            .background(
+                if (selected) activeColors.accent.copy(alpha = 0.12f)
+                else activeColors.surfaceMuted.copy(alpha = if (activeColors.isFlat) 0.55f else 0.45f)
+            )
             .border(width = borderWidth, color = borderColor, shape = cardShape)
             .clickable(role = Role.RadioButton, onClick = onClick)
             .semantics {
                 contentDescription = "${preference.displayName} theme, ${if (selected) "selected" else "not selected"}"
             }
-            .padding(10.dp)
+            .padding(7.dp)
             .testTag("theme_option_${preference.name.lowercase()}")
     ) {
-        // Miniature live UI preview strip
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .height(54.dp)
+                .clip(previewShape)
                 .background(previewPalette.background)
                 .border(
                     width = 1.dp,
                     color = previewPalette.mutedText.copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = previewShape
                 )
         ) {
             Column(
                 verticalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(6.dp)
+                    .padding(5.dp)
             ) {
-                    // Mini header row
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(28.dp)
-                                .height(5.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.text)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (previewPalette.isFlat) Color.Black else previewPalette.accent
-                                )
-                                .then(
-                                    if (previewPalette.borderSubtle.alpha > 0f) {
-                                        Modifier.border(0.75.dp, previewPalette.borderSubtle, CircleShape)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                        )
-                    }
-                    // Mini card row
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(previewPalette.cardColor)
-                            .padding(horizontal = 6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.photosColor)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.videosColor)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.mutedText.copy(alpha = 0.65f))
-                        )
-                    }
-                    // Mini bottom nav pill
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(12.dp)
+                            .width(20.dp)
+                            .height(4.dp)
                             .clip(CircleShape)
-                            .background(previewPalette.bottomNavColor)
-                            .padding(horizontal = 6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(10.dp)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.mutedText.copy(alpha = 0.45f))
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.accent)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(10.dp)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(previewPalette.activeNavColor)
-                        )
-                    }
+                            .background(previewPalette.text)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.accent)
+                    )
                 }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(16.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(previewPalette.cardColor)
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.photosColor)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.videosColor)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.mutedText.copy(alpha = 0.65f))
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(9.dp)
+                        .clip(CircleShape)
+                        .background(previewPalette.bottomNavColor)
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(7.dp)
+                            .height(3.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.mutedText.copy(alpha = 0.45f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.accent)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(7.dp)
+                            .height(3.dp)
+                            .clip(CircleShape)
+                            .background(previewPalette.activeNavColor)
+                    )
+                }
+            }
 
             if (selected) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .size(18.dp)
+                        .padding(3.dp)
+                        .size(16.dp)
                         .clip(CircleShape)
                         .background(activeColors.accent)
                 ) {
@@ -3142,33 +3292,22 @@ private fun ThemePreviewOptionCard(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = null,
                         tint = activeColors.onAccent,
-                        modifier = Modifier.size(12.dp)
+                        modifier = Modifier.size(10.dp)
                     )
                 }
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                text = preference.displayName,
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.5.sp,
-                color = activeColors.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = preference.description,
-                fontFamily = RobotoBoldFontFamily,
-                fontWeight = FontWeight.Normal,
-                fontSize = 10.5.sp,
-                lineHeight = 13.sp,
-                color = activeColors.mutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Text(
+            text = preference.displayName,
+            fontFamily = RobotoBoldFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.5.sp,
+            color = if (selected) activeColors.accent else activeColors.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
     }
 }
 

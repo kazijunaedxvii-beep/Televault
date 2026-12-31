@@ -929,9 +929,6 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             composable<SettingsRoute> {
                                 val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
                                 val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
-                                val hasGeminiApiKey by viewModel.hasGeminiApiKey.collectAsStateWithLifecycle()
-                                val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
-                                val installedVersion = remember { viewModel.installedAppVersion }
 
                                 LaunchedEffect(Unit) {
                                     viewModel.refreshCacheSize(force = true)
@@ -942,20 +939,13 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     connectionStatus = connectionStatus,
                                     settings = settings,
                                     cacheSizeBytes = cacheSizeBytes,
-                                    hasGeminiKey = hasGeminiApiKey,
-                                    installedVersion = installedVersion,
-                                    updateCheckState = updateCheckState,
                                     onBack = {
                                         if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
                                     },
-                                    onSetAiCloudEnabled = viewModel::setAiCloudEnrichmentEnabled,
-                                    onSaveGeminiKey = viewModel::saveGeminiApiKey,
                                     onSetThemePreference = viewModel::setThemePreference,
                                     onSetMaxCacheMb = viewModel::setMaxCacheSizeMb,
                                     onSetMaxConcurrentTransfers = viewModel::setMaxConcurrentTransfers,
                                     onClearCache = viewModel::clearNonPinnedCache,
-                                    onCheckForUpdates = viewModel::checkForAppUpdates,
-                                    onDismissUpdateDialog = viewModel::dismissUpdateDialog,
                                     onShowMessage = viewModel::emitGalleryMessage,
                                     onOpenTakeoutImport = { navController.navigate(TakeoutImportRoute) },
                                     onDisconnectTelegram = viewModel::disconnectTelegram

@@ -47,6 +47,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
@@ -403,12 +406,29 @@ fun VideosScreen(
         }
 
         val videosListSession = rememberEntranceSession("videos_standalone_list")
+        val videosListState = rememberLazyListState()
+        val videosDragActive = remember { BooleanArray(1) }
+        val orderedVideoIds = remember(videos) { videos.map { it.internalId } }
+        val videoSelectableKeySet = remember(orderedVideoIds) { orderedVideoIds.toHashSet() }
         LazyColumn(
+            state = videosListState,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 128.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .dragSelectForList(
+                    listState = videosListState,
+                    orderedSelectableKeysProvider = { orderedVideoIds },
+                    selectedKeysProvider = { selectedIds },
+                    isSelectionModeProvider = { selectionMode },
+                    onSelectionChanged = { selectedIds = it },
+                    onDragSelectActiveChanged = { videosDragActive[0] = it },
+                    isSelectableKey = { k -> k in videoSelectableKeySet },
+                    bottomInsetDp = 120.dp,
+                    checkboxCorner = DragSelectCheckboxCorner.TOP_START,
+                    checkboxHitZoneDp = 64.dp
+                )
         ) {
             // Auto Video Backup Control Panel
             item(key = "auto_video_backup_card") {
@@ -869,7 +889,9 @@ fun VideosScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedIds = selectedIds + video.internalId
+                                    if (!videosDragActive[0]) {
+                                        selectedIds = selectedIds + video.internalId
+                                    }
                                 }
                             )
                     ) {

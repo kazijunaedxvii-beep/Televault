@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -41,6 +42,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectBoundsRegistry
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForGrid
+import com.example.ui.selection.dragSelectForGroupedList
+import com.example.ui.selection.dragSelectForList
+import com.example.ui.selection.registerDragSelectBounds
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -385,12 +393,28 @@ fun SmartSearchScreen(
         } else {
             val searchSession = rememberEntranceSession("smart_search_results")
             val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val searchListState = rememberLazyListState()
+            val searchDragActive = remember { BooleanArray(1) }
+            val orderedSearchIds = remember(visibleMetadataResults) { visibleMetadataResults.map { it.internalId } }
             LazyColumn(
+                state = searchListState,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + navBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .dragSelectForList(
+                        listState = searchListState,
+                        orderedSelectableKeysProvider = { orderedSearchIds },
+                        selectedKeysProvider = { selectedIds },
+                        isSelectionModeProvider = { selectionMode },
+                        onSelectionChanged = { selectedIds = it },
+                        onDragSelectActiveChanged = { searchDragActive[0] = it },
+                        resetKey = "${queryText}_${category.name}_${selectedFolderId.orEmpty()}_${datePreset.name}",
+                        bottomInsetDp = 32.dp + navBottomPadding,
+                        checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                        checkboxHitZoneDp = 56.dp
+                    )
             ) {
                 itemsIndexed(
                     items = visibleMetadataResults,
@@ -435,7 +459,9 @@ fun SmartSearchScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedIds = selectedIds + file.internalId
+                                    if (!searchDragActive[0]) {
+                                        selectedIds = selectedIds + file.internalId
+                                    }
                                 }
                             )
                             .pressScale()
@@ -1392,13 +1418,28 @@ fun DuplicatesScreen(
 
             activeCategory == DuplicateCategory.EXACT -> {
                 val dupExactSession = rememberEntranceSession("duplicates_exact")
+                val dupExactListState = rememberLazyListState()
+                val dupExactBounds = remember { DragSelectBoundsRegistry() }
+                val orderedExactKeys = remember(scanState.groups) {
+                    scanState.groups.flatMap { g -> g.items.map { it.key } }
+                }
                 LazyColumn(
+                    state = dupExactListState,
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .navigationBarsPadding()
+                        .dragSelectForGroupedList(
+                            listState = dupExactListState,
+                            boundsRegistry = dupExactBounds,
+                            orderedSelectableKeysProvider = { orderedExactKeys },
+                            selectedKeysProvider = { scanState.selectedKeys },
+                            onToggleKey = onToggleSelect,
+                            resetKey = "exact_${scanState.groups.size}",
+                            bottomInsetDp = 32.dp
+                        )
                         .testTag("duplicates_exact_list")
                 ) {
                     itemsIndexed(
@@ -1483,7 +1524,8 @@ fun DuplicatesScreen(
                                             },
                                             onCompare = {
                                                 compareTarget = "Exact Duplicate (${group.items.size})" to group.items
-                                            }
+                                            },
+                                            boundsModifier = Modifier.registerDragSelectBounds(dupExactBounds, item.key)
                                         )
                                     }
                                 }
@@ -1494,13 +1536,28 @@ fun DuplicatesScreen(
             }
 
             activeCategory == DuplicateCategory.SIMILAR -> {
+                val dupSimilarListState = rememberLazyListState()
+                val dupSimilarBounds = remember { DragSelectBoundsRegistry() }
+                val orderedSimilarKeys = remember(scanState.similarGroups) {
+                    scanState.similarGroups.flatMap { g -> g.items.map { it.key } }
+                }
                 LazyColumn(
+                    state = dupSimilarListState,
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .navigationBarsPadding()
+                        .dragSelectForGroupedList(
+                            listState = dupSimilarListState,
+                            boundsRegistry = dupSimilarBounds,
+                            orderedSelectableKeysProvider = { orderedSimilarKeys },
+                            selectedKeysProvider = { scanState.selectedKeys },
+                            onToggleKey = onToggleSelect,
+                            resetKey = "similar_${scanState.similarGroups.size}",
+                            bottomInsetDp = 32.dp
+                        )
                         .testTag("duplicates_similar_list")
                 ) {
                     item {
@@ -1584,7 +1641,8 @@ fun DuplicatesScreen(
                                             },
                                             onCompare = {
                                                 compareTarget = "${group.averageSimilarityPercent}% Similar (${group.items.size})" to group.items
-                                            }
+                                            },
+                                            boundsModifier = Modifier.registerDragSelectBounds(dupSimilarBounds, item.key)
                                         )
                                     }
                                 }
@@ -1594,13 +1652,28 @@ fun DuplicatesScreen(
                 }
             }
             else -> {
+                val dupPotentialListState = rememberLazyListState()
+                val dupPotentialBounds = remember { DragSelectBoundsRegistry() }
+                val orderedPotentialKeys = remember(scanState.potentialGroups) {
+                    scanState.potentialGroups.flatMap { g -> g.items.map { it.key } }
+                }
                 LazyColumn(
+                    state = dupPotentialListState,
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .navigationBarsPadding()
+                        .dragSelectForGroupedList(
+                            listState = dupPotentialListState,
+                            boundsRegistry = dupPotentialBounds,
+                            orderedSelectableKeysProvider = { orderedPotentialKeys },
+                            selectedKeysProvider = { scanState.selectedKeys },
+                            onToggleKey = onToggleSelect,
+                            resetKey = "potential_${scanState.potentialGroups.size}",
+                            bottomInsetDp = 32.dp
+                        )
                         .testTag("duplicates_potential_list")
                 ) {
                     item {
@@ -1672,7 +1745,8 @@ fun DuplicatesScreen(
                                                 if (group.items.any { it.isImage }) {
                                                     compareTarget = "Potential Duplicate (${group.items.size})" to group.items
                                                 }
-                                            }
+                                            },
+                                            boundsModifier = Modifier.registerDragSelectBounds(dupPotentialBounds, item.key)
                                         )
                                     }
                                 }
@@ -1840,7 +1914,8 @@ private fun DuplicateGroupItemRow(
     isProtectedLastCopy: Boolean,
     bestBadgeLabel: String,
     onToggle: () -> Unit,
-    onCompare: () -> Unit
+    onCompare: () -> Unit,
+    boundsModifier: Modifier = Modifier
 ) {
     val palette = LocalVaultColors.current
     val context = LocalContext.current
@@ -1867,6 +1942,7 @@ private fun DuplicateGroupItemRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .then(boundsModifier)
             .then(
                 if (checked) {
                     Modifier.neuPressed(shape = RoundedCornerShape(TeleVaultTheme.Radii.IconWell))
@@ -2388,7 +2464,11 @@ fun RecycleBinScreen(
                 )
             }
         } else {
+            val trashGridState = rememberLazyGridState()
+            val trashDragActive = remember { BooleanArray(1) }
+            val orderedTrashIds = remember(deletedFiles) { deletedFiles.map { it.internalId } }
             LazyVerticalGrid(
+                state = trashGridState,
                 columns = GridCells.Fixed(3),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 32.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -2397,6 +2477,18 @@ fun RecycleBinScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .dragSelectForGrid(
+                        gridState = trashGridState,
+                        orderedSelectableKeysProvider = { orderedTrashIds },
+                        selectedKeysProvider = { selectedIds },
+                        isSelectionModeProvider = { isSelectionMode },
+                        onSelectionChanged = { selectedIds = it },
+                        onDragSelectActiveChanged = { trashDragActive[0] = it },
+                        bottomInsetDp = 32.dp,
+                        checkboxCorner = DragSelectCheckboxCorner.TOP_END,
+                        checkboxHitZoneDp = 44.dp,
+                        enableHorizontalSwipeInSelectionMode = true
+                    )
                     .testTag("recycle_bin_grid")
             ) {
                 itemsIndexed(deletedFiles, key = { _, it -> it.internalId }) { _, file ->
@@ -2427,7 +2519,9 @@ fun RecycleBinScreen(
                                     }
                                 },
                                 onLongClick = {
-                                    selectedIds = if (isSelected) selectedIds - file.internalId else selectedIds + file.internalId
+                                    if (!trashDragActive[0]) {
+                                        selectedIds = if (isSelected) selectedIds - file.internalId else selectedIds + file.internalId
+                                    }
                                 }
                             )
                             .testTag("trash_tile_${file.originalFilename}")

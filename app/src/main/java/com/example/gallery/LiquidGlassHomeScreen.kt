@@ -45,6 +45,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -788,7 +791,11 @@ fun HomeScreen(
                 } else {
                     val listSession = rememberEntranceSession(tabContentKey)
                     val isOthersTab = false
+                    val homeListState = rememberLazyListState()
+                    val homeDragActive = remember { BooleanArray(1) }
+                    val orderedHomeIds = remember(filteredFiles) { filteredFiles.map { it.internalId } }
                     LazyColumn(
+                        state = homeListState,
                         contentPadding = PaddingValues(
                             start = 20.dp,
                             end = 20.dp,
@@ -799,6 +806,18 @@ fun HomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .dragSelectForList(
+                                listState = homeListState,
+                                orderedSelectableKeysProvider = { orderedHomeIds },
+                                selectedKeysProvider = { selectedIds },
+                                isSelectionModeProvider = { selectionMode },
+                                onSelectionChanged = { selectedIds = it },
+                                onDragSelectActiveChanged = { homeDragActive[0] = it },
+                                resetKey = tabContentKey,
+                                bottomInsetDp = listBottomPadding,
+                                checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                                checkboxHitZoneDp = 64.dp
+                            )
                             .testTag("home_file_list")
                     ) {
                         val isMusicFolder = false
@@ -860,7 +879,11 @@ fun HomeScreen(
                                             onOpenViewer(file.internalId)
                                         }
                                     },
-                                    onLongClick = { selectedIds = selectedIds + file.internalId },
+                                    onLongClick = {
+                                        if (!homeDragActive[0]) {
+                                            selectedIds = selectedIds + file.internalId
+                                        }
+                                    },
                                     onOpenPlayer = if (file.isAudio) {
                                         {
                                             onPlayAudioTrack(file, othersPartition.musicFiles)

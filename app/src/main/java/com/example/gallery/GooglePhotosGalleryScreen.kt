@@ -175,6 +175,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForGrid
 import com.example.ui.transfer.LocalTransferOriginTracker
 import coil.annotation.ExperimentalCoilApi
 import coil.compose.AsyncImage
@@ -685,6 +687,19 @@ fun GooglePhotosGalleryScreen(
                 frozenTimeline = unifiedGalleryTimelineRef.value
             }
             selectedKeysState.value = currentKeys + item.stableKey
+        }
+    }
+    val stableOnDragSelectionStarted: () -> Unit = remember {
+        {
+            if (selectedKeysState.value.isEmpty() && resolvedAllItemsRef.value.isNotEmpty()) {
+                frozenAllItems = resolvedAllItemsRef.value
+                frozenTimeline = unifiedGalleryTimelineRef.value
+            }
+        }
+    }
+    val stableOnDragSelectionChanged: (Set<String>) -> Unit = remember {
+        { nextKeys ->
+            selectedKeysState.value = nextKeys
         }
     }
     val stableOnToggleSectionKeys: (List<String>, Boolean) -> Unit = remember {
@@ -1336,6 +1351,9 @@ fun GooglePhotosGalleryScreen(
                         onItemClick = stableOnTileClick,
                         onItemLongClick = stableOnTileLongClick,
                         onToggleSectionKeys = stableOnToggleSectionKeys,
+                        enableDragSelect = true,
+                        onDragSelectionStarted = stableOnDragSelectionStarted,
+                        onDragSelectionChanged = stableOnDragSelectionChanged,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -1371,6 +1389,9 @@ fun GooglePhotosGalleryScreen(
                             onItemClick = stableOnTileClick,
                             onItemLongClick = stableOnTileLongClick,
                             onToggleSectionKeys = stableOnToggleSectionKeys,
+                            enableDragSelect = true,
+                            onDragSelectionStarted = stableOnDragSelectionStarted,
+                            onDragSelectionChanged = stableOnDragSelectionChanged,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
@@ -2283,6 +2304,9 @@ private fun UnifiedGalleryTimelineGrid(
     onItemClick: (UnifiedGalleryItem) -> Unit,
     onItemLongClick: (UnifiedGalleryItem) -> Unit,
     onToggleSectionKeys: (List<String>, Boolean) -> Unit,
+    enableDragSelect: Boolean = false,
+    onDragSelectionStarted: () -> Unit = {},
+    onDragSelectionChanged: (Set<String>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = TeleVaultTheme.colors
@@ -3148,11 +3172,61 @@ private fun UnifiedGalleryTimelineGrid(
                     }
                 }
         ) {
+            val orderedSelectableKeysLazy = remember(gridEntries) {
+                lazy(LazyThreadSafetyMode.NONE) {
+                    val out = ArrayList<String>(gridEntries.size)
+                    for (i in gridEntries.indices) {
+                        val e = gridEntries[i]
+                        if (e is UnifiedGalleryGridEntry.MediaTile) {
+                            out.add(e.item.stableKey)
+                        }
+                    }
+                    out
+                }
+            }
+            val dragSelectActiveFlag = remember { BooleanArray(1) }
+            val guardedTileLongClick: (UnifiedGalleryItem) -> Unit = remember {
+                { item ->
+                    if (!dragSelectActiveFlag[0]) {
+                        stableLongClick(item)
+                    }
+                }
+            }
             for (layer in layersToRender) {
                 key(layer.id) {
                     val isIncomingActive = layer.id == activeLayer.id
                     val isOutgoingMorph = !isIncomingActive
                     val isMorphingLayer = layersToRender.size > 1
+                    val showScrollbarNow by remember(layer.gridState, gridEntries.size) {
+                        derivedStateOf {
+                            gridEntries.size > 15 &&
+                                (layer.gridState.canScrollBackward || layer.gridState.canScrollForward)
+                        }
+                    }
+                    val dragSelectModifier = if (enableDragSelect && isIncomingActive && !isPinchingState.value && !isMorphingLayer) {
+                        Modifier.dragSelectForGrid(
+                            gridState = layer.gridState,
+                            orderedSelectableKeysProvider = { orderedSelectableKeysLazy.value },
+                            selectedKeysProvider = { selectedKeysState.value },
+                            isSelectionModeProvider = { selectionModeState.value },
+                            onSelectionChanged = onDragSelectionChanged,
+                            onSelectionStarted = onDragSelectionStarted,
+                            onDragSelectActiveChanged = { active -> dragSelectActiveFlag[0] = active },
+                            isSelectableKey = { k -> !k.startsWith("header_") && !k.startsWith("placeholder_") },
+                            resetKey = "$gridScopeKey|${layer.id}|${layer.columns}",
+                            enabled = true,
+                            topInsetDp = 0.dp,
+                            bottomInsetDp = bottomPadding,
+                            fastScrollGuardDp = if (showScrollbarNow) 48.dp else 0.dp,
+                            checkboxCorner = DragSelectCheckboxCorner.TOP_END,
+                            checkboxHitZoneDp = 44.dp,
+                            enableCheckboxImmediateDrag = true,
+                            enableHorizontalSwipeInSelectionMode = true,
+                            hotZoneDp = 64.dp
+                        )
+                    } else {
+                        Modifier
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(GalleryPinchZoomLogic.clampColumns(layer.columns)),
                         state = layer.gridState,
@@ -3196,6 +3270,7 @@ private fun UnifiedGalleryTimelineGrid(
                                     )
                                 }
                             }
+                            .then(dragSelectModifier)
                             .then(if (isIncomingActive) Modifier.testTag("device_gallery_grid") else Modifier)
                     ) {
                         items(
@@ -3273,7 +3348,7 @@ private fun UnifiedGalleryTimelineGrid(
                                         onRequestCloudThumb = stableCloudThumb,
                                         onCancelCloudThumb = stableCancelCloudThumb,
                                         onItemClick = stableClick,
-                                        onItemLongClick = stableLongClick
+                                        onItemLongClick = guardedTileLongClick
                                     )
                                 }
                             }

@@ -1,8 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
-import java.time.ZoneOffset
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 
 plugins {
   alias(libs.plugins.android.application)
@@ -24,29 +21,6 @@ android {
     targetSdk = 36
     versionCode = 5
     versionName = "1.4.0"
-
-    val nowUtc = ZonedDateTime.now(ZoneOffset.UTC)
-    val buildTimestampUtc = nowUtc.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'"))
-    val buildIdTag = "TV-1.4.0-b5-" + nowUtc.format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-    buildConfigField("String", "BUILD_TIMESTAMP", "\"$buildTimestampUtc\"")
-    buildConfigField("String", "BUILD_ID", "\"$buildIdTag\"")
-
-    val envFile = rootProject.file(".env")
-    val envUpdateUrl = if (envFile.exists()) {
-      envFile.readLines()
-        .asSequence()
-        .map { it.trim() }
-        .firstOrNull { it.startsWith("APP_UPDATE_URL=") && !it.startsWith("#") }
-        ?.substringAfter("APP_UPDATE_URL=")
-        ?.trim()
-        ?.removeSurrounding("\"")
-        ?.removeSurrounding("'")
-        .orEmpty()
-    } else ""
-    val appUpdateUrl = (System.getenv("APP_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() } ?: envUpdateUrl)
-      .replace("\\", "\\\\")
-      .replace("\"", "\\\"")
-    buildConfigField("String", "APP_UPDATE_URL", "\"$appUpdateUrl\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
@@ -132,7 +106,6 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
-  ignoreList.add("APP_UPDATE_URL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

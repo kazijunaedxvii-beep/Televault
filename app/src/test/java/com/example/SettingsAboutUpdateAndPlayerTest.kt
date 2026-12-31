@@ -13,11 +13,6 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.prefs.AppSettings
-import com.example.core.update.AppUpdateCheckState
-import com.example.core.update.AppUpdateManifestParser
-import com.example.core.update.InstalledAppVersion
-import com.example.core.update.RemoteReleaseInfo
-import com.example.core.update.UpdateVersionComparator
 import com.example.gallery.SettingsScreen
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TdLibFileStatus
@@ -27,8 +22,6 @@ import com.example.viewer.PdfDocumentViewer
 import com.example.viewer.PdfViewerHelpers
 import com.example.viewer.TdLibVideoDataSource
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -57,9 +50,7 @@ class SettingsAboutUpdateAndPlayerTest {
 
     @Test
     fun settingsScreen_removesMarkedSections_andKeepsCoreAndAbout() {
-        var checkClicks = 0
         val snackMessages = mutableListOf<String>()
-        val version = InstalledAppVersion(versionName = "1.4.0", versionCode = 5L)
 
         composeRule.setContent {
             TeleVaultTheme {
@@ -68,13 +59,10 @@ class SettingsAboutUpdateAndPlayerTest {
                     connectionStatus = ConnectionStatus.READY,
                     settings = AppSettings(selectedChannelTitle = "Cloud Vault"),
                     cacheSizeBytes = 32L * 1024L * 1024L,
-                    hasGeminiKey = false,
-                    installedVersion = version,
-                    updateCheckState = AppUpdateCheckState.Idle,
+                    installedVersionName = "1.4.0",
                     onBack = {},
                     onSetMaxCacheMb = {},
                     onClearCache = {},
-                    onCheckForUpdates = { checkClicks++ },
                     onShowMessage = { snackMessages += it },
                     onDisconnectTelegram = {}
                 )
@@ -96,7 +84,15 @@ class SettingsAboutUpdateAndPlayerTest {
             "Automatic Backup",
             "Enable Auto-Backup",
             "Authorize Folder",
-            "Photo Grid Columns"
+            "Photo Grid Columns",
+            "Smart Search & Indexing",
+            "Cloud AI Image Tagging",
+            "Gemini API Key",
+            "Check for Latest Update",
+            "Build Number",
+            "Build Time",
+            "Build ID",
+            "Package ID"
         )
         for (label in removedLabels) {
             assertTrue(
@@ -105,19 +101,23 @@ class SettingsAboutUpdateAndPlayerTest {
             )
         }
 
-        // Intentional theme picker added with the Soft Light / Midnight Dim / Pure Black themes
+        // Theme picker with all three options in one row
         composeRule.onNodeWithTag("settings_appearance_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("theme_option_pure_black").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("theme_option_midnight_dim").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("theme_option_soft_light").performScrollTo().assertIsDisplayed()
 
-        // Kept sections must be visible (both account card + About TeleVault Developer field)
+        // Kept sections must be visible (both profile card + About TeleVault Developer field)
         assertEquals(2, composeRule.onAllNodesWithText("Kazi Junaed").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("local_cache_summary_text").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Clear Non-Pinned Cache").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Simultaneous Uploads (3)").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Smart Search & Indexing").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_takeout_import_card").performScrollTo().assertIsDisplayed()
 
-        // Upgraded About TeleVault section
+        // Simplified About TeleVault section
         composeRule.onNodeWithTag("settings_build_info_card").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("About TeleVault").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("1.4.0").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("kazijunaedxvii@gmail.com").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("copy_developer_email_button").performScrollTo().performClick()
@@ -129,85 +129,7 @@ class SettingsAboutUpdateAndPlayerTest {
         )
         assertTrue(snackMessages.any { it.contains("kazijunaedxvii@gmail.com") })
 
-        composeRule.onNodeWithTag("check_update_button").performScrollTo().performClick()
-        assertEquals(1, checkClicks)
-
         composeRule.onNodeWithTag("disconnect_telegram_button").performScrollTo().assertIsDisplayed()
-    }
-
-    @Test
-    fun settingsScreen_showsUpdateAvailableDialog_whenRemoteReleaseExists() {
-        var dismissed = 0
-        composeRule.setContent {
-            TeleVaultTheme {
-                SettingsScreen(
-                    user = sampleUser,
-                    connectionStatus = ConnectionStatus.READY,
-                    settings = AppSettings(),
-                    cacheSizeBytes = 0L,
-                    installedVersion = InstalledAppVersion("1.4.0", 5L),
-                    updateCheckState = AppUpdateCheckState.UpdateAvailable(
-                        currentVersion = InstalledAppVersion("1.4.0", 5L),
-                        remoteRelease = RemoteReleaseInfo(
-                            versionName = "1.5.0",
-                            versionCode = 6L,
-                            releaseNotes = "Improved PDF viewer and smoother playback.",
-                            releaseUrl = "https://github.com/example/televault/releases/tag/v1.5.0",
-                            apkDownloadUrl = "https://github.com/example/televault/releases/download/v1.5.0/app-debug.apk",
-                            sha256 = null,
-                            publishedAt = null
-                        )
-                    ),
-                    onBack = {},
-                    onSetMaxCacheMb = {},
-                    onClearCache = {},
-                    onDismissUpdateDialog = { dismissed++ },
-                    onDisconnectTelegram = {}
-                )
-            }
-        }
-
-        composeRule.onNodeWithText("Update Available").assertIsDisplayed()
-        composeRule.onNodeWithText("Latest: v1.5.0 (6)").assertIsDisplayed()
-        composeRule.onNodeWithText("Improved PDF viewer and smoother playback.").assertIsDisplayed()
-        composeRule.onNodeWithTag("download_update_button").assertIsDisplayed()
-        composeRule.onNodeWithText("Later").performClick()
-        assertEquals(1, dismissed)
-    }
-
-    @Test
-    fun updateChecker_parsesGitHubAndCustomManifests_andComparesVersions() {
-        val ghJson = """
-            {
-              "tag_name": "v1.5.2",
-              "name": "TeleVault 1.5.2",
-              "body": "Bug fixes",
-              "html_url": "https://github.com/kazijunaed/televault/releases/tag/v1.5.2",
-              "assets": [
-                { "name": "checksums.txt", "browser_download_url": "https://github.com/x/checksums.txt" },
-                { "name": "TeleVault-1.5.2.apk", "browser_download_url": "https://github.com/x/TeleVault-1.5.2.apk" }
-              ]
-            }
-        """.trimIndent()
-        val parsedGh = AppUpdateManifestParser.parseRemoteRelease(ghJson)
-        assertEquals("1.5.2", parsedGh.versionName)
-        assertEquals("https://github.com/x/TeleVault-1.5.2.apk", parsedGh.apkDownloadUrl)
-        assertTrue(UpdateVersionComparator.isRemoteNewer(InstalledAppVersion("1.4.0", 5L), parsedGh))
-        assertFalse(UpdateVersionComparator.isRemoteNewer(InstalledAppVersion("1.5.2", 5L), parsedGh))
-        assertFalse(UpdateVersionComparator.isRemoteNewer(InstalledAppVersion("1.6.0", 7L), parsedGh))
-
-        val httpRejected = """
-            {
-              "versionName": "2.0.0",
-              "versionCode": 9,
-              "apkUrl": "http://insecure.example.com/app.apk",
-              "releaseUrl": "https://secure.example.com/release"
-            }
-        """.trimIndent()
-        val parsedCustom = AppUpdateManifestParser.parseRemoteRelease(httpRejected)
-        assertNull(parsedCustom.apkDownloadUrl)
-        assertEquals("https://secure.example.com/release", parsedCustom.releaseUrl)
-        assertTrue(UpdateVersionComparator.isRemoteNewer(InstalledAppVersion("1.4.0", 5L), parsedCustom))
     }
 
     @Test

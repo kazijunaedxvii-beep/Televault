@@ -260,7 +260,6 @@ class KeystoreCryptoManager @Inject constructor(
 
         const val KEY_API_ID = "telegram_api_id_enc"
         const val KEY_API_HASH = "telegram_api_hash_enc"
-        const val KEY_GEMINI_API_KEY = "gemini_optional_api_key_enc"
 
         fun encryptVaultStreamWithKey(
             input: InputStream,

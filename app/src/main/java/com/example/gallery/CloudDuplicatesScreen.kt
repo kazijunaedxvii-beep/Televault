@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,6 +92,9 @@ import com.example.backup.CloudDuplicateScanState
 import com.example.backup.DuplicateConfidenceTier
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
+import com.example.ui.selection.DragSelectBoundsRegistry
+import com.example.ui.selection.dragSelectForGroupedList
+import com.example.ui.selection.registerDragSelectBounds
 import com.example.ui.theme.LocalVaultColors
 import com.example.ui.theme.NeuCard
 import com.example.ui.theme.NeuDialog
@@ -180,7 +184,10 @@ fun CloudDuplicatesScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            val dupListState = rememberLazyListState()
+            val dupBounds = remember { DragSelectBoundsRegistry() }
             LazyColumn(
+                state = dupListState,
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
@@ -192,6 +199,23 @@ fun CloudDuplicatesScreen(
                     .fillMaxSize()
                     .widthIn(max = 680.dp)
                     .align(Alignment.TopCenter)
+                    .dragSelectForGroupedList(
+                        listState = dupListState,
+                        boundsRegistry = dupBounds,
+                        orderedSelectableKeysProvider = {
+                            filteredGroups.flatMap { g ->
+                                if (expandedGroupIds[g.groupId] ?: true) {
+                                    g.items.map { it.internalId }
+                                } else {
+                                    emptyList()
+                                }
+                            }
+                        },
+                        selectedKeysProvider = { scanState.selectedIds },
+                        onToggleKey = onToggleSelect,
+                        resetKey = "${activeTier.name}_${mediaFilter.name}_${filteredGroups.size}",
+                        bottomInsetDp = if (scanState.selectedCount > 0) 116.dp else 28.dp
+                    )
                     .testTag("cloud_duplicates_list")
             ) {
                 // Scan status, progress, Wi-Fi checkbox & primary button card
@@ -449,7 +473,8 @@ fun CloudDuplicatesScreen(
                             onDeselectGroup = { onDeselectGroup(group.groupId) },
                             onCompare = { compareGroup = group },
                             onOpenFile = onOpenCloudFile,
-                            onRequestCloudThumb = onRequestCloudThumb
+                            onRequestCloudThumb = onRequestCloudThumb,
+                            boundsRegistry = dupBounds
                         )
                     }
                 }
@@ -1193,7 +1218,8 @@ private fun CloudDuplicateGroupCard(
     onDeselectGroup: () -> Unit,
     onCompare: () -> Unit,
     onOpenFile: (String) -> Unit,
-    onRequestCloudThumb: (CloudFileEntity) -> Unit
+    onRequestCloudThumb: (CloudFileEntity) -> Unit,
+    boundsRegistry: DragSelectBoundsRegistry? = null
 ) {
     val palette = LocalVaultColors.current
     val keepId = keptOverrideId?.takeIf { id -> group.items.any { it.internalId == id } }
@@ -1330,13 +1356,19 @@ private fun CloudDuplicateGroupCard(
                             onRequestCloudThumb(cloudEntity)
                         }
                     }
+                    val rowBoundsModifier = if (boundsRegistry != null) {
+                        Modifier.registerDragSelectBounds(boundsRegistry, entry.internalId)
+                    } else {
+                        Modifier
+                    }
                     CloudDuplicateItemRow(
                         entry = entry,
                         isKept = entry.internalId == keepId,
                         isSelected = entry.internalId in selectedIds,
                         onToggleSelect = { onToggleSelect(entry.internalId) },
                         onKeepCopy = { onKeepCopy(entry.internalId) },
-                        onOpen = { onOpenFile(entry.internalId) }
+                        onOpen = { onOpenFile(entry.internalId) },
+                        boundsModifier = rowBoundsModifier
                     )
                 }
             }
@@ -1351,7 +1383,8 @@ private fun CloudDuplicateItemRow(
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
     onKeepCopy: () -> Unit,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    boundsModifier: Modifier = Modifier
 ) {
     val palette = LocalVaultColors.current
     val context = LocalContext.current
@@ -1373,7 +1406,7 @@ private fun CloudDuplicateItemRow(
     }
 
     Row(
-        modifier = Modifier
+        modifier = boundsModifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(

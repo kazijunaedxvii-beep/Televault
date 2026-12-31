@@ -29,6 +29,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.selection.DragSelectCheckboxCorner
+import com.example.ui.selection.dragSelectForList
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -804,12 +807,51 @@ fun TransfersQueueScreen(
             }
         }
 
+        val transfersListState = rememberLazyListState()
+        val transfersDragActive = remember { BooleanArray(1) }
+        val orderedTransferRowKeys = remember(activeItems, waitingAndFailedItems) {
+            activeItems.map { "active_${it.id}" } + waitingAndFailedItems.map { "wait_${it.id}" }
+        }
+        val transferSelectableKeySet = remember(orderedTransferRowKeys) { orderedTransferRowKeys.toHashSet() }
+        val activeRowIdsByBase = remember(activeItems, waitingAndFailedItems) {
+            val map = HashMap<String, String>(activeItems.size + waitingAndFailedItems.size)
+            activeItems.forEach { map[it.id] = "active_${it.id}" }
+            waitingAndFailedItems.forEach { map[it.id] = "wait_${it.id}" }
+            map
+        }
+        val selectedTransferRowKeys = remember(selectedIds, activeRowIdsByBase) {
+            selectedIds.mapNotNull { activeRowIdsByBase[it] }.toSet()
+        }
         LazyColumn(
+            state = transfersListState,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .dragSelectForList(
+                    listState = transfersListState,
+                    orderedSelectableKeysProvider = { orderedTransferRowKeys },
+                    selectedKeysProvider = { selectedTransferRowKeys },
+                    isSelectionModeProvider = { selectionMode },
+                    onSelectionChanged = { nextRowKeys ->
+                        val nextIds = nextRowKeys.mapTo(HashSet(nextRowKeys.size)) { k ->
+                            when {
+                                k.startsWith("active_") -> k.removePrefix("active_")
+                                k.startsWith("wait_") -> k.removePrefix("wait_")
+                                else -> k
+                            }
+                        }
+                        if (nextIds.isNotEmpty() && !selectionMode) selectionMode = true
+                        selectedIds = nextIds
+                    },
+                    onDragSelectActiveChanged = { transfersDragActive[0] = it },
+                    isSelectableKey = { k -> k in transferSelectableKeySet },
+                    resetKey = selectedTab.name,
+                    bottomInsetDp = 28.dp,
+                    checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
+                    checkboxHitZoneDp = 56.dp
+                )
                 .testTag("transfers_lazy_list")
         ) {
             // 2. Summary card: total percent, active count, speed, time left, progress bar
@@ -909,8 +951,10 @@ fun TransfersQueueScreen(
                             }
                         },
                         onRowLongClick = {
-                            if (!selectionMode) selectionMode = true
-                            selectedIds = selectedIds + item.id
+                            if (!transfersDragActive[0]) {
+                                if (!selectionMode) selectionMode = true
+                                selectedIds = selectedIds + item.id
+                            }
                         },
                         onAction = {
                             if (item.state == TransferRowState.PAUSED) {
@@ -975,8 +1019,10 @@ fun TransfersQueueScreen(
                             }
                         },
                         onRowLongClick = {
-                            if (!selectionMode) selectionMode = true
-                            selectedIds = selectedIds + item.id
+                            if (!transfersDragActive[0]) {
+                                if (!selectionMode) selectionMode = true
+                                selectedIds = selectedIds + item.id
+                            }
                         },
                         onAction = {
                             when (item.state) {

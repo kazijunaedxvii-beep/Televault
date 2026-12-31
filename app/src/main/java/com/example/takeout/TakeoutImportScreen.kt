@@ -51,12 +51,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -113,55 +117,61 @@ fun TakeoutImportScreen(
         }
     }
 
+    val coroutineScope = rememberCoroutineScope()
     val zipPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val added = uris.map { uri ->
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+        coroutineScope.launch(Dispatchers.IO) {
+            val added = uris.map { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                val display = runCatching {
+                    DocumentFile.fromSingleUri(context, uri)?.name
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "Takeout.zip"
+                TakeoutImportSource(
+                    uriString = uri.toString(),
+                    displayName = display,
+                    kind = TakeoutSourceKind.ZIP
                 )
             }
-            val display = runCatching {
-                DocumentFile.fromSingleUri(context, uri)?.name
-            }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: uri.lastPathSegment?.substringAfterLast('/')
-                ?: "Takeout.zip"
-            TakeoutImportSource(
-                uriString = uri.toString(),
-                displayName = display,
-                kind = TakeoutSourceKind.ZIP
-            )
+            withContext(Dispatchers.Main) {
+                onAddSources(added)
+            }
         }
-        onAddSources(added)
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        }
-        val display = runCatching {
-            DocumentFile.fromTreeUri(context, treeUri)?.name
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: treeUri.lastPathSegment?.substringAfterLast('/')
-            ?: "Takeout Folder"
-        onAddSources(
-            listOf(
-                TakeoutImportSource(
-                    uriString = treeUri.toString(),
-                    displayName = display,
-                    kind = TakeoutSourceKind.FOLDER
+        coroutineScope.launch(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+            }
+            val display = runCatching {
+                DocumentFile.fromTreeUri(context, treeUri)?.name
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: treeUri.lastPathSegment?.substringAfterLast('/')
+                ?: "Takeout Folder"
+            val source = TakeoutImportSource(
+                uriString = treeUri.toString(),
+                displayName = display,
+                kind = TakeoutSourceKind.FOLDER
             )
-        )
+            withContext(Dispatchers.Main) {
+                onAddSources(listOf(source))
+            }
+        }
     }
 
     val filteredEntries = remember(entries, reportFilter) {
@@ -200,22 +210,14 @@ fun TakeoutImportScreen(
                     tint = palette.text
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Google Takeout Import",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Read-only streamed import • Sources are never modified",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.mutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(
+                text = "Google Takeout Import",
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
         }
 
         LazyColumn(
@@ -239,16 +241,6 @@ fun TakeoutImportScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.padding(16.dp)
                     ) {
-                        Text(
-                            text = "Select ZIP archives or folder",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.text
-                        )
-                        Text(
-                            text = "Supports split ZIPs, supplemental-metadata JSON, truncated names, (1) duplicates, and -edited photos. Restores dates, GPS, descriptions, and albums locally without auto-uploading.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.mutedText
-                        )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxWidth()
