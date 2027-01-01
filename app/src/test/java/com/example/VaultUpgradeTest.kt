@@ -287,62 +287,148 @@ class VaultUpgradeTest {
     }
 
     @Test
-    fun testComposeUiCreatePinMatchesMockupInAllThemes() {
-        val themes = listOf(
-            ThemePreference.PURE_BLACK,
-            ThemePreference.MIDNIGHT_DIM,
-            ThemePreference.SOFT_LIGHT
-        )
-
-        for (theme in themes) {
-            composeRule.setContent {
-                TeleVaultTheme(themePreference = theme) {
-                    PrivateVaultScreen(
-                        settings = AppSettings(themePreference = theme),
-                        uiState = VaultUiState(mode = VaultScreenMode.CREATE_PIN),
-                        vaultFiles = emptyList(),
-                        biometricStrongAvailable = true,
-                        onBack = {},
-                        onCreatePinOrPassword = { _, _ -> },
-                        onConfirmRecoverySaved = {},
-                        onUnlockWithPin = {},
-                        onUnlockWithBiometricSuccess = {},
-                        onCreateBiometricUnlockCipher = { null },
-                        onUnlockWithRecoveryKey = {},
-                        onRestoreCloudVault = { _, _ -> },
-                        onRetryCloudDiscovery = {},
-                        onMigrateLegacyVault = { _, _, _ -> },
-                        onLockVault = {},
-                        onRequestEnableFingerprint = {},
-                        onDisableFingerprint = {},
-                        onSetAutoLockSeconds = {},
-                        onSetBlockScreenshots = {},
-                        onSetEncryptUploads = {},
-                        onChangePinOrPassword = { _, _, onDone -> onDone(Result.success(Unit)) },
-                        onRegenerateRecoveryKey = {},
-                        onBackupNow = {},
-                        onEncryptUris = {},
-                        onOpenViewer = {},
-                        onRestoreToPhone = {},
-                        onPermanentlyDelete = {},
-                        onConfirmRemoveOriginals = {},
-                        onDismissRemoveOriginals = {}
-                    )
-                }
+    fun testComposeUiCreatePinMatchesMockup_PureBlack() {
+        composeRule.setContent {
+            TeleVaultTheme(themePreference = ThemePreference.PURE_BLACK) {
+                PrivateVaultScreen(
+                    settings = AppSettings(themePreference = ThemePreference.PURE_BLACK),
+                    uiState = VaultUiState(mode = VaultScreenMode.CREATE_PIN),
+                    vaultFiles = emptyList(),
+                    biometricStrongAvailable = true,
+                    onBack = {},
+                    onCreatePinOrPassword = { _, _ -> },
+                    onConfirmRecoverySaved = {},
+                    onUnlockWithPin = {},
+                    onUnlockWithBiometricSuccess = {},
+                    onCreateBiometricUnlockCipher = { null },
+                    onUnlockWithRecoveryKey = {},
+                    onRestoreCloudVault = { _, _ -> },
+                    onRetryCloudDiscovery = {},
+                    onMigrateLegacyVault = { _, _, _ -> },
+                    onLockVault = {},
+                    onRequestEnableFingerprint = {},
+                    onDisableFingerprint = {},
+                    onSetAutoLockSeconds = {},
+                    onSetBlockScreenshots = {},
+                    onSetEncryptUploads = {},
+                    onChangePinOrPassword = { _, _, onDone -> onDone(Result.success(Unit)) },
+                    onRegenerateRecoveryKey = {},
+                    onBackupNow = {},
+                    onEncryptUris = {},
+                    onOpenViewer = {},
+                    onRestoreToPhone = {},
+                    onPermanentlyDelete = {},
+                    onConfirmRemoveOriginals = {},
+                    onDismissRemoveOriginals = {}
+                )
             }
-
-            composeRule.onNodeWithText("Create PIN").assertIsDisplayed()
-            composeRule.onNodeWithText("Enter 6 digits").assertIsDisplayed()
-            composeRule.onNodeWithTag("vault_pin_dots").assertIsDisplayed()
-            composeRule.onNodeWithTag("vault_key_1").assertIsDisplayed()
-            composeRule.onNodeWithTag("vault_key_9").assertIsDisplayed()
-            composeRule.onNodeWithTag("vault_key_0").assertIsDisplayed()
-            composeRule.onNodeWithTag("vault_key_backspace").assertIsDisplayed()
         }
+
+        composeRule.onNodeWithText("Create PIN").assertIsDisplayed()
+        composeRule.onNodeWithText("Enter 6 digits").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_pin_dots").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_9").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_backspace_key").assertIsDisplayed()
     }
 
     @Test
-    fun testComposeUiUnlockRestoreAndSettingsMatchMockup() {
+    fun testComposeUiCreatePinMatchesMockup_MidnightDim() {
+        composeRule.setContent {
+            TeleVaultTheme(themePreference = ThemePreference.MIDNIGHT_DIM) {
+                PrivateVaultScreen(
+                    settings = AppSettings(themePreference = ThemePreference.MIDNIGHT_DIM),
+                    uiState = VaultUiState(mode = VaultScreenMode.CREATE_PIN),
+                    vaultFiles = emptyList(),
+                    biometricStrongAvailable = true,
+                    onBack = {},
+                    onCreatePinOrPassword = { _, _ -> },
+                    onConfirmRecoverySaved = {},
+                    onUnlockWithPin = {},
+                    onUnlockWithBiometricSuccess = {},
+                    onCreateBiometricUnlockCipher = { null },
+                    onUnlockWithRecoveryKey = {},
+                    onRestoreCloudVault = { _, _ -> },
+                    onRetryCloudDiscovery = {},
+                    onMigrateLegacyVault = { _, _, _ -> },
+                    onLockVault = {},
+                    onRequestEnableFingerprint = {},
+                    onDisableFingerprint = {},
+                    onSetAutoLockSeconds = {},
+                    onSetBlockScreenshots = {},
+                    onSetEncryptUploads = {},
+                    onChangePinOrPassword = { _, _, onDone -> onDone(Result.success(Unit)) },
+                    onRegenerateRecoveryKey = {},
+                    onBackupNow = {},
+                    onEncryptUris = {},
+                    onOpenViewer = {},
+                    onRestoreToPhone = {},
+                    onPermanentlyDelete = {},
+                    onConfirmRemoveOriginals = {},
+                    onDismissRemoveOriginals = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Create PIN").assertIsDisplayed()
+        composeRule.onNodeWithText("Enter 6 digits").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_pin_dots").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_9").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_backspace_key").assertIsDisplayed()
+    }
+
+    @Test
+    fun testComposeUiCreatePinMatchesMockup_SoftLight() {
+        composeRule.setContent {
+            TeleVaultTheme(themePreference = ThemePreference.SOFT_LIGHT) {
+                PrivateVaultScreen(
+                    settings = AppSettings(themePreference = ThemePreference.SOFT_LIGHT),
+                    uiState = VaultUiState(mode = VaultScreenMode.CREATE_PIN),
+                    vaultFiles = emptyList(),
+                    biometricStrongAvailable = true,
+                    onBack = {},
+                    onCreatePinOrPassword = { _, _ -> },
+                    onConfirmRecoverySaved = {},
+                    onUnlockWithPin = {},
+                    onUnlockWithBiometricSuccess = {},
+                    onCreateBiometricUnlockCipher = { null },
+                    onUnlockWithRecoveryKey = {},
+                    onRestoreCloudVault = { _, _ -> },
+                    onRetryCloudDiscovery = {},
+                    onMigrateLegacyVault = { _, _, _ -> },
+                    onLockVault = {},
+                    onRequestEnableFingerprint = {},
+                    onDisableFingerprint = {},
+                    onSetAutoLockSeconds = {},
+                    onSetBlockScreenshots = {},
+                    onSetEncryptUploads = {},
+                    onChangePinOrPassword = { _, _, onDone -> onDone(Result.success(Unit)) },
+                    onRegenerateRecoveryKey = {},
+                    onBackupNow = {},
+                    onEncryptUris = {},
+                    onOpenViewer = {},
+                    onRestoreToPhone = {},
+                    onPermanentlyDelete = {},
+                    onConfirmRemoveOriginals = {},
+                    onDismissRemoveOriginals = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Create PIN").assertIsDisplayed()
+        composeRule.onNodeWithText("Enter 6 digits").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_pin_dots").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_9").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_key_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_backspace_key").assertIsDisplayed()
+    }
+
+    @Test
+    fun testComposeUiUnlockMatchesMockup() {
         composeRule.setContent {
             TeleVaultTheme(themePreference = ThemePreference.PURE_BLACK) {
                 PrivateVaultScreen(
@@ -383,8 +469,10 @@ class VaultUpgradeTest {
         composeRule.onNodeWithText("Touch the sensor or enter PIN").assertIsDisplayed()
         composeRule.onNodeWithTag("vault_pin_dots").assertIsDisplayed()
         composeRule.onNodeWithTag("vault_fingerprint_key").assertIsDisplayed()
+    }
 
-        // Cloud Restore screen (Mockup Page 3)
+    @Test
+    fun testComposeUiCloudRestoreMatchesMockup() {
         composeRule.setContent {
             TeleVaultTheme(themePreference = ThemePreference.PURE_BLACK) {
                 PrivateVaultScreen(
@@ -440,8 +528,10 @@ class VaultUpgradeTest {
         composeRule.onNodeWithText("Enter your old PIN to restore your files").assertIsDisplayed()
         composeRule.onNodeWithText("Use recovery key").assertIsDisplayed()
         composeRule.onNodeWithText("If you forgot your PIN").assertIsDisplayed()
+    }
 
-        // Settings screen (Mockup Page 4)
+    @Test
+    fun testComposeUiSettingsMatchesMockup() {
         composeRule.setContent {
             TeleVaultTheme(themePreference = ThemePreference.PURE_BLACK) {
                 PrivateVaultScreen(
