@@ -574,6 +574,6 @@ class VaultUpgradeTest {
         composeRule.onNodeWithText("Fingerprint unlock").assertIsDisplayed()
         composeRule.onNodeWithText("Block screenshots").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Encrypted cloud backup").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("vault_backup_now_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_backup_now_button").assertIsDisplayed()
     }
 }
