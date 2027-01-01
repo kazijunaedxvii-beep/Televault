@@ -99,8 +99,19 @@ data class CloudFileEntity(
     val aiLabels: String? = null,
     val exifSummary: String? = null,
     val versionNumber: Int = 1,
-    val conflictNote: String? = null
+    val conflictNote: String? = null,
+    val vaultPartManifestJson: String? = null,
+    val vaultLocalEncryptedPath: String? = null,
+    val plaintextSha256: String? = null,
+    val plaintextSize: Long = 0L,
+    val vaultSourceUri: String? = null,
+    val vaultBackupVerified: Boolean = false
 ) {
+    val isVaultBackedUp: Boolean
+        get() = isVaultLocked && (vaultBackupVerified || (telegramMessageId > 0L && telegramChannelId != 0L))
+
+    val effectivePlaintextSize: Long
+        get() = if (plaintextSize > 0L) plaintextSize else fileSize
     val isImage: Boolean
         get() = com.example.core.util.CloudHiddenFilter.isImageMimeOrExtension(mimeType, originalFilename)
 
@@ -137,7 +148,8 @@ data class VirtualFolderEntity(
     val parentFolderId: String? = null,
     val createdAt: Long,
     val colorHex: String = "#C9CCD6",
-    val telegramIndexMessageId: Long? = null
+    val telegramIndexMessageId: Long? = null,
+    val colorId: String? = null
 )
 
 @Immutable

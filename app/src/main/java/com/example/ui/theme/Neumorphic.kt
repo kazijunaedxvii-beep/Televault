@@ -684,7 +684,8 @@ fun NeuChip(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    leadingIcon: ImageVector? = null
+    leadingIcon: ImageVector? = null,
+    leadingIconTint: Color? = null
 ) {
     val colors = TeleVaultTheme.colors
     val shape = RoundedCornerShape(16.dp)
@@ -739,7 +740,7 @@ fun NeuChip(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = iconColor,
+                    tint = leadingIconTint ?: iconColor,
                     modifier = Modifier.size(16.dp)
                 )
             }

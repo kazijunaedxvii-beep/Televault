@@ -24,7 +24,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         com.example.takeout.TakeoutImportJobEntity::class,
         com.example.takeout.TakeoutImportEntryEntity::class
     ],
-    version = 16,
+    version = 18,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
@@ -566,6 +566,37 @@ abstract class CloudDatabase : RoomDatabase() {
                 db.execSQL("DROP INDEX IF EXISTS `index_people_isHidden`")
                 db.execSQL("DROP INDEX IF EXISTS `index_people_faceCount`")
                 db.execSQL("DROP TABLE IF EXISTS `people`")
+            }
+        }
+
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                if (!hasColumn(db, "cloud_files", "vaultPartManifestJson")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `vaultPartManifestJson` TEXT DEFAULT NULL")
+                }
+                if (!hasColumn(db, "cloud_files", "vaultLocalEncryptedPath")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `vaultLocalEncryptedPath` TEXT DEFAULT NULL")
+                }
+                if (!hasColumn(db, "cloud_files", "plaintextSha256")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `plaintextSha256` TEXT DEFAULT NULL")
+                }
+                if (!hasColumn(db, "cloud_files", "plaintextSize")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `plaintextSize` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "cloud_files", "vaultSourceUri")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `vaultSourceUri` TEXT DEFAULT NULL")
+                }
+                if (!hasColumn(db, "cloud_files", "vaultBackupVerified")) {
+                    db.execSQL("ALTER TABLE `cloud_files` ADD COLUMN `vaultBackupVerified` INTEGER NOT NULL DEFAULT 0")
+                }
+            }
+        }
+
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                if (!hasColumn(db, "virtual_folders", "colorId")) {
+                    db.execSQL("ALTER TABLE `virtual_folders` ADD COLUMN `colorId` TEXT DEFAULT NULL")
+                }
             }
         }
 

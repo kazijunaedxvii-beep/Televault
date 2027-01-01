@@ -167,6 +167,8 @@ import com.example.telegram.ConnectionStatus
 import com.example.telegram.TelegramUserInfo
 import com.example.ui.theme.FilesBottomNavBar
 import com.example.ui.theme.FilesNavTab
+import com.example.ui.theme.FolderColorPalette
+import com.example.ui.theme.FolderColorPickerSheet
 import com.example.ui.theme.NeuCard
 import com.example.ui.theme.NeuChip
 import com.example.ui.theme.NeuCircleButton
@@ -220,6 +222,7 @@ fun FilesScreen(
     onCancelUpload: (String) -> Unit = {},
     onCreateFolder: (String, String?) -> Unit,
     onRenameFolder: (String, String) -> Unit = { _, _ -> },
+    onChangeFolderColor: (String, String?) -> Unit = { _, _ -> },
     onDeleteFolder: (String) -> Unit,
     onMoveFolders: (List<String>, String?) -> Unit = { _, _ -> },
     onDeleteFolders: (List<String>) -> Unit = { ids -> ids.forEach(onDeleteFolder) },
@@ -256,6 +259,7 @@ fun FilesScreen(
     var moveIntoFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
     var renameTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
     var renameFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
+    var colorFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
     var versionTargetId by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var pendingSingleDeleteFolder by remember { mutableStateOf<VirtualFolderEntity?>(null) }
@@ -598,7 +602,7 @@ fun FilesScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Smart Backup", fontFamily = RobotoBoldFontFamily, color = colors.text) },
+                                text = { Text("Auto Backup", fontFamily = RobotoBoldFontFamily, color = colors.text) },
                                 leadingIcon = { Icon(Icons.Default.Backup, contentDescription = null, tint = colors.accent) },
                                 onClick = {
                                     showTopMenu = false
@@ -746,6 +750,12 @@ fun FilesScreen(
                     NeuChip(
                         label = folder.name,
                         selected = currentFolderId == folder.folderId,
+                        leadingIcon = FolderColorPalette.resolveFolderIcon(folder.colorId),
+                        leadingIconTint = FolderColorPalette.resolveIconColor(
+                            colorId = folder.colorId,
+                            defaultColor = colors.accent,
+                            isDarkTheme = colors.isDark
+                        ),
                         onClick = { currentFolderId = folder.folderId }
                     )
                 }
@@ -941,9 +951,20 @@ fun FilesScreen(
                         ) {
                             NeuIconWell(size = 46.dp, cornerRadius = TeleVaultTheme.Radii.IconWell) {
                                 Icon(
-                                    imageVector = if (isFolderSelected) Icons.Default.CheckCircle else Icons.Outlined.Folder,
+                                    imageVector = FolderColorPalette.resolveFolderIcon(
+                                        colorId = folder.colorId,
+                                        isSelected = isFolderSelected
+                                    ),
                                     contentDescription = if (isFolderSelected) "Folder selected" else null,
-                                    tint = colors.accent,
+                                    tint = if (isFolderSelected) {
+                                        colors.accent
+                                    } else {
+                                        FolderColorPalette.resolveIconColor(
+                                            colorId = folder.colorId,
+                                            defaultColor = colors.accent,
+                                            isDarkTheme = colors.isDark
+                                        )
+                                    },
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -977,6 +998,15 @@ fun FilesScreen(
                                         onClick = {
                                             gridFolderMenu = false
                                             renameFolderTarget = folder
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Change color", fontFamily = RobotoBoldFontFamily, color = colors.accent) },
+                                        leadingIcon = { Icon(Icons.Default.Palette, null, tint = colors.accent) },
+                                        modifier = Modifier.testTag("grid_folder_change_color_${folder.folderId}"),
+                                        onClick = {
+                                            gridFolderMenu = false
+                                            colorFolderTarget = folder
                                         }
                                     )
                                     DropdownMenuItem(
@@ -1315,9 +1345,20 @@ fun FilesScreen(
                         ) {
                             NeuIconWell(size = 48.dp, cornerRadius = TeleVaultTheme.Radii.IconWell) {
                                 Icon(
-                                    imageVector = if (isFolderSelected) Icons.Default.CheckCircle else Icons.Outlined.Folder,
+                                    imageVector = FolderColorPalette.resolveFolderIcon(
+                                        colorId = folder.colorId,
+                                        isSelected = isFolderSelected
+                                    ),
                                     contentDescription = if (isFolderSelected) "Folder selected" else null,
-                                    tint = colors.accent,
+                                    tint = if (isFolderSelected) {
+                                        colors.accent
+                                    } else {
+                                        FolderColorPalette.resolveIconColor(
+                                            colorId = folder.colorId,
+                                            defaultColor = colors.accent,
+                                            isDarkTheme = colors.isDark
+                                        )
+                                    },
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -1375,6 +1416,15 @@ fun FilesScreen(
                                         onClick = {
                                             folderMenu = false
                                             renameFolderTarget = folder
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Change color", fontFamily = RobotoBoldFontFamily, color = colors.accent) },
+                                        leadingIcon = { Icon(Icons.Default.Palette, null, tint = colors.accent) },
+                                        modifier = Modifier.testTag("folder_change_color_${folder.folderId}"),
+                                        onClick = {
+                                            folderMenu = false
+                                            colorFolderTarget = folder
                                         }
                                     )
                                     DropdownMenuItem(
@@ -2026,6 +2076,18 @@ fun FilesScreen(
                 renameFolderTarget = null
             },
             onDismiss = { renameFolderTarget = null }
+        )
+    }
+
+    colorFolderTarget?.let { folder ->
+        FolderColorPickerSheet(
+            folderName = folder.name,
+            currentColorId = folder.colorId,
+            onSelectColor = { newColorId ->
+                onChangeFolderColor(folder.folderId, newColorId)
+                colorFolderTarget = null
+            },
+            onDismiss = { colorFolderTarget = null }
         )
     }
 

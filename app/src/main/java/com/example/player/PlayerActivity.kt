@@ -122,6 +122,20 @@ class PlayerActivity : ComponentActivity() {
                         VideoPlaybackBridge.MIN_VIDEO_CACHE_BYTES,
                         VideoPlaybackBridge.MAX_VIDEO_CACHE_BYTES
                     )
+                val req = currentRequestState.value
+                val isVault = req?.isVault == true || (req?.cloudInternalId?.let { id ->
+                    withContext(Dispatchers.IO) {
+                        storageRepository.getCloudFile(id)?.isVaultLocked == true
+                    }
+                } == true)
+                if (appSettings.vaultBlockScreenshots && isVault) {
+                    window.setFlags(
+                        WindowManager.LayoutParams.FLAG_SECURE,
+                        WindowManager.LayoutParams.FLAG_SECURE
+                    )
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
             }
         }
         currentRequestState.value = parseLaunchRequest(intent)
@@ -392,6 +406,8 @@ class PlayerActivity : ComponentActivity() {
             ?: intent.type
         val startPosMs = intent.getLongExtra(EXTRA_START_POSITION_MS, 0L).coerceAtLeast(0L)
 
+        val isVault = intent.getBooleanExtra(EXTRA_IS_VAULT, false)
+
         if (cloudId != null) {
             return PlayerLaunchRequest(
                 mediaKey = "cloud:$cloudId",
@@ -399,7 +415,8 @@ class PlayerActivity : ComponentActivity() {
                 uri = null,
                 title = rawTitle ?: "Video",
                 mimeType = mimeType,
-                startPositionMs = startPosMs
+                startPositionMs = startPosMs,
+                isVault = isVault
             )
         }
         if (explicitUri != null) {
@@ -410,7 +427,8 @@ class PlayerActivity : ComponentActivity() {
                 uri = explicitUri,
                 title = resolvedName,
                 mimeType = mimeType,
-                startPositionMs = startPosMs
+                startPositionMs = startPosMs,
+                isVault = isVault
             )
         }
         return null
@@ -436,18 +454,21 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_MIME_TYPE = "extra_mime_type"
         const val EXTRA_START_POSITION_MS = "extra_start_position_ms"
+        const val EXTRA_IS_VAULT = "extra_is_vault"
 
         fun createIntentForCloudVideo(
             context: Context,
             internalId: String,
             title: String,
             mimeType: String? = null,
-            startPositionMs: Long = 0L
+            startPositionMs: Long = 0L,
+            isVault: Boolean = false
         ): Intent = Intent(context, PlayerActivity::class.java).apply {
             putExtra(EXTRA_CLOUD_INTERNAL_ID, internalId)
             putExtra(EXTRA_TITLE, title)
             if (!mimeType.isNullOrBlank()) putExtra(EXTRA_MIME_TYPE, mimeType)
             if (startPositionMs > 0L) putExtra(EXTRA_START_POSITION_MS, startPositionMs)
+            putExtra(EXTRA_IS_VAULT, isVault)
         }
 
         fun createIntentForUri(
@@ -468,9 +489,10 @@ class PlayerActivity : ComponentActivity() {
             internalId: String,
             title: String,
             mimeType: String? = null,
-            startPositionMs: Long = 0L
+            startPositionMs: Long = 0L,
+            isVault: Boolean = false
         ) {
-            context.startActivity(createIntentForCloudVideo(context, internalId, title, mimeType, startPositionMs))
+            context.startActivity(createIntentForCloudVideo(context, internalId, title, mimeType, startPositionMs, isVault))
         }
 
         fun launchLocalVideo(
@@ -491,7 +513,8 @@ private data class PlayerLaunchRequest(
     val uri: Uri?,
     val title: String,
     val mimeType: String?,
-    val startPositionMs: Long
+    val startPositionMs: Long,
+    val isVault: Boolean = false
 )
 
 private data class ResolvedVideoSource(

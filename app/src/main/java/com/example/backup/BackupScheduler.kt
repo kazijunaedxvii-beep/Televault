@@ -59,9 +59,11 @@ class BackupScheduler @Inject constructor(
     fun scheduleTreeContentTriggers(
         folderUris: Set<String>,
         wifiOnly: Boolean,
-        includeMediaStore: Boolean = true
+        includeMediaStore: Boolean = true,
+        includeAudioMediaStore: Boolean = false,
+        hasPresetSources: Boolean = false
     ) {
-        if (folderUris.isEmpty() && !includeMediaStore) {
+        if (folderUris.isEmpty() && !includeMediaStore && !includeAudioMediaStore && !hasPresetSources) {
             workManager.cancelUniqueWork(UNIQUE_TREE_OBSERVER)
             return
         }
@@ -81,9 +83,13 @@ class BackupScheduler @Inject constructor(
             addedTrigger = true
         }
 
-        if (includeMediaStore || folderUris.isNotEmpty()) {
+        if (includeMediaStore || hasPresetSources || folderUris.isNotEmpty()) {
             constraintsBuilder.addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
             constraintsBuilder.addContentUriTrigger(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+            addedTrigger = true
+        }
+        if (includeAudioMediaStore) {
+            constraintsBuilder.addContentUriTrigger(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true)
             addedTrigger = true
         }
 

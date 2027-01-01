@@ -310,6 +310,12 @@ fun HomeScreen(
     newGalleryItemKeys: Set<String> = emptySet(),
     onRetryGallerySync: () -> Unit = onSyncCloudNow,
     onNotifyUser: (String) -> Unit = {},
+    onAddItemsToFolder: suspend (cloudIds: List<String>, folderId: String, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder updates unavailable"))
+    },
+    onCreateFolderAndAddItems: suspend (name: String, cloudIds: List<String>, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder creation unavailable"))
+    },
     settings: AppSettings = AppSettings(),
     vaultFilesCount: Int = 0,
     isVaultUnlocked: Boolean = false,
@@ -348,7 +354,6 @@ fun HomeScreen(
     var showUploadMenu by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
-    var showFoldersManagerSheet by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
     var deleteConfirmTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
     var gallerySelectionActive by remember { mutableStateOf(false) }
@@ -380,12 +385,11 @@ fun HomeScreen(
     }
 
     BackHandler(
-        enabled = selectionMode || showDrawerMenu || showUploadMenu || showProfileDialog || showFoldersManagerSheet || starredOnly || isSearchActive ||
+        enabled = selectionMode || showDrawerMenu || showUploadMenu || showProfileDialog || starredOnly || isSearchActive ||
             activeTab != LiquidHomeTab.GALLERY
     ) {
         when {
             selectionMode -> selectedIds = emptySet()
-            showFoldersManagerSheet -> showFoldersManagerSheet = false
             showUploadMenu -> showUploadMenu = false
             showDrawerMenu -> showDrawerMenu = false
             showProfileDialog -> showProfileDialog = false
@@ -501,6 +505,9 @@ fun HomeScreen(
                     }
                 }
             }
+            val homeFolderCounts = remember(folders, allFiles) {
+                AddToFolderHelper.computeFolderItemCounts(folders, allFiles)
+            }
             GooglePhotosGalleryScreen(
                 deviceMediaItems = deviceMediaItems,
                 deviceAlbums = deviceAlbums,
@@ -532,6 +539,10 @@ fun HomeScreen(
                 onOpenCloudAlbum = onOpenCloudAlbum,
                 onCreateCloudAlbum = onCreateCloudAlbum,
                 onDeleteCloudAlbum = onDeleteCloudAlbum,
+                folders = folders,
+                folderItemCounts = homeFolderCounts,
+                onAddItemsToFolder = onAddItemsToFolder,
+                onCreateFolderAndAddItems = onCreateFolderAndAddItems,
                 onUploadSelectedUris = onUploadUris,
                 onShareDeviceItems = onShareDeviceItems,
                 onShareUnifiedItems = onShareUnifiedItems,
@@ -593,10 +604,7 @@ fun HomeScreen(
                 duplicateScanState = duplicateScanState,
                 onOpenBackupDashboard = onOpenBackupDashboard,
                 onSetAutoBackup = onSetAutoBackup,
-                onOpenFoldersSheet = {
-                    onRefreshGallery()
-                    showFoldersManagerSheet = true
-                },
+                onOpenFoldersSheet = onOpenBackupDashboard,
                 onFreeSpaceMediaStoreDeleted = onFreeSpaceMediaStoreDeleted,
                 onFreeSpaceSafDelete = onFreeSpaceSafDelete,
                 onNotifyUser = onNotifyUser,
@@ -1392,23 +1400,6 @@ fun HomeScreen(
                 }
             }
         }
-    }
-
-    if (showFoldersManagerSheet) {
-        BackupFoldersManagerSheet(
-            settings = settings,
-            deviceAlbums = deviceAlbums,
-            backupFolders = backupFolders,
-            revokedFolderUris = revokedFolderUris,
-            trackedBackupFiles = trackedBackupFiles,
-            galleryPermissionState = galleryPermissionState,
-            isDarkTheme = isDarkTheme,
-            onToggleMediaBucket = onToggleMediaBucket,
-            onAddSafFolder = onAddBackupFolder,
-            onRemoveSafFolder = onRemoveBackupFolder,
-            onRefreshGallery = onRefreshGallery,
-            onDismiss = { showFoldersManagerSheet = false }
-        )
     }
 
     renameTarget?.let { target ->

@@ -13,6 +13,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.backup.BackupFolderMonitor
 import com.example.backup.BackupScheduler
+import com.example.backup.PresetBackupFolderId
 import com.example.core.prefs.AppSettingsRepository
 import com.example.database.MediaItemDao
 import com.example.gallery.DeviceMediaRepository
@@ -97,12 +98,23 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
                 }
                 val hasUploads = storageRepository.hasActionableUploads()
                 if (settings.selectedChannelId != null) {
-                    if (settings.autoBackupEnabled) {
+                    val hasPresets = settings.enabledPresetBackupFolders.isNotEmpty()
+                    val hasSources = settings.backupFolderUris.isNotEmpty() ||
+                        settings.selectedMediaBucketIds.isNotEmpty() ||
+                        hasPresets
+                    if (settings.autoBackupEnabled || settings.autoVideoBackupEnabled) {
                         backupScheduler.schedulePeriodicBackup(true, settings.wifiOnlyBackup)
-                        if (settings.backupFolderUris.isNotEmpty()) {
+                        if (hasSources) {
+                            val hasAudioPreset = PresetBackupFolderId.MUSIC.key in settings.enabledPresetBackupFolders ||
+                                PresetBackupFolderId.RECORDINGS.key in settings.enabledPresetBackupFolders ||
+                                PresetBackupFolderId.DOCUMENTS.key in settings.enabledPresetBackupFolders ||
+                                PresetBackupFolderId.DOWNLOAD.key in settings.enabledPresetBackupFolders
                             backupScheduler.scheduleTreeContentTriggers(
                                 folderUris = settings.backupFolderUris,
-                                wifiOnly = settings.wifiOnlyBackup
+                                wifiOnly = settings.wifiOnlyBackup,
+                                includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty() || hasPresets,
+                                includeAudioMediaStore = hasAudioPreset,
+                                hasPresetSources = hasPresets
                             )
                             backupScheduler.triggerBackupScanNow(settings.wifiOnlyBackup, forceScan = false)
                         } else if (hasUploads) {

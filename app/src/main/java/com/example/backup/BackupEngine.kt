@@ -99,7 +99,16 @@ class BackupEngine @Inject constructor(
         }
     }
 
-    suspend fun addBackupFolder(treeUri: Uri): Result<BackupFolderConfigEntity> = withContext(Dispatchers.IO) {
+    data class AddBackupFolderOutcome(
+        val config: BackupFolderConfigEntity,
+        val matchedPreset: PresetBackupFolderId?,
+        val alreadyExisted: Boolean
+    )
+
+    suspend fun addBackupFolder(treeUri: Uri): Result<BackupFolderConfigEntity> =
+        addBackupFolderWithOutcome(treeUri).map { it.config }
+
+    suspend fun addBackupFolderWithOutcome(treeUri: Uri): Result<AddBackupFolderOutcome> = withContext(Dispatchers.IO) {
         val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
         val restrictionError = checkRestrictedSafDocumentId(docId)
         if (restrictionError != null) {
@@ -113,28 +122,59 @@ class BackupEngine @Inject constructor(
             return@withContext Result.failure(IllegalStateException("Read permission was not granted for folder"))
         }
 
-        val displayName = resolveFolderDisplayName(rootDoc.name, treeUri)
-        val rootVirtualFolder = storageRepository.ensureFolderHierarchy(listOf(displayName), publishToCloud = true)
-        val existing = backupFolderDao.getByTreeUri(treeUri.toString())
+        val uriStr = treeUri.toString()
+        val matchedPreset = PresetBackupFolderMatcher.matchSafDocIdToPreset(docId)
+        val allExisting = backupFolderDao.getAllFolders()
+        val existingByUri = allExisting.firstOrNull { it.treeUri == uriStr }
+        val normalizedNewDocId = docId?.trim()?.trimEnd('/')?.lowercase()
+        val existingBySameDocId = if (existingByUri == null && !normalizedNewDocId.isNullOrBlank()) {
+            allExisting.firstOrNull { cfg ->
+                val cfgDocId = runCatching {
+                    DocumentsContract.getTreeDocumentId(Uri.parse(cfg.treeUri))
+                }.getOrNull()?.trim()?.trimEnd('/')?.lowercase()
+                cfgDocId != null && cfgDocId == normalizedNewDocId
+            }
+        } else null
+
+        val existing = existingByUri ?: existingBySameDocId
+        val alreadyExisted = existing != null
+        val displayName = matchedPreset?.displayName ?: resolveFolderDisplayName(rootDoc.name, treeUri)
+        val rootVirtualFolder = storageRepository.ensureFolderHierarchy(listOf(displayName), publishToCloud = matchedPreset == null)
+
+        val targetTreeUri = existing?.treeUri ?: uriStr
+        if (existing != null && existing.treeUri != uriStr) {
+            // Re-granted same physical folder under a different provider URI: migrate config URI cleanly
+            backupFolderDao.deleteByTreeUri(existing.treeUri)
+            settingsRepository.removeBackupFolderUri(existing.treeUri)
+        }
 
         val config = (existing ?: BackupFolderConfigEntity(
-            treeUri = treeUri.toString(),
+            treeUri = uriStr,
             displayName = displayName,
             rootFolderId = rootVirtualFolder?.folderId ?: UUID.randomUUID().toString(),
             addedAt = System.currentTimeMillis(),
             isEnabled = true
         )).copy(
+            treeUri = targetTreeUri,
             displayName = displayName,
             rootFolderId = existing?.rootFolderId ?: rootVirtualFolder?.folderId ?: UUID.randomUUID().toString(),
             isEnabled = true
         )
 
         backupFolderDao.upsert(config)
-        settingsRepository.addBackupFolderUri(treeUri.toString())
-        // Selecting a folder automatically enables continuous backup & clears paused state
+        settingsRepository.addBackupFolderUri(config.treeUri)
+        if (matchedPreset != null) {
+            settingsRepository.setPresetBackupFolderEnabled(matchedPreset.key, true)
+        }
         settingsRepository.setAutoBackupEnabled(true)
         settingsRepository.setBackupPaused(false)
-        Result.success(config)
+        Result.success(
+            AddBackupFolderOutcome(
+                config = config,
+                matchedPreset = matchedPreset,
+                alreadyExisted = alreadyExisted
+            )
+        )
     }
 
     suspend fun replaceBackupFolder(
@@ -151,7 +191,7 @@ class BackupEngine @Inject constructor(
     suspend fun removeBackupFolder(treeUri: String) = withContext(Dispatchers.IO) {
         val tracked = backupTrackedFileDao.getByTreeUri(treeUri)
         for (item in tracked) {
-            item.pendingUploadId?.let { pendingUploadDao.deleteById(it) }
+            item.pendingUploadId?.let { storageRepository.cancelPendingUpload(it) }
         }
         backupFolderDao.deleteByTreeUri(treeUri)
         backupTrackedFileDao.deleteByTreeUri(treeUri)
@@ -162,6 +202,204 @@ class BackupEngine @Inject constructor(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         }
+    }
+
+    suspend fun setPresetFolderEnabled(
+        preset: PresetBackupFolderId,
+        enabled: Boolean
+    ) = withContext(Dispatchers.IO) {
+        migrateLegacyBackupSelectionsIfNeeded()
+        settingsRepository.setPresetBackupFolderEnabled(preset.key, enabled)
+
+        val linkedSafUris = backupFolderDao.getAllFolders()
+            .filter { cfg ->
+                val docId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(cfg.treeUri)) }.getOrNull()
+                PresetBackupFolderMatcher.matchSafDocIdToPreset(docId) == preset
+            }
+            .map { it.treeUri }
+            .toSet()
+
+        for (safUri in linkedSafUris) {
+            backupFolderDao.setEnabled(safUri, enabled)
+        }
+
+        if (!enabled) {
+            cancelQueuedUploadsForPreset(preset, linkedSafUris)
+        }
+    }
+
+    suspend fun setCustomFolderEnabled(
+        treeUri: String,
+        enabled: Boolean
+    ) = withContext(Dispatchers.IO) {
+        backupFolderDao.setEnabled(treeUri, enabled)
+        if (!enabled) {
+            val tracked = backupTrackedFileDao.getByTreeUri(treeUri)
+            for (item in tracked) {
+                if (item.pendingUploadId != null &&
+                    (item.status == BackupFileStatus.QUEUED.name ||
+                        item.status == BackupFileStatus.UPLOADING.name ||
+                        item.status == BackupFileStatus.MODIFIED.name ||
+                        item.status == BackupFileStatus.FAILED.name)
+                ) {
+                    storageRepository.cancelPendingUpload(item.pendingUploadId)
+                }
+            }
+        }
+    }
+
+    private suspend fun cancelQueuedUploadsForPreset(
+        preset: PresetBackupFolderId,
+        linkedSafUris: Set<String>
+    ) {
+        val uploadIdsToCancel = LinkedHashSet<String>()
+        val allTracked = backupTrackedFileDao.getAllTrackedFiles()
+        for (tracked in allTracked) {
+            val uploadId = tracked.pendingUploadId ?: continue
+            val matchesPreset = tracked.treeUri == preset.syntheticTreeUri ||
+                tracked.treeUri in linkedSafUris ||
+                PresetBackupFolderMatcher.matchesRelativePath(
+                    preset = preset,
+                    rawRelativePath = tracked.relativePath.substringBeforeLast('/', "")
+                )
+            if (matchesPreset) {
+                uploadIdsToCancel.add(uploadId)
+            }
+        }
+        val actionable = pendingUploadDao.getActionableUploads()
+        for (pending in actionable) {
+            val relParent = pending.relativePath?.substringBeforeLast('/', "") ?: continue
+            if (pending.relativePath.startsWith("${preset.displayName}/", ignoreCase = true) ||
+                PresetBackupFolderMatcher.matchesRelativePath(preset, relParent)
+            ) {
+                // Only cancel items tracked as backup uploads (not standalone manual uploads without tracked records)
+                if (backupTrackedFileDao.findByPendingUploadId(pending.uploadId) != null) {
+                    uploadIdsToCancel.add(pending.uploadId)
+                }
+            }
+        }
+        for (uploadId in uploadIdsToCancel) {
+            storageRepository.cancelPendingUpload(uploadId)
+        }
+    }
+
+    suspend fun migrateLegacyBackupSelectionsIfNeeded() = withContext(Dispatchers.IO) {
+        val settings = settingsRepository.getSnapshot()
+        if (settings.presetBackupMigrated) return@withContext
+
+        val migratedPresets = settings.enabledPresetBackupFolders.toMutableSet()
+        for (folder in backupFolderDao.getAllFolders()) {
+            if (!folder.isEnabled) continue
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(folder.treeUri)) }.getOrNull()
+            val matched = PresetBackupFolderMatcher.matchSafDocIdToPreset(docId)
+            if (matched != null) {
+                migratedPresets.add(matched.key)
+            }
+        }
+
+        val remainingBuckets = settings.selectedMediaBucketIds.toMutableSet()
+        if (settings.selectedMediaBucketIds.isNotEmpty()) {
+            if (deviceMediaRepository.albums.value.isEmpty() &&
+                GalleryPermissionHelper.hasAnyMediaAccess(GalleryPermissionHelper.checkPermissionState(context))
+            ) {
+                deviceMediaRepository.refresh()
+            }
+            val albumsById = deviceMediaRepository.albums.value.associateBy { it.bucketId }
+            for (bucketId in settings.selectedMediaBucketIds) {
+                val album = albumsById[bucketId]
+                val matched = PresetBackupFolderMatcher.matchLegacyBucketNameToPreset(album?.bucketName)
+                if (matched != null) {
+                    migratedPresets.add(matched.key)
+                    remainingBuckets.remove(bucketId)
+                }
+            }
+        }
+
+        if (migratedPresets != settings.enabledPresetBackupFolders) {
+            settingsRepository.setEnabledPresetBackupFolders(migratedPresets)
+        }
+        if (remainingBuckets != settings.selectedMediaBucketIds) {
+            settingsRepository.setSelectedMediaBucketIds(remainingBuckets)
+        }
+        settingsRepository.markPresetBackupMigrated()
+    }
+
+    suspend fun buildAutoBackupFolderList(): List<AutoBackupFolderItem> = withContext(Dispatchers.IO) {
+        migrateLegacyBackupSelectionsIfNeeded()
+        val settings = settingsRepository.getSnapshot()
+        val allConfigs = backupFolderDao.getAllFolders().filter {
+            !CloudHiddenFilter.isHiddenDotEntry(it.displayName)
+        }
+        val linkedSafByPreset = LinkedHashMap<PresetBackupFolderId, MutableList<BackupFolderConfigEntity>>()
+        val customSafFolders = ArrayList<BackupFolderConfigEntity>()
+        for (cfg in allConfigs) {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(cfg.treeUri)) }.getOrNull()
+            val matched = PresetBackupFolderMatcher.matchSafDocIdToPreset(docId)
+            if (matched != null) {
+                linkedSafByPreset.getOrPut(matched) { mutableListOf() }.add(cfg)
+            } else {
+                customSafFolders.add(cfg)
+            }
+        }
+
+        val (presetCounts, customCounts) = PresetBackupFolderScanner.countFilesQuick(
+            context = context,
+            linkedSafFoldersByPreset = linkedSafByPreset,
+            customSafFolders = customSafFolders,
+            excludePatternsRaw = settings.backupExcludePatterns
+        )
+
+        val isAndroid11Plus = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+        val items = ArrayList<AutoBackupFolderItem>(PresetBackupFolderId.entries.size + customSafFolders.size)
+
+        for (preset in PresetBackupFolderId.entries) {
+            val linkedList = linkedSafByPreset[preset].orEmpty()
+            val hasGrantedLinkedSaf = linkedList.any { hasPersistedReadPermission(it.treeUri) }
+            val isEnabled = preset.key in settings.enabledPresetBackupFolders
+            val needsSafDoc = isAndroid11Plus &&
+                preset == PresetBackupFolderId.DOCUMENTS &&
+                !hasGrantedLinkedSaf
+            val hint = when {
+                needsSafDoc && isEnabled -> "Select Documents folder to include PDFs & office files"
+                isAndroid11Plus && preset == PresetBackupFolderId.DOWNLOAD && isEnabled && !hasGrantedLinkedSaf ->
+                    "Media files backed up • Use + Add folder for Download subfolders"
+                else -> null
+            }
+            items.add(
+                AutoBackupFolderItem(
+                    id = preset.syntheticTreeUri,
+                    displayName = preset.displayName,
+                    fileCount = presetCounts[preset] ?: 0,
+                    isEnabled = isEnabled,
+                    isPreset = true,
+                    presetId = preset,
+                    treeUri = linkedList.firstOrNull()?.treeUri,
+                    isPermissionRevoked = false,
+                    needsSafGrantForNonMedia = needsSafDoc,
+                    helperHint = hint
+                )
+            )
+        }
+
+        for (cfg in customSafFolders) {
+            val revoked = !hasPersistedReadPermission(cfg.treeUri)
+            items.add(
+                AutoBackupFolderItem(
+                    id = cfg.treeUri,
+                    displayName = cfg.displayName,
+                    fileCount = customCounts[cfg.treeUri] ?: cfg.totalFilesDetected,
+                    isEnabled = cfg.isEnabled,
+                    isPreset = false,
+                    presetId = null,
+                    treeUri = cfg.treeUri,
+                    isPermissionRevoked = revoked,
+                    needsSafGrantForNonMedia = false,
+                    helperHint = if (revoked) "Folder permission revoked — tap to re-grant" else null
+                )
+            )
+        }
+
+        items
     }
 
     suspend fun updateFolderExcludePatterns(treeUri: String, patterns: String) = withContext(Dispatchers.IO) {
@@ -204,11 +442,27 @@ class BackupEngine @Inject constructor(
                 }
 
                 ensureLegacyFolderConfigs()
-                val folders = backupFolderDao.getAllFolders().filter {
+                migrateLegacyBackupSelectionsIfNeeded()
+                val refreshedSettings = settingsRepository.getSnapshot()
+                val allEnabledSafConfigs = backupFolderDao.getAllFolders().filter {
                     it.isEnabled && !CloudHiddenFilter.isHiddenDotEntry(it.displayName)
                 }
-                val selectedMediaBuckets = settings.selectedMediaBucketIds
-                if (folders.isEmpty() && selectedMediaBuckets.isEmpty()) {
+                val linkedSafByPreset = LinkedHashMap<PresetBackupFolderId, MutableList<BackupFolderConfigEntity>>()
+                val folders = ArrayList<BackupFolderConfigEntity>()
+                for (cfg in allEnabledSafConfigs) {
+                    val docId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(cfg.treeUri)) }.getOrNull()
+                    val matched = PresetBackupFolderMatcher.matchSafDocIdToPreset(docId)
+                    if (matched != null) {
+                        linkedSafByPreset.getOrPut(matched) { mutableListOf() }.add(cfg)
+                    } else {
+                        folders.add(cfg)
+                    }
+                }
+                val enabledPresets = refreshedSettings.enabledPresetBackupFolders
+                    .mapNotNull { PresetBackupFolderId.fromKey(it) }
+                    .toSet()
+                val selectedMediaBuckets = refreshedSettings.selectedMediaBucketIds
+                if (folders.isEmpty() && enabledPresets.isEmpty() && selectedMediaBuckets.isEmpty()) {
                     return@withContext EnqueueResult(0, 0, emptyList())
                 }
 
@@ -296,9 +550,9 @@ class BackupEngine @Inject constructor(
                         fun shouldEnqueueByMediaToggle(scanned: ScannedSafFile): Boolean {
                             if (forceScanEvenIfDisabled) return true
                             return if (scanned.mimeType.startsWith("video/", ignoreCase = true)) {
-                                settings.autoVideoBackupEnabled
+                                refreshedSettings.autoBackupEnabled || refreshedSettings.autoVideoBackupEnabled
                             } else {
-                                settings.autoBackupEnabled
+                                refreshedSettings.autoBackupEnabled
                             }
                         }
 
@@ -576,13 +830,34 @@ class BackupEngine @Inject constructor(
                         )
                     }
 
+                    if (enabledPresets.isNotEmpty()) {
+                        val presetOutcome = scanEnabledPresetsInternal(
+                            channelId = channelId,
+                            enabledPresets = enabledPresets,
+                            linkedSafByPreset = linkedSafByPreset,
+                            excludePatternsRaw = refreshedSettings.backupExcludePatterns,
+                            allowVideoUpload = forceScanEvenIfDisabled ||
+                                refreshedSettings.autoBackupEnabled ||
+                                refreshedSettings.autoVideoBackupEnabled,
+                            allowOtherUpload = forceScanEvenIfDisabled ||
+                                refreshedSettings.autoBackupEnabled
+                        )
+                        discoveredTotal += presetOutcome.discoveredCount
+                        skippedDuplicates += presetOutcome.skippedDuplicates
+                        modifiedQueued += presetOutcome.modifiedQueued
+                        queuedIds.addAll(presetOutcome.queuedIds)
+                        if (presetOutcome.hierarchyCreated) hierarchyCreated = true
+                    }
+
                     if (selectedMediaBuckets.isNotEmpty()) {
                         val mediaOutcome = scanSelectedMediaBucketsInternal(
                             channelId = channelId,
                             selectedBuckets = selectedMediaBuckets,
-                            autoBackupImages = forceScanEvenIfDisabled || settings.autoBackupEnabled,
-                            autoBackupVideos = forceScanEvenIfDisabled || settings.autoVideoBackupEnabled,
-                            excludePatternsRaw = settings.backupExcludePatterns
+                            autoBackupImages = forceScanEvenIfDisabled || refreshedSettings.autoBackupEnabled,
+                            autoBackupVideos = forceScanEvenIfDisabled ||
+                                refreshedSettings.autoBackupEnabled ||
+                                refreshedSettings.autoVideoBackupEnabled,
+                            excludePatternsRaw = refreshedSettings.backupExcludePatterns
                         )
                         discoveredTotal += mediaOutcome.discoveredCount
                         skippedDuplicates += mediaOutcome.skippedDuplicates
@@ -1017,6 +1292,275 @@ class BackupEngine @Inject constructor(
                         )
                         modifiedQueued++
                         queuedIds.add(uploadId)
+                    }
+
+                    is BackupDiffAction.TimestampOnlyUpdate -> {
+                        backupTrackedFileDao.upsert(
+                            action.existing.copy(
+                                lastModified = action.lastModified,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+
+                    is BackupDiffAction.DeletedLocally -> {
+                        action.existing.pendingUploadId?.let { pendingUploadDao.deleteById(it) }
+                        backupTrackedFileDao.upsert(
+                            action.existing.copy(
+                                pendingUploadId = null,
+                                status = BackupFileStatus.LOCAL_DELETED.name,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+
+                    else -> Unit
+                }
+            }
+        }
+
+        return MediaBucketScanOutcome(
+            discoveredCount = discovered,
+            skippedDuplicates = skippedDuplicates,
+            modifiedQueued = modifiedQueued,
+            queuedIds = queuedIds,
+            hierarchyCreated = hierarchyCreated
+        )
+    }
+
+    private suspend fun scanEnabledPresetsInternal(
+        channelId: Long,
+        enabledPresets: Set<PresetBackupFolderId>,
+        linkedSafByPreset: Map<PresetBackupFolderId, List<BackupFolderConfigEntity>>,
+        excludePatternsRaw: String,
+        allowVideoUpload: Boolean,
+        allowOtherUpload: Boolean
+    ): MediaBucketScanOutcome {
+        val scannedByPreset = PresetBackupFolderScanner.scanAllPresetFiles(
+            context = context,
+            linkedSafFoldersByPreset = linkedSafByPreset,
+            excludePatternsRaw = excludePatternsRaw,
+            targetPresets = enabledPresets
+        )
+
+        val queuedIds = mutableListOf<String>()
+        var skippedDuplicates = 0
+        var modifiedQueued = 0
+        var hierarchyCreated = false
+        var discovered = 0
+
+        for (preset in enabledPresets) {
+            val rawScanned = scannedByPreset[preset].orEmpty()
+            val scanned = rawScanned.filter { sf ->
+                if (sf.mimeType.startsWith("video/", ignoreCase = true)) allowVideoUpload else allowOtherUpload
+            }
+            discovered += scanned.size
+
+            _scanProgress.value = _scanProgress.value.copy(
+                currentFolderName = preset.displayName,
+                filesDiscovered = discovered
+            )
+
+            val existingTracked = backupTrackedFileDao.getByTreeUri(preset.syntheticTreeUri)
+            val diffActions = BackupDiffEngine.computeDiff(
+                scannedFiles = scanned,
+                existingTracked = existingTracked,
+                computeSha256 = { sf ->
+                    _scanProgress.value = _scanProgress.value.copy(
+                        currentFileName = sf.fileName,
+                        filesDiscovered = discovered
+                    )
+                    runCatching {
+                        context.contentResolver.openInputStream(Uri.parse(sf.sourceUri))?.use { stream ->
+                            HashUtils.sha256(stream)
+                        }
+                    }.getOrNull()
+                }
+            )
+
+            for (action in diffActions) {
+                when (action) {
+                    is BackupDiffAction.NewFile -> {
+                        val sf = action.scanned
+                        if (CloudHiddenFilter.isBlankImageUri(
+                                contentResolver = context.contentResolver,
+                                uri = Uri.parse(sf.sourceUri),
+                                mimeType = sf.mimeType,
+                                fileName = sf.fileName,
+                                fileSize = sf.fileSize
+                            )
+                        ) {
+                            continue
+                        }
+
+                        val targetFolder = storageRepository.ensureFolderHierarchy(
+                            sf.directorySegments,
+                            publishToCloud = false
+                        )
+                        hierarchyCreated = true
+
+                        val exactMatch = if (action.sha256.isNotBlank()) {
+                            cloudFileDao.findBackedUpBySha256AndRelativePath(
+                                channelId = channelId,
+                                sha256 = action.sha256,
+                                relativePath = sf.relativePath
+                            )
+                        } else null
+                        val channelShaMatch = exactMatch ?: if (action.sha256.isNotBlank()) {
+                            cloudFileDao.findBackedUpBySha256(
+                                channelId = channelId,
+                                sha256 = action.sha256
+                            )?.takeIf {
+                                it.originalFilename.equals(sf.fileName, ignoreCase = true) ||
+                                    it.relativePath.isNullOrBlank()
+                            }
+                        } else null
+
+                        if (channelShaMatch != null) {
+                            skippedDuplicates++
+                            backupTrackedFileDao.upsert(
+                                BackupTrackedFileEntity(
+                                    sourceUri = sf.sourceUri,
+                                    treeUri = preset.syntheticTreeUri,
+                                    relativePath = sf.relativePath,
+                                    fileName = sf.fileName,
+                                    mimeType = sf.mimeType,
+                                    fileSize = sf.fileSize,
+                                    lastModified = sf.lastModified,
+                                    sha256Hash = action.sha256,
+                                    folderId = targetFolder?.folderId ?: channelShaMatch.folderId,
+                                    cloudFileInternalId = channelShaMatch.internalId,
+                                    telegramMessageId = channelShaMatch.telegramMessageId,
+                                    telegramFileId = channelShaMatch.telegramFileId,
+                                    pendingUploadId = null,
+                                    status = BackupFileStatus.BACKED_UP.name
+                                )
+                            )
+                        } else {
+                            val existingPending = pendingUploadDao.findBySourceUri(sf.sourceUri)
+                                ?: action.sha256.takeIf { it.isNotBlank() }?.let { pendingUploadDao.findBySha256(it) }
+                            val uploadId = existingPending?.uploadId ?: UUID.randomUUID().toString()
+                            if (existingPending == null) {
+                                pendingUploadDao.upsert(
+                                    PendingUploadEntity(
+                                        uploadId = uploadId,
+                                        sourceUri = sf.sourceUri,
+                                        stagedFilePath = "",
+                                        thumbnailPath = null,
+                                        originalFilename = sf.fileName,
+                                        mimeType = sf.mimeType,
+                                        fileSize = sf.fileSize,
+                                        sha256Hash = action.sha256,
+                                        folderId = targetFolder?.folderId,
+                                        relativePath = sf.relativePath,
+                                        albumId = null,
+                                        status = SyncStatus.PENDING.name
+                                    )
+                                )
+                                queuedIds.add(uploadId)
+                            } else {
+                                skippedDuplicates++
+                            }
+                            backupTrackedFileDao.upsert(
+                                BackupTrackedFileEntity(
+                                    sourceUri = sf.sourceUri,
+                                    treeUri = preset.syntheticTreeUri,
+                                    relativePath = sf.relativePath,
+                                    fileName = sf.fileName,
+                                    mimeType = sf.mimeType,
+                                    fileSize = sf.fileSize,
+                                    lastModified = sf.lastModified,
+                                    sha256Hash = action.sha256,
+                                    folderId = targetFolder?.folderId,
+                                    pendingUploadId = uploadId,
+                                    status = BackupFileStatus.QUEUED.name
+                                )
+                            )
+                        }
+                    }
+
+                    is BackupDiffAction.ModifiedFile -> {
+                        val sf = action.scanned
+                        val targetFolder = storageRepository.ensureFolderHierarchy(
+                            sf.directorySegments,
+                            publishToCloud = false
+                        )
+                        hierarchyCreated = true
+                        val existingPending = action.existing.pendingUploadId?.let { pendingUploadDao.findById(it) }
+                        val uploadId = existingPending?.uploadId ?: UUID.randomUUID().toString()
+                        pendingUploadDao.upsert(
+                            PendingUploadEntity(
+                                uploadId = uploadId,
+                                sourceUri = sf.sourceUri,
+                                stagedFilePath = "",
+                                thumbnailPath = null,
+                                originalFilename = sf.fileName,
+                                mimeType = sf.mimeType,
+                                fileSize = sf.fileSize,
+                                sha256Hash = action.newSha256,
+                                folderId = targetFolder?.folderId,
+                                relativePath = sf.relativePath,
+                                albumId = null,
+                                status = SyncStatus.PENDING.name
+                            )
+                        )
+                        backupTrackedFileDao.upsert(
+                            action.existing.copy(
+                                relativePath = sf.relativePath,
+                                fileName = sf.fileName,
+                                mimeType = sf.mimeType,
+                                fileSize = sf.fileSize,
+                                lastModified = sf.lastModified,
+                                sha256Hash = action.newSha256,
+                                folderId = targetFolder?.folderId,
+                                pendingUploadId = uploadId,
+                                status = BackupFileStatus.MODIFIED.name,
+                                lastError = null,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                        modifiedQueued++
+                        queuedIds.add(uploadId)
+                    }
+
+                    is BackupDiffAction.RenamedOrMovedFile -> {
+                        val sf = action.scanned
+                        val old = action.oldTracked
+                        val newFolder = storageRepository.ensureFolderHierarchy(
+                            sf.directorySegments,
+                            publishToCloud = false
+                        )
+                        hierarchyCreated = true
+
+                        val cloudId = old.cloudFileInternalId
+                        if (cloudId != null) {
+                            val cloudEntity = cloudFileDao.getFileById(cloudId)
+                            if (cloudEntity != null) {
+                                val updatedCloud = cloudEntity.copy(
+                                    originalFilename = sf.fileName,
+                                    folderId = newFolder?.folderId,
+                                    relativePath = sf.relativePath
+                                )
+                                cloudFileDao.upsert(updatedCloud)
+                                storageRepository.syncFileCaptionToTelegram(updatedCloud)
+                            }
+                        }
+
+                        if (old.sourceUri != sf.sourceUri) {
+                            backupTrackedFileDao.deleteBySourceUri(old.sourceUri)
+                        }
+                        backupTrackedFileDao.upsert(
+                            old.copy(
+                                sourceUri = sf.sourceUri,
+                                treeUri = preset.syntheticTreeUri,
+                                relativePath = sf.relativePath,
+                                fileName = sf.fileName,
+                                lastModified = sf.lastModified,
+                                folderId = newFolder?.folderId,
+                                status = BackupFileStatus.BACKED_UP.name,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
                     }
 
                     is BackupDiffAction.TimestampOnlyUpdate -> {

@@ -1,10 +1,47 @@
 package com.example.storage
 
+import com.example.core.security.VaultKeyEnvelope
 import com.example.database.PhotoAlbumEntity
 import com.example.database.VirtualFolderEntity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+@Serializable
+data class VaultCloudManifestPayload(
+    val argonMemoryKiB: Int = 32_768,
+    val argonIterations: Int = 3,
+    val argonParallelism: Int = 1,
+    val saltBase64: String,
+    val pinWrappedVk: String,
+    val recoveryWrappedVk: String,
+    val isPasswordMode: Boolean = false,
+    val encryptedIndexBase64: String,
+    val entryCount: Int,
+    val revision: Int = 1,
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun toKeyEnvelope(recoveryConfirmed: Boolean = true): VaultKeyEnvelope = VaultKeyEnvelope(
+        version = 2,
+        argonMemoryKiB = argonMemoryKiB,
+        argonIterations = argonIterations,
+        argonParallelism = argonParallelism,
+        saltBase64 = saltBase64,
+        pinWrappedVk = pinWrappedVk,
+        recoveryWrappedVk = recoveryWrappedVk,
+        isPasswordMode = isPasswordMode,
+        recoveryConfirmed = recoveryConfirmed,
+        revision = revision,
+        updatedAt = updatedAt
+    )
+}
+
+@Serializable
+data class VaultManifestDocHeader(
+    val version: Int = 1,
+    val revision: Int = 1,
+    val entryCount: Int = 0
+)
 
 @Serializable
 data class FileMetadataPayload(
@@ -38,7 +75,8 @@ data class FolderMetadataPayload(
     val name: String,
     val parentFolderId: String? = null,
     val createdAt: Long,
-    val colorHex: String = "#C9CCD6"
+    val colorHex: String = "#C9CCD6",
+    val colorId: String? = null
 )
 
 @Serializable
@@ -127,7 +165,8 @@ object CloudMetadataCodec {
                     name = it.name,
                     parentFolderId = it.parentFolderId,
                     createdAt = it.createdAt,
-                    colorHex = it.colorHex
+                    colorHex = it.colorHex,
+                    colorId = it.colorId
                 )
             },
             albums = albums.map {
@@ -151,5 +190,68 @@ object CloudMetadataCodec {
         return runCatching {
             json.decodeFromString<CloudIndexSnapshot>(rawJson)
         }.getOrNull()
+    }
+
+    const val TELEVAULT_VAULT_MANIFEST_PREFIX = "[TELEVAULT_VAULT_V1]"
+    const val TELEVAULT_VAULT_DOC_PREFIX = "[TELEVAULT_VAULT_DOC_V1]"
+    const val TELEVAULT_OPAQUE_PREFIX = "[TELEVAULT_VAULT_ITEM_V1]"
+
+    fun encodeVaultManifestText(payload: VaultCloudManifestPayload): String {
+        return "$TELEVAULT_VAULT_MANIFEST_PREFIX\n${json.encodeToString(payload)}"
+    }
+
+    fun decodeVaultManifestText(text: String?): VaultCloudManifestPayload? {
+        if (text.isNullOrBlank()) return null
+        val idx = text.indexOf(TELEVAULT_VAULT_MANIFEST_PREFIX)
+        if (idx < 0) return null
+        val rawJson = text.substring(idx + TELEVAULT_VAULT_MANIFEST_PREFIX.length).trim()
+        return runCatching { json.decodeFromString<VaultCloudManifestPayload>(rawJson) }.getOrNull()
+    }
+
+    fun encodeVaultManifestJson(payload: VaultCloudManifestPayload): String =
+        json.encodeToString(payload)
+
+    fun decodeVaultManifestJson(jsonStr: String?): VaultCloudManifestPayload? {
+        if (jsonStr.isNullOrBlank()) return null
+        return runCatching { json.decodeFromString<VaultCloudManifestPayload>(jsonStr.trim()) }.getOrNull()
+    }
+
+    fun encodeVaultManifestFileCaption(header: VaultManifestDocHeader): String {
+        return "$TELEVAULT_VAULT_DOC_PREFIX\n${json.encodeToString(header)}"
+    }
+
+    fun decodeVaultManifestFileCaption(caption: String?): VaultManifestDocHeader? {
+        if (caption.isNullOrBlank()) return null
+        val idx = caption.indexOf(TELEVAULT_VAULT_DOC_PREFIX)
+        if (idx < 0) return null
+        val rawJson = caption.substring(idx + TELEVAULT_VAULT_DOC_PREFIX.length).trim()
+        return runCatching { json.decodeFromString<VaultManifestDocHeader>(rawJson) }.getOrNull()
+    }
+
+    fun encodeOpaqueVaultCaption(internalId: String, partIndex: Int = -1): String {
+        return if (partIndex >= 0) {
+            "$TELEVAULT_OPAQUE_PREFIX\npart:$partIndex\nid:$internalId"
+        } else {
+            "$TELEVAULT_OPAQUE_PREFIX\nid:$internalId"
+        }
+    }
+
+    fun isLegacyPlaintextVaultCaption(caption: String?): Boolean {
+        if (caption.isNullOrBlank()) return false
+        if (caption.contains(TELEVAULT_OPAQUE_PREFIX) ||
+            caption.contains(TELEVAULT_VAULT_MANIFEST_PREFIX) ||
+            caption.contains(TELEVAULT_VAULT_DOC_PREFIX)
+        ) {
+            return false
+        }
+        return caption.contains("[VAULT]") || caption.contains("[AES256]")
+    }
+
+    fun isVaultMessage(caption: String?): Boolean {
+        if (caption.isNullOrBlank()) return false
+        return caption.contains(TELEVAULT_OPAQUE_PREFIX) ||
+            caption.contains(TELEVAULT_VAULT_MANIFEST_PREFIX) ||
+            caption.contains(TELEVAULT_VAULT_DOC_PREFIX) ||
+            isLegacyPlaintextVaultCaption(caption)
     }
 }

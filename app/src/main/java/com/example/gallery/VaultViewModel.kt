@@ -13,10 +13,12 @@ import com.example.audio.AudioMetadataReader
 import com.example.audio.AudioPlaybackController
 import com.example.audio.AudioPlaybackState
 import com.example.audio.AudioTrackMeta
+import com.example.backup.AutoBackupFolderItem
 import com.example.backup.BackupEngine
 import com.example.backup.BackupFolderMonitor
 import com.example.backup.BackupScanProgress
 import com.example.backup.BackupScheduler
+import com.example.backup.PresetBackupFolderId
 import com.example.backup.CloudDuplicateEngine
 import com.example.backup.CloudDuplicateScanState
 import com.example.backup.CloudDuplicateScanWorker
@@ -33,6 +35,8 @@ import com.example.backup.FreeSpaceSummary
 import com.example.core.prefs.AppSettings
 import com.example.core.prefs.AppSettingsRepository
 import com.example.core.security.KeystoreCryptoManager
+import com.example.core.security.VaultCryptoManager
+import com.example.core.security.VaultUnlockOutcome
 import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.HashUtils
 import com.example.database.BackupFileStatus
@@ -60,6 +64,7 @@ import com.example.storage.MediaPreloadManager
 import com.example.storage.MediaRepository
 import com.example.storage.MediaTransferState
 import com.example.storage.PreparedSharePayload
+import com.example.storage.PrivateVaultRepository
 import com.example.storage.SavedEditResult
 import com.example.storage.StorageAnalyticsCalculator
 import com.example.storage.StorageAnalyticsSummary
@@ -71,6 +76,7 @@ import com.example.share.ShareSheetHelper
 import com.example.share.SharedImportProgress
 import com.example.share.SharedMediaImportManager
 import com.example.sync.ChannelSyncEngine
+import com.example.sync.CloudVaultDiscoveryState
 import com.example.sync.SyncProgressState
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TdLibGateway
@@ -147,6 +153,41 @@ data class AudioListStatus(
     val hasActiveTrack: Boolean = false
 )
 
+enum class VaultScreenMode {
+    CHECKING_CLOUD,
+    CLOUD_CHECK_ERROR,
+    CREATE_PIN,
+    RECOVERY_SETUP,
+    UNLOCK,
+    CLOUD_RESTORE,
+    LEGACY_MIGRATE,
+    UNLOCKED
+}
+
+@Immutable
+data class VaultUiState(
+    val mode: VaultScreenMode = VaultScreenMode.CREATE_PIN,
+    val isPasswordMode: Boolean = false,
+    val hasVaultPin: Boolean = false,
+    val isUnlocked: Boolean = false,
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null,
+    val cooldownRemainingMs: Long = 0L,
+    val failedAttempts: Int = 0,
+    val pendingRecoveryKey: String? = null,
+    val showRecoverySetupAfterAction: Boolean = false,
+    val hasBiometricBinding: Boolean = false,
+    val cloudDiscovery: CloudVaultDiscoveryState = CloudVaultDiscoveryState.Unknown,
+    val restoreProgressDone: Int = 0,
+    val restoreProgressTotal: Int = 0,
+    val backupProgressDone: Int = 0,
+    val backupProgressTotal: Int = 0,
+    val backupProgressLabel: String = "",
+    val promptRemoveOriginalIds: List<String> = emptyList(),
+    val backedUpCount: Int = 0,
+    val totalVaultCount: Int = 0
+)
+
 @HiltViewModel
 class VaultViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -159,6 +200,8 @@ class VaultViewModel @Inject constructor(
     private val backupEngine: BackupEngine,
     private val backupFolderMonitor: BackupFolderMonitor,
     private val cryptoManager: KeystoreCryptoManager,
+    private val vaultCryptoManager: VaultCryptoManager,
+    private val privateVaultRepository: PrivateVaultRepository,
     private val documentScannerEngine: DocumentScannerEngine,
     private val mediaPreloadManager: MediaPreloadManager,
     private val audioPlaybackController: AudioPlaybackController,
@@ -675,6 +718,14 @@ class VaultViewModel @Inject constructor(
     private val _restoreProgress = MutableStateFlow(RestoreProgressState())
     val restoreProgress: StateFlow<RestoreProgressState> = _restoreProgress.asStateFlow()
 
+    private val _autoBackupFolders = MutableStateFlow<List<AutoBackupFolderItem>>(emptyList())
+    val autoBackupFolders: StateFlow<List<AutoBackupFolderItem>> = _autoBackupFolders.asStateFlow()
+
+    private val _isLoadingAutoBackupFolders = MutableStateFlow(false)
+    val isLoadingAutoBackupFolders: StateFlow<Boolean> = _isLoadingAutoBackupFolders.asStateFlow()
+
+    private var autoBackupRefreshJob: Job? = null
+
     val syncState: StateFlow<SyncProgressState> = channelSyncEngine.syncState
     val downloadProgress: StateFlow<Map<Int, Float>> = storageRepository.activeDownloadProgress
     val uploadProgress: StateFlow<Map<String, Float>> = storageRepository.activeUploadProgress
@@ -701,7 +752,12 @@ class VaultViewModel @Inject constructor(
     private val _isVaultUnlocked = MutableStateFlow(false)
     val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
 
+    private val _vaultUiState = MutableStateFlow(VaultUiState())
+    val vaultUiState: StateFlow<VaultUiState> = _vaultUiState.asStateFlow()
+
     private var vaultBackgroundedAtMs: Long = 0L
+    private var vaultAutoLockJob: Job? = null
+    private var vaultCooldownJob: Job? = null
 
     // Document Scanner Session
     private val _scannedPages = MutableStateFlow<List<ScannedPage>>(emptyList())
@@ -725,9 +781,21 @@ class VaultViewModel @Inject constructor(
         storageRepository.attachedAudioMetadataReader = audioMetadataReader
         channelSyncEngine.attachedAudioMetadataReader = audioMetadataReader
         viewModelScope.launch(Dispatchers.IO) {
-            _hasVaultPin.value = cryptoManager.hasVaultPin()
+            _hasVaultPin.value = vaultCryptoManager.hasAnyVaultConfigured()
+            recomputeVaultUiState()
             // Purge any previously stored optional Gemini API key after feature removal.
             cryptoManager.removeEncryptedKey("gemini_optional_api_key_enc")
+        }
+        viewModelScope.launch {
+            combine(
+                channelSyncEngine.cloudVaultDiscovery,
+                vaultFiles,
+                settings.map { it.selectedChannelId }.distinctUntilChanged()
+            ) { discovery, files, _ ->
+                discovery to files
+            }.collect {
+                recomputeVaultUiState()
+            }
         }
         authManager.startIfCredentialsAvailable()
         backupFolderMonitor.startObserving()
@@ -801,12 +869,17 @@ class VaultViewModel @Inject constructor(
                 when (state) {
                     is TelegramAuthState.Ready -> {
                         _authFormError.value = null
-                        val snap = settingsRepository.getSnapshot()
                         backupEngine.ensureLegacyFolderConfigs()
+                        backupEngine.migrateLegacyBackupSelectionsIfNeeded()
+                        val snap = settingsRepository.getSnapshot()
+                        refreshAutoBackupFolders()
                         if (snap.selectedChannelId == null) {
                             refreshChannelsSilentOnStartup()
                         } else {
                             val selectedChannelId = snap.selectedChannelId
+                            launch(Dispatchers.IO) {
+                                channelSyncEngine.discoverCloudVault(selectedChannelId, forceRefresh = false)
+                            }
                             if (!channelSyncEngine.hasCachedSyncState(selectedChannelId)) {
                                 syncChannelHistory()
                             } else {
@@ -820,14 +893,13 @@ class VaultViewModel @Inject constructor(
                                     }
                                 }
                             }
+                            val hasAnySources = snap.backupFolderUris.isNotEmpty() ||
+                                snap.selectedMediaBucketIds.isNotEmpty() ||
+                                snap.enabledPresetBackupFolders.isNotEmpty()
                             if ((snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused) {
                                 backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                                if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
-                                    backupScheduler.scheduleTreeContentTriggers(
-                                        folderUris = snap.backupFolderUris,
-                                        wifiOnly = snap.wifiOnlyBackup,
-                                        includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                                    )
+                                if (hasAnySources) {
+                                    scheduleTriggersForSnapshot(snap)
                                     backupFolderMonitor.triggerImmediateReconciliation()
                                 } else {
                                     storageRepository.processPendingUploads()
@@ -895,6 +967,9 @@ class VaultViewModel @Inject constructor(
             tdLibGateway.connectionStatus
                 .collect { status ->
                     if (status == ConnectionStatus.READY) {
+                        launch {
+                            storageRepository.flushPendingCloudIndexIfNeeded()
+                        }
                         val snap = settingsRepository.getSnapshot()
                         if (!snap.backupPaused) {
                             val (resumedUploads, resumedDownloads) = storageRepository.resumeNetworkWaitingTransfers()
@@ -966,6 +1041,8 @@ class VaultViewModel @Inject constructor(
             lastForegroundCloudSyncMs = now
             syncCloudSilently(reconcileIfStale = true)
         }
+        vaultAutoLockJob?.cancel()
+        vaultAutoLockJob = null
         // Enforce Private Vault auto-lock timeout on return to foreground
         val timeoutSec = settings.value.vaultAutoLockSeconds
         if (_isVaultUnlocked.value && vaultBackgroundedAtMs > 0L) {
@@ -1008,7 +1085,18 @@ class VaultViewModel @Inject constructor(
     fun onAppBackgrounded() {
         vaultBackgroundedAtMs = System.currentTimeMillis()
         if (_isVaultUnlocked.value) {
-            lockVault(silent = true)
+            val timeoutSec = settings.value.vaultAutoLockSeconds
+            if (timeoutSec <= 0) {
+                lockVault(silent = true)
+            } else {
+                vaultAutoLockJob?.cancel()
+                vaultAutoLockJob = viewModelScope.launch {
+                    delay(timeoutSec * 1000L)
+                    if (_isVaultUnlocked.value) {
+                        lockVault(silent = true)
+                    }
+                }
+            }
         }
         incrementalSyncJob?.cancel()
         incrementalSyncJob = null
@@ -1133,6 +1221,9 @@ class VaultViewModel @Inject constructor(
                     _switchChannelRequested.value = false
                     _snackbarEvents.tryEmit("Connected to ${info.title}")
                     channelSyncEngine.reconstructFromChannelHistory(info.chatId)
+                    launch(Dispatchers.IO) {
+                        channelSyncEngine.discoverCloudVault(info.chatId, forceRefresh = true)
+                    }
                     backupFolderMonitor.triggerImmediateReconciliation()
                 }
                 .onFailure {
@@ -1170,6 +1261,7 @@ class VaultViewModel @Inject constructor(
 
     fun syncChannelHistory() {
         viewModelScope.launch {
+            storageRepository.flushPendingCloudIndexIfNeeded()
             channelSyncEngine.reconstructFromChannelHistory()
                 .onSuccess { state ->
                     _snackbarEvents.tryEmit(
@@ -1856,7 +1948,15 @@ class VaultViewModel @Inject constructor(
         }
     }
 
-    fun verifyVaultPinCode(pin: String): Boolean = cryptoManager.verifyVaultPin(pin)
+    fun verifyVaultPinCode(pin: String): Boolean {
+        return if (vaultCryptoManager.hasV2Envelope()) {
+            kotlinx.coroutines.runBlocking(Dispatchers.Default) {
+                vaultCryptoManager.unlockWithPin(pin) == VaultUnlockOutcome.Success
+            }
+        } else {
+            cryptoManager.verifyVaultPin(pin)
+        }
+    }
 
     fun playVideoAudioInBackground(
         mediaId: String,
@@ -2358,11 +2458,49 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    suspend fun addGalleryItemsToFolder(
+        cloudIds: List<String>,
+        folderId: String,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<AddToFolderResult> = storageRepository.addCloudItemsToFolder(
+        ids = cloudIds,
+        folderId = folderId,
+        onProgress = onProgress
+    )
+
+    suspend fun createFolderAndAddGalleryItems(
+        name: String,
+        cloudIds: List<String>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<AddToFolderResult> {
+        val folderRes = storageRepository.createFolderStrict(
+            name = name,
+            parentFolderId = null
+        )
+        val folder = folderRes.getOrElse { return Result.failure(it) }
+        return if (cloudIds.isEmpty()) {
+            Result.success(AddToFolderResult(folder = folder, addedCount = 0))
+        } else {
+            storageRepository.addCloudItemsToFolder(
+                ids = cloudIds,
+                folderId = folder.folderId,
+                onProgress = onProgress
+            )
+        }
+    }
+
     fun renameFolder(folderId: String, newName: String) {
         viewModelScope.launch {
             storageRepository.renameFolder(folderId, newName)
                 .onSuccess { _snackbarEvents.tryEmit("Renamed folder to ${it.name}") }
                 .onFailure { _snackbarEvents.tryEmit(it.message ?: "Folder rename failed") }
+        }
+    }
+
+    fun setFolderColor(folderId: String, colorId: String?) {
+        viewModelScope.launch {
+            storageRepository.updateFolderColor(folderId, colorId)
+                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Couldn't update folder color") }
         }
     }
 
@@ -2408,6 +2546,355 @@ class VaultViewModel @Inject constructor(
 
     // ---- Private Vault Actions ----
 
+    private fun resolveVaultMode(
+        isUnlocked: Boolean = _isVaultUnlocked.value,
+        discovery: CloudVaultDiscoveryState = channelSyncEngine.cloudVaultDiscovery.value,
+        showRecoverySetup: Boolean = _vaultUiState.value.showRecoverySetupAfterAction,
+        pendingRecovery: String? = _vaultUiState.value.pendingRecoveryKey
+    ): VaultScreenMode {
+        if (showRecoverySetup && !pendingRecovery.isNullOrBlank()) {
+            return VaultScreenMode.RECOVERY_SETUP
+        }
+        if (isUnlocked) {
+            return VaultScreenMode.UNLOCKED
+        }
+        if (vaultCryptoManager.hasV2Envelope()) {
+            return VaultScreenMode.UNLOCK
+        }
+        if (vaultCryptoManager.hasLegacyVaultOnly()) {
+            return VaultScreenMode.LEGACY_MIGRATE
+        }
+        val channelId = settings.value.selectedChannelId
+        if (channelId == null) {
+            return VaultScreenMode.CREATE_PIN
+        }
+        return when (discovery) {
+            CloudVaultDiscoveryState.Unknown,
+            CloudVaultDiscoveryState.Checking -> VaultScreenMode.CHECKING_CLOUD
+            is CloudVaultDiscoveryState.Error -> VaultScreenMode.CLOUD_CHECK_ERROR
+            is CloudVaultDiscoveryState.Found -> VaultScreenMode.CLOUD_RESTORE
+            CloudVaultDiscoveryState.ConfirmedEmpty -> VaultScreenMode.CREATE_PIN
+        }
+    }
+
+    private fun recomputeVaultUiState(
+        errorMessage: String? = _vaultUiState.value.errorMessage,
+        isBusy: Boolean = _vaultUiState.value.isBusy
+    ) {
+        val current = _vaultUiState.value
+        val files = vaultFiles.value
+        val backedUp = files.count { it.isVaultBackedUp }
+        val cooldown = vaultCryptoManager.remainingCooldownMs()
+        if (cooldown > 0L) {
+            ensureCooldownTickerRunning()
+        }
+        val discovery = channelSyncEngine.cloudVaultDiscovery.value
+        _hasVaultPin.value = vaultCryptoManager.hasAnyVaultConfigured()
+        val resolvedMode = resolveVaultMode(
+            isUnlocked = _isVaultUnlocked.value,
+            discovery = discovery,
+            showRecoverySetup = current.showRecoverySetupAfterAction,
+            pendingRecovery = current.pendingRecoveryKey
+        )
+        _vaultUiState.value = current.copy(
+            mode = resolvedMode,
+            isPasswordMode = vaultCryptoManager.isPasswordMode(),
+            hasVaultPin = _hasVaultPin.value,
+            isUnlocked = _isVaultUnlocked.value,
+            isBusy = isBusy,
+            errorMessage = errorMessage,
+            cooldownRemainingMs = cooldown,
+            failedAttempts = vaultCryptoManager.failedAttemptsCount(),
+            hasBiometricBinding = vaultCryptoManager.hasBiometricBinding(),
+            cloudDiscovery = discovery,
+            backedUpCount = backedUp,
+            totalVaultCount = files.size
+        )
+    }
+
+    private fun ensureCooldownTickerRunning() {
+        if (vaultCooldownJob?.isActive == true) return
+        vaultCooldownJob = viewModelScope.launch {
+            while (isActive) {
+                val remaining = vaultCryptoManager.remainingCooldownMs()
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    cooldownRemainingMs = remaining,
+                    failedAttempts = vaultCryptoManager.failedAttemptsCount()
+                )
+                if (remaining <= 0L) break
+                delay(500L)
+            }
+        }
+    }
+
+    fun onEnterPrivateVaultScreen() {
+        recomputeVaultUiState(errorMessage = null)
+        val channelId = settings.value.selectedChannelId
+        if (!vaultCryptoManager.hasV2Envelope() &&
+            !vaultCryptoManager.hasLegacyVaultOnly() &&
+            channelId != null &&
+            authState.value is TelegramAuthState.Ready
+        ) {
+            val cur = channelSyncEngine.cloudVaultDiscovery.value
+            if (cur is CloudVaultDiscoveryState.Unknown || cur is CloudVaultDiscoveryState.Error) {
+                retryCloudVaultCheck()
+            }
+        }
+    }
+
+    fun retryCloudVaultCheck() {
+        val channelId = settings.value.selectedChannelId ?: return
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true, errorMessage = null)
+            channelSyncEngine.discoverCloudVault(channelId, forceRefresh = true)
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = false)
+            recomputeVaultUiState()
+        }
+    }
+
+    fun createNewVaultPinOrPassword(credential: String, isPasswordMode: Boolean) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true, errorMessage = null)
+            vaultCryptoManager.createNewVault(credential, isPasswordMode)
+                .onSuccess { outcome ->
+                    _hasVaultPin.value = true
+                    _isVaultUnlocked.value = true
+                    _vaultUiState.value = _vaultUiState.value.copy(
+                        isBusy = false,
+                        errorMessage = null,
+                        pendingRecoveryKey = outcome.formattedRecoveryKey,
+                        showRecoverySetupAfterAction = true
+                    )
+                    recomputeVaultUiState(errorMessage = null, isBusy = false)
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(errorMessage = err.message ?: "Unable to create vault PIN", isBusy = false)
+                }
+        }
+    }
+
+    fun confirmVaultRecoveryKeySaved() {
+        vaultCryptoManager.confirmRecoveryKeySaved()
+        _vaultUiState.value = _vaultUiState.value.copy(
+            pendingRecoveryKey = null,
+            showRecoverySetupAfterAction = false,
+            errorMessage = null
+        )
+        recomputeVaultUiState(errorMessage = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = settingsRepository.getSnapshot()
+            if (snap.vaultEncryptUploads && snap.selectedChannelId != null && authState.value is TelegramAuthState.Ready) {
+                privateVaultRepository.publishVaultManifestToCloud(snap.selectedChannelId)
+            }
+        }
+        _snackbarEvents.tryEmit("Private Vault ready")
+    }
+
+    fun unlockVaultV2WithPin(credential: String) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true, errorMessage = null)
+            when (val outcome = vaultCryptoManager.unlockWithPin(credential)) {
+                VaultUnlockOutcome.Success -> {
+                    _isVaultUnlocked.value = true
+                    recomputeVaultUiState(errorMessage = null, isBusy = false)
+                }
+                is VaultUnlockOutcome.InvalidCredential -> {
+                    val waitSec = ((outcome.cooldownMs + 999L) / 1000L).coerceAtLeast(0L)
+                    val msg = if (waitSec > 0L) {
+                        "Incorrect PIN or password. Try again in ${waitSec}s."
+                    } else {
+                        "Incorrect PIN or password"
+                    }
+                    recomputeVaultUiState(errorMessage = msg, isBusy = false)
+                }
+                is VaultUnlockOutcome.CooldownActive -> {
+                    val waitSec = ((outcome.remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                    recomputeVaultUiState(
+                        errorMessage = "Too many wrong attempts. Try again in ${waitSec}s.",
+                        isBusy = false
+                    )
+                }
+                VaultUnlockOutcome.NotInitialized -> {
+                    recomputeVaultUiState(errorMessage = "Vault not configured yet", isBusy = false)
+                }
+            }
+        }
+    }
+
+    fun createBiometricEnrollCipher(): javax.crypto.Cipher? = vaultCryptoManager.createBiometricEnrollCipher()
+
+    fun completeBiometricEnroll(cipher: javax.crypto.Cipher) {
+        val ok = vaultCryptoManager.completeBiometricEnroll(cipher)
+        viewModelScope.launch {
+            settingsRepository.setVaultBiometricEnabled(ok)
+            if (ok) {
+                _snackbarEvents.tryEmit("Fingerprint unlock enabled")
+            } else {
+                _snackbarEvents.tryEmit("Unable to bind fingerprint key — try again")
+            }
+            recomputeVaultUiState()
+        }
+    }
+
+    fun createBiometricUnlockCipher(): javax.crypto.Cipher? {
+        val cipher = vaultCryptoManager.createBiometricUnlockCipher()
+        recomputeVaultUiState()
+        return cipher
+    }
+
+    fun completeBiometricUnlock(cipher: javax.crypto.Cipher) {
+        val ok = vaultCryptoManager.completeBiometricUnlock(cipher)
+        if (ok) {
+            _isVaultUnlocked.value = true
+            recomputeVaultUiState(errorMessage = null)
+        } else {
+            recomputeVaultUiState(errorMessage = "Enter PIN or re-enable fingerprint in Vault settings")
+        }
+    }
+
+    fun unlockVaultWithRecoveryKey(recoveryKey: String) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true, errorMessage = null)
+            vaultCryptoManager.unlockWithRecoveryKey(recoveryKey)
+                .onSuccess {
+                    _isVaultUnlocked.value = true
+                    recomputeVaultUiState(errorMessage = null, isBusy = false)
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(errorMessage = err.message ?: "Invalid recovery key", isBusy = false)
+                }
+        }
+    }
+
+    fun restoreCloudVault(credential: String, isRecoveryKey: Boolean) {
+        val found = channelSyncEngine.cloudVaultDiscovery.value as? CloudVaultDiscoveryState.Found ?: return
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(
+                isBusy = true,
+                errorMessage = null,
+                restoreProgressDone = 0,
+                restoreProgressTotal = found.manifest.entryCount.coerceAtLeast(1)
+            )
+            privateVaultRepository.restoreVaultFromCloudDiscovery(
+                found = found,
+                credential = credential,
+                isRecoveryKey = isRecoveryKey
+            ) { done, total ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    restoreProgressDone = done,
+                    restoreProgressTotal = total
+                )
+            }.onSuccess { count ->
+                _hasVaultPin.value = true
+                _isVaultUnlocked.value = true
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    restoreProgressDone = 0,
+                    restoreProgressTotal = 0
+                )
+                recomputeVaultUiState(errorMessage = null, isBusy = false)
+                _snackbarEvents.tryEmit("Restored $count protected item(s)")
+            }.onFailure { err ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    restoreProgressDone = 0,
+                    restoreProgressTotal = 0
+                )
+                recomputeVaultUiState(errorMessage = err.message ?: "Unable to unlock cloud vault", isBusy = false)
+            }
+        }
+    }
+
+    fun verifyAndMigrateLegacyVault(
+        legacyPin: String,
+        upgradedCredential: String?,
+        isPasswordMode: Boolean
+    ) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true, errorMessage = null)
+            val preCheck = vaultCryptoManager.verifyLegacyPinWithBackoff(legacyPin)
+            when (preCheck) {
+                is VaultUnlockOutcome.CooldownActive -> {
+                    val waitSec = ((preCheck.remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                    recomputeVaultUiState(errorMessage = "Too many attempts. Try again in ${waitSec}s.", isBusy = false)
+                    return@launch
+                }
+                is VaultUnlockOutcome.InvalidCredential -> {
+                    recomputeVaultUiState(errorMessage = "Incorrect PIN or password", isBusy = false)
+                    return@launch
+                }
+                else -> Unit
+            }
+
+            privateVaultRepository.migrateLegacyVaultAndSync(
+                legacyPin = legacyPin,
+                upgradedPinOrPassword = upgradedCredential,
+                isPasswordMode = isPasswordMode
+            ).onSuccess { outcome ->
+                _hasVaultPin.value = true
+                _isVaultUnlocked.value = true
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    errorMessage = null,
+                    pendingRecoveryKey = outcome.formattedRecoveryKey,
+                    showRecoverySetupAfterAction = true
+                )
+                recomputeVaultUiState(errorMessage = null, isBusy = false)
+            }.onFailure { err ->
+                recomputeVaultUiState(errorMessage = err.message ?: "Migration failed", isBusy = false)
+            }
+        }
+    }
+
+    fun changeVaultPinOrPassword(newCredential: String, isPasswordMode: Boolean, onDone: (Result<Unit>) -> Unit = {}) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true)
+            vaultCryptoManager.changePin(newCredential, isPasswordMode)
+                .onSuccess {
+                    if (settingsRepository.getSnapshot().selectedChannelId != null &&
+                        authState.value is TelegramAuthState.Ready
+                    ) {
+                        privateVaultRepository.publishVaultManifestToCloud()
+                    }
+                    recomputeVaultUiState(errorMessage = null, isBusy = false)
+                    _snackbarEvents.tryEmit("PIN updated — encrypted files remain safe")
+                    onDone(Result.success(Unit))
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(isBusy = false)
+                    onDone(Result.failure(err))
+                }
+        }
+    }
+
+    fun regenerateVaultRecoveryKey() {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true)
+            vaultCryptoManager.rotateRecoveryKey()
+                .onSuccess { (formattedKey, _) ->
+                    if (settingsRepository.getSnapshot().selectedChannelId != null &&
+                        authState.value is TelegramAuthState.Ready
+                    ) {
+                        privateVaultRepository.publishVaultManifestToCloud()
+                    }
+                    _vaultUiState.value = _vaultUiState.value.copy(
+                        isBusy = false,
+                        pendingRecoveryKey = formattedKey,
+                        showRecoverySetupAfterAction = true
+                    )
+                    recomputeVaultUiState(errorMessage = null, isBusy = false)
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(isBusy = false)
+                    _snackbarEvents.tryEmit(err.message ?: "Failed to generate new recovery key")
+                }
+        }
+    }
+
+    fun setVaultBlockScreenshots(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setVaultBlockScreenshots(enabled) }
+    }
+
     fun setupOrUpdateVaultPin(pin: String): Result<Unit> {
         return runCatching {
             cryptoManager.setVaultPin(pin)
@@ -2418,27 +2905,49 @@ class VaultViewModel @Inject constructor(
     }
 
     fun unlockVaultWithPin(pin: String): Boolean {
+        if (vaultCryptoManager.hasV2Envelope()) {
+            unlockVaultV2WithPin(pin)
+            return false
+        }
         val ok = cryptoManager.verifyVaultPin(pin)
         if (ok) {
             _isVaultUnlocked.value = true
+            recomputeVaultUiState(errorMessage = null)
         }
         return ok
     }
 
     fun unlockVaultWithBiometricSuccess() {
         _isVaultUnlocked.value = true
+        recomputeVaultUiState(errorMessage = null)
     }
 
     fun lockVault(silent: Boolean = false) {
+        vaultAutoLockJob?.cancel()
+        vaultAutoLockJob = null
         _isVaultUnlocked.value = false
+        vaultCryptoManager.lockAndZeroKey()
+        privateVaultRepository.wipeDecryptedCache()
         storageRepository.wipeDecryptedVaultCache()
+        _vaultUiState.value = _vaultUiState.value.copy(
+            pendingRecoveryKey = null,
+            showRecoverySetupAfterAction = false,
+            errorMessage = null
+        )
+        recomputeVaultUiState(errorMessage = null, isBusy = false)
         if (!silent) {
-            _snackbarEvents.tryEmit("Private Vault locked & temporary decrypted cache wiped")
+            _snackbarEvents.tryEmit("Private Vault locked & decrypted cache wiped")
         }
     }
 
     fun setVaultBiometricEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setVaultBiometricEnabled(enabled) }
+        viewModelScope.launch {
+            if (!enabled) {
+                vaultCryptoManager.clearBiometricBinding()
+            }
+            settingsRepository.setVaultBiometricEnabled(enabled)
+            recomputeVaultUiState()
+        }
     }
 
     fun setVaultEncryptUploads(enabled: Boolean) {
@@ -2449,9 +2958,158 @@ class VaultViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setVaultAutoLockSeconds(seconds) }
     }
 
+    fun backupPendingVaultNow() {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(
+                isBusy = true,
+                backupProgressDone = 0,
+                backupProgressTotal = 0,
+                backupProgressLabel = "Preparing encrypted backup..."
+            )
+            privateVaultRepository.backUpAllPendingVaultItems { done, total, name ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    backupProgressDone = done,
+                    backupProgressTotal = total,
+                    backupProgressLabel = name
+                )
+            }.onSuccess { count ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    backupProgressDone = 0,
+                    backupProgressTotal = 0,
+                    backupProgressLabel = ""
+                )
+                val promptIds = vaultFiles.value
+                    .filter { it.isVaultBackedUp && !it.vaultSourceUri.isNullOrBlank() }
+                    .map { it.internalId }
+                if (promptIds.isNotEmpty()) {
+                    _vaultUiState.value = _vaultUiState.value.copy(promptRemoveOriginalIds = promptIds)
+                }
+                recomputeVaultUiState(isBusy = false)
+                _snackbarEvents.tryEmit(
+                    if (count > 0) "Backed up $count encrypted vault item(s) to Telegram"
+                    else "Encrypted vault manifest synced"
+                )
+            }.onFailure { err ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    backupProgressDone = 0,
+                    backupProgressTotal = 0,
+                    backupProgressLabel = ""
+                )
+                recomputeVaultUiState(isBusy = false)
+                _snackbarEvents.tryEmit(err.message ?: "Encrypted backup failed")
+            }
+        }
+    }
+
+    fun encryptAndAddVaultUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(
+                isBusy = true,
+                backupProgressDone = 0,
+                backupProgressTotal = uris.size,
+                backupProgressLabel = "Encrypting..."
+            )
+            privateVaultRepository.encryptAndAddUris(uris) { done, total, name ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    backupProgressDone = done,
+                    backupProgressTotal = total,
+                    backupProgressLabel = name
+                )
+            }.onSuccess { added ->
+                val verifiedWithSource = added
+                    .filter { it.isVaultBackedUp && !it.vaultSourceUri.isNullOrBlank() }
+                    .map { it.internalId }
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    backupProgressDone = 0,
+                    backupProgressTotal = 0,
+                    backupProgressLabel = "",
+                    promptRemoveOriginalIds = verifiedWithSource
+                )
+                recomputeVaultUiState(isBusy = false)
+                val backedUpNow = added.count { it.isVaultBackedUp }
+                _snackbarEvents.tryEmit(
+                    if (backedUpNow == added.size && backedUpNow > 0) {
+                        "Encrypted & backed up $backedUpNow item(s)"
+                    } else {
+                        "Encrypted ${added.size} item(s) on phone"
+                    }
+                )
+            }.onFailure { err ->
+                _vaultUiState.value = _vaultUiState.value.copy(
+                    isBusy = false,
+                    backupProgressDone = 0,
+                    backupProgressTotal = 0,
+                    backupProgressLabel = ""
+                )
+                recomputeVaultUiState(isBusy = false)
+                _snackbarEvents.tryEmit(err.message ?: "Encryption failed")
+            }
+        }
+    }
+
+    fun dismissRemoveOriginalsPrompt() {
+        _vaultUiState.value = _vaultUiState.value.copy(promptRemoveOriginalIds = emptyList())
+    }
+
+    fun confirmRemoveOriginalsFromPhone(ids: List<String>) {
+        _vaultUiState.value = _vaultUiState.value.copy(promptRemoveOriginalIds = emptyList())
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            var removed = 0
+            for (id in ids) {
+                if (privateVaultRepository.removeOriginalSourceFromPhone(id).isSuccess) {
+                    removed++
+                }
+            }
+            if (removed > 0) {
+                _snackbarEvents.tryEmit("Removed $removed original item(s) from phone")
+            } else {
+                _snackbarEvents.tryEmit("Unable to remove original — protected by system permissions")
+            }
+        }
+    }
+
+    fun restoreVaultFileToPhone(internalId: String) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true)
+            privateVaultRepository.restoreVaultItemToPhone(internalId)
+                .onSuccess {
+                    recomputeVaultUiState(isBusy = false)
+                    _snackbarEvents.tryEmit("Restored copy to phone storage")
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(isBusy = false)
+                    _snackbarEvents.tryEmit(err.message ?: "Unable to restore file to phone")
+                }
+        }
+    }
+
+    fun permanentlyDeleteVaultFile(internalId: String) {
+        viewModelScope.launch {
+            _vaultUiState.value = _vaultUiState.value.copy(isBusy = true)
+            privateVaultRepository.permanentlyDeleteVaultItems(listOf(internalId))
+                .onSuccess {
+                    recomputeVaultUiState(isBusy = false)
+                    _snackbarEvents.tryEmit("Permanently deleted from phone & Telegram")
+                }
+                .onFailure { err ->
+                    recomputeVaultUiState(isBusy = false)
+                    _snackbarEvents.tryEmit(err.message ?: "Permanent delete failed")
+                }
+        }
+    }
+
     fun exportVaultRecoveryKey(): String = cryptoManager.exportVaultRecoveryKeyHex()
 
     fun importVaultRecoveryKey(hex: String) {
+        if (vaultCryptoManager.hasV2Envelope()) {
+            unlockVaultWithRecoveryKey(hex)
+            return
+        }
         cryptoManager.importVaultRecoveryKeyHex(hex)
             .onSuccess { _snackbarEvents.tryEmit("Vault AES-256 recovery key imported") }
             .onFailure { _snackbarEvents.tryEmit(it.message ?: "Invalid recovery key") }
@@ -2637,20 +3295,108 @@ class VaultViewModel @Inject constructor(
 
     // ---- Automatic Backup ----
 
+    private fun scheduleTriggersForSnapshot(snap: AppSettings) {
+        val hasPresets = snap.enabledPresetBackupFolders.isNotEmpty()
+        val hasSources = snap.backupFolderUris.isNotEmpty() ||
+            snap.selectedMediaBucketIds.isNotEmpty() ||
+            hasPresets
+        if (!hasSources) return
+        val hasAudioPreset = PresetBackupFolderId.MUSIC.key in snap.enabledPresetBackupFolders ||
+            PresetBackupFolderId.RECORDINGS.key in snap.enabledPresetBackupFolders ||
+            PresetBackupFolderId.DOCUMENTS.key in snap.enabledPresetBackupFolders ||
+            PresetBackupFolderId.DOWNLOAD.key in snap.enabledPresetBackupFolders
+        backupScheduler.scheduleTreeContentTriggers(
+            folderUris = snap.backupFolderUris,
+            wifiOnly = snap.wifiOnlyBackup,
+            includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty() || hasPresets,
+            includeAudioMediaStore = hasAudioPreset,
+            hasPresetSources = hasPresets
+        )
+    }
+
+    fun refreshAutoBackupFolders(showLoading: Boolean = false) {
+        autoBackupRefreshJob?.cancel()
+        autoBackupRefreshJob = viewModelScope.launch {
+            if (showLoading && _autoBackupFolders.value.isEmpty()) {
+                _isLoadingAutoBackupFolders.value = true
+            }
+            try {
+                _autoBackupFolders.value = backupEngine.buildAutoBackupFolderList()
+            } finally {
+                _isLoadingAutoBackupFolders.value = false
+            }
+        }
+    }
+
+    fun togglePresetBackupFolder(preset: PresetBackupFolderId, enabled: Boolean) {
+        viewModelScope.launch {
+            _autoBackupFolders.value = _autoBackupFolders.value.map { item ->
+                if (item.presetId == preset) item.copy(isEnabled = enabled) else item
+            }
+            backupEngine.setPresetFolderEnabled(preset, enabled)
+            if (enabled) {
+                settingsRepository.setAutoBackupEnabled(true)
+                settingsRepository.setBackupPaused(false)
+            }
+            val snap = settingsRepository.getSnapshot()
+            val anyActive = (snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused
+            if (anyActive) {
+                backupFolderMonitor.startObserving()
+                backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
+                scheduleTriggersForSnapshot(snap)
+                if (enabled && snap.selectedChannelId != null) {
+                    backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
+                    storageRepository.processPendingUploads()
+                }
+            }
+            if (!enabled) {
+                _snackbarEvents.tryEmit("${preset.displayName} backup turned off. Cloud and device files kept.")
+            }
+            refreshAutoBackupFolders()
+        }
+    }
+
+    fun toggleCustomBackupFolder(treeUri: String, enabled: Boolean) {
+        viewModelScope.launch {
+            _autoBackupFolders.value = _autoBackupFolders.value.map { item ->
+                if (!item.isPreset && item.treeUri == treeUri) item.copy(isEnabled = enabled) else item
+            }
+            backupEngine.setCustomFolderEnabled(treeUri, enabled)
+            if (enabled) {
+                settingsRepository.setAutoBackupEnabled(true)
+                settingsRepository.setBackupPaused(false)
+            }
+            val snap = settingsRepository.getSnapshot()
+            val anyActive = (snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused
+            if (anyActive) {
+                backupFolderMonitor.startObserving()
+                backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
+                scheduleTriggersForSnapshot(snap)
+                if (enabled && snap.selectedChannelId != null) {
+                    backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
+                    storageRepository.processPendingUploads()
+                }
+            }
+            if (!enabled) {
+                _snackbarEvents.tryEmit("Folder backup turned off. Cloud and device files kept.")
+            }
+            refreshAutoBackupFolders()
+        }
+    }
+
     fun setAutoBackup(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setAutoBackupEnabled(enabled)
             val snap = settingsRepository.getSnapshot()
             val anyActive = enabled || snap.autoVideoBackupEnabled
             backupScheduler.schedulePeriodicBackup(anyActive, snap.wifiOnlyBackup)
+            val hasAnySources = snap.backupFolderUris.isNotEmpty() ||
+                snap.selectedMediaBucketIds.isNotEmpty() ||
+                snap.enabledPresetBackupFolders.isNotEmpty()
             if (anyActive) {
                 backupFolderMonitor.startObserving()
-                if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
-                    backupScheduler.scheduleTreeContentTriggers(
-                        folderUris = snap.backupFolderUris,
-                        wifiOnly = snap.wifiOnlyBackup,
-                        includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                    )
+                if (hasAnySources) {
+                    scheduleTriggersForSnapshot(snap)
                     backupScheduler.triggerBackupScanNow(snap.wifiOnlyBackup, forceScan = false)
                 }
                 _snackbarEvents.tryEmit("Auto backup enabled")
@@ -2667,14 +3413,13 @@ class VaultViewModel @Inject constructor(
             val snap = settingsRepository.getSnapshot()
             val anyActive = enabled || snap.autoBackupEnabled
             backupScheduler.schedulePeriodicBackup(anyActive, snap.wifiOnlyBackup)
+            val hasAnySources = snap.backupFolderUris.isNotEmpty() ||
+                snap.selectedMediaBucketIds.isNotEmpty() ||
+                snap.enabledPresetBackupFolders.isNotEmpty()
             if (enabled) {
                 backupFolderMonitor.startObserving()
-                if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
-                    backupScheduler.scheduleTreeContentTriggers(
-                        folderUris = snap.backupFolderUris,
-                        wifiOnly = snap.wifiOnlyBackup,
-                        includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                    )
+                if (hasAnySources) {
+                    scheduleTriggersForSnapshot(snap)
                     backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
                     storageRepository.processPendingUploads()
                 }
@@ -2694,12 +3439,8 @@ class VaultViewModel @Inject constructor(
             val snap = settingsRepository.getSnapshot()
             val active = (snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused
             backupScheduler.schedulePeriodicBackup(active, wifiOnly)
-            if (active && (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty())) {
-                backupScheduler.scheduleTreeContentTriggers(
-                    folderUris = snap.backupFolderUris,
-                    wifiOnly = wifiOnly,
-                    includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                )
+            if (active) {
+                scheduleTriggersForSnapshot(snap.copy(wifiOnlyBackup = wifiOnly))
             }
         }
     }
@@ -2719,13 +3460,7 @@ class VaultViewModel @Inject constructor(
             backupFolderMonitor.startObserving()
             if (snap.autoBackupEnabled || snap.autoVideoBackupEnabled) {
                 backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
-                    backupScheduler.scheduleTreeContentTriggers(
-                        folderUris = snap.backupFolderUris,
-                        wifiOnly = snap.wifiOnlyBackup,
-                        includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                    )
-                }
+                scheduleTriggersForSnapshot(snap)
             }
             _snackbarEvents.tryEmit("Automatic backup resumed")
             val res = backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = true)
@@ -2738,13 +3473,20 @@ class VaultViewModel @Inject constructor(
 
     fun addBackupFolder(uri: Uri) {
         viewModelScope.launch {
-            backupEngine.addBackupFolder(uri)
-                .onSuccess { cfg ->
+            backupEngine.addBackupFolderWithOutcome(uri)
+                .onSuccess { outcome ->
+                    val cfg = outcome.config
                     val snap = settingsRepository.getSnapshot()
                     backupFolderMonitor.startObserving()
                     backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                    backupScheduler.scheduleTreeContentTriggers(snap.backupFolderUris, snap.wifiOnlyBackup)
-                    _snackbarEvents.tryEmit("Selected ${cfg.displayName} — scanning & syncing photos")
+                    scheduleTriggersForSnapshot(snap)
+                    refreshAutoBackupFolders()
+                    val msg = when {
+                        outcome.alreadyExisted -> "${cfg.displayName} is already in Auto Backup"
+                        outcome.matchedPreset != null -> "${outcome.matchedPreset.displayName} folder access enabled"
+                        else -> "Added ${cfg.displayName} — scanning & backing up"
+                    }
+                    _snackbarEvents.tryEmit(msg)
                     if (snap.selectedChannelId != null) {
                         val scanRes = backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = true)
                         val uploaded = storageRepository.processPendingUploads().getOrDefault(0)
@@ -2768,8 +3510,9 @@ class VaultViewModel @Inject constructor(
                     val snap = settingsRepository.getSnapshot()
                     backupFolderMonitor.startObserving()
                     backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                    backupScheduler.scheduleTreeContentTriggers(snap.backupFolderUris, snap.wifiOnlyBackup)
-                    _snackbarEvents.tryEmit("Updated folder to ${cfg.displayName} — scanning photos")
+                    scheduleTriggersForSnapshot(snap)
+                    refreshAutoBackupFolders()
+                    _snackbarEvents.tryEmit("Updated folder to ${cfg.displayName} — scanning files")
                     if (snap.selectedChannelId != null) {
                         backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = true)
                         storageRepository.processPendingUploads()
@@ -2784,15 +3527,12 @@ class VaultViewModel @Inject constructor(
     fun removeBackupFolder(uriString: String) {
         viewModelScope.launch {
             backupEngine.removeBackupFolder(uriString)
+            refreshAutoBackupFolders()
             val snap = settingsRepository.getSnapshot()
-            if (snap.autoBackupEnabled && !snap.backupPaused) {
-                backupScheduler.scheduleTreeContentTriggers(
-                    folderUris = snap.backupFolderUris,
-                    wifiOnly = snap.wifiOnlyBackup,
-                    includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                )
+            if ((snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused) {
+                scheduleTriggersForSnapshot(snap)
             }
-            _snackbarEvents.tryEmit("Removed backup folder")
+            _snackbarEvents.tryEmit("Removed folder from Auto Backup. Cloud and device files kept.")
         }
     }
 
@@ -2803,11 +3543,7 @@ class VaultViewModel @Inject constructor(
             if ((snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused) {
                 backupFolderMonitor.startObserving()
                 backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                backupScheduler.scheduleTreeContentTriggers(
-                    folderUris = snap.backupFolderUris,
-                    wifiOnly = snap.wifiOnlyBackup,
-                    includeMediaStore = snap.selectedMediaBucketIds.isNotEmpty()
-                )
+                scheduleTriggersForSnapshot(snap)
                 if (selected && snap.selectedChannelId != null) {
                     backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
                     storageRepository.processPendingUploads()
@@ -2823,11 +3559,7 @@ class VaultViewModel @Inject constructor(
             if ((snap.autoBackupEnabled || snap.autoVideoBackupEnabled) && !snap.backupPaused) {
                 backupFolderMonitor.startObserving()
                 backupScheduler.schedulePeriodicBackup(true, snap.wifiOnlyBackup)
-                backupScheduler.scheduleTreeContentTriggers(
-                    folderUris = snap.backupFolderUris,
-                    wifiOnly = snap.wifiOnlyBackup,
-                    includeMediaStore = bucketIds.isNotEmpty()
-                )
+                scheduleTriggersForSnapshot(snap)
                 if (bucketIds.isNotEmpty() && snap.selectedChannelId != null) {
                     backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
                     storageRepository.processPendingUploads()

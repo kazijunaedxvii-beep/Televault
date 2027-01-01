@@ -32,6 +32,8 @@ data class AppSettings(
     val wifiOnlyBackup: Boolean = true,
     val backupFolderUris: Set<String> = emptySet(),
     val selectedMediaBucketIds: Set<String> = emptySet(),
+    val enabledPresetBackupFolders: Set<String> = emptySet(),
+    val presetBackupMigrated: Boolean = false,
     val lastBackupTimestamp: Long = 0L,
     val backupExcludePatterns: String = "",
     val themePreference: ThemePreference = ThemePreference.PURE_BLACK,
@@ -44,11 +46,15 @@ data class AppSettings(
     val vaultBiometricEnabled: Boolean = true,
     val vaultEncryptUploads: Boolean = true,
     val vaultAutoLockSeconds: Int = 60,
+    val vaultBlockScreenshots: Boolean = true,
+    val vaultManifestMessageId: Long = 0L,
+    val vaultManifestRevision: Int = 0,
     val driveGridView: Boolean = false,
     val maxConcurrentTransfers: Int = 3,
     val duplicateScanWifiOnly: Boolean = true,
     val duplicateScanPaused: Boolean = false,
-    val duplicateScanLastCompletedAt: Long = 0L
+    val duplicateScanLastCompletedAt: Long = 0L,
+    val pendingCloudIndexPublish: Boolean = false
 )
 
 @Singleton
@@ -65,6 +71,8 @@ class AppSettingsRepository @Inject constructor(
         val WIFI_ONLY_BACKUP = booleanPreferencesKey("wifi_only_backup")
         val BACKUP_FOLDER_URIS = stringSetPreferencesKey("backup_folder_uris")
         val SELECTED_MEDIA_BUCKET_IDS = stringSetPreferencesKey("selected_media_bucket_ids")
+        val ENABLED_PRESET_BACKUP_FOLDERS = stringSetPreferencesKey("enabled_preset_backup_folders")
+        val PRESET_BACKUP_MIGRATED = booleanPreferencesKey("preset_backup_migrated")
         val LAST_BACKUP_TIMESTAMP = longPreferencesKey("last_backup_timestamp")
         val BACKUP_EXCLUDE_PATTERNS = stringPreferencesKey("backup_exclude_patterns")
         val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
@@ -77,11 +85,15 @@ class AppSettingsRepository @Inject constructor(
         val VAULT_BIOMETRIC_ENABLED = booleanPreferencesKey("vault_biometric_enabled")
         val VAULT_ENCRYPT_UPLOADS = booleanPreferencesKey("vault_encrypt_uploads")
         val VAULT_AUTO_LOCK_SECONDS = intPreferencesKey("vault_auto_lock_seconds")
+        val VAULT_BLOCK_SCREENSHOTS = booleanPreferencesKey("vault_block_screenshots")
+        val VAULT_MANIFEST_MESSAGE_ID = longPreferencesKey("vault_manifest_message_id")
+        val VAULT_MANIFEST_REVISION = intPreferencesKey("vault_manifest_revision")
         val DRIVE_GRID_VIEW = booleanPreferencesKey("drive_grid_view")
         val MAX_CONCURRENT_TRANSFERS = intPreferencesKey("max_concurrent_transfers")
         val DUPLICATE_SCAN_WIFI_ONLY = booleanPreferencesKey("duplicate_scan_wifi_only")
         val DUPLICATE_SCAN_PAUSED = booleanPreferencesKey("duplicate_scan_paused")
         val DUPLICATE_SCAN_LAST_COMPLETED_AT = longPreferencesKey("duplicate_scan_last_completed_at")
+        val PENDING_CLOUD_INDEX_PUBLISH = booleanPreferencesKey("pending_cloud_index_publish")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -95,6 +107,8 @@ class AppSettingsRepository @Inject constructor(
             wifiOnlyBackup = prefs[Keys.WIFI_ONLY_BACKUP] ?: true,
             backupFolderUris = prefs[Keys.BACKUP_FOLDER_URIS] ?: emptySet(),
             selectedMediaBucketIds = prefs[Keys.SELECTED_MEDIA_BUCKET_IDS] ?: emptySet(),
+            enabledPresetBackupFolders = prefs[Keys.ENABLED_PRESET_BACKUP_FOLDERS] ?: emptySet(),
+            presetBackupMigrated = prefs[Keys.PRESET_BACKUP_MIGRATED] ?: false,
             lastBackupTimestamp = prefs[Keys.LAST_BACKUP_TIMESTAMP] ?: 0L,
             backupExcludePatterns = prefs[Keys.BACKUP_EXCLUDE_PATTERNS] ?: "",
             themePreference = ThemePreference.fromStoredValue(prefs[Keys.THEME_PREFERENCE]),
@@ -107,11 +121,15 @@ class AppSettingsRepository @Inject constructor(
             vaultBiometricEnabled = prefs[Keys.VAULT_BIOMETRIC_ENABLED] ?: true,
             vaultEncryptUploads = prefs[Keys.VAULT_ENCRYPT_UPLOADS] ?: true,
             vaultAutoLockSeconds = prefs[Keys.VAULT_AUTO_LOCK_SECONDS] ?: 60,
+            vaultBlockScreenshots = prefs[Keys.VAULT_BLOCK_SCREENSHOTS] ?: true,
+            vaultManifestMessageId = prefs[Keys.VAULT_MANIFEST_MESSAGE_ID] ?: 0L,
+            vaultManifestRevision = prefs[Keys.VAULT_MANIFEST_REVISION] ?: 0,
             driveGridView = prefs[Keys.DRIVE_GRID_VIEW] ?: false,
             maxConcurrentTransfers = (prefs[Keys.MAX_CONCURRENT_TRANSFERS] ?: 3).coerceIn(1, 5),
             duplicateScanWifiOnly = prefs[Keys.DUPLICATE_SCAN_WIFI_ONLY] ?: true,
             duplicateScanPaused = prefs[Keys.DUPLICATE_SCAN_PAUSED] ?: false,
-            duplicateScanLastCompletedAt = prefs[Keys.DUPLICATE_SCAN_LAST_COMPLETED_AT] ?: 0L
+            duplicateScanLastCompletedAt = prefs[Keys.DUPLICATE_SCAN_LAST_COMPLETED_AT] ?: 0L,
+            pendingCloudIndexPublish = prefs[Keys.PENDING_CLOUD_INDEX_PUBLISH] ?: false
         )
     }
 
@@ -179,6 +197,29 @@ class AppSettingsRepository @Inject constructor(
         context.dataStore.edit { prefs ->
             val current = prefs[Keys.SELECTED_MEDIA_BUCKET_IDS] ?: emptySet()
             prefs[Keys.SELECTED_MEDIA_BUCKET_IDS] = if (selected) current + bucketId else current - bucketId
+        }
+    }
+
+    suspend fun setPresetBackupFolderEnabled(presetKey: String, enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.ENABLED_PRESET_BACKUP_FOLDERS] ?: emptySet()
+            prefs[Keys.ENABLED_PRESET_BACKUP_FOLDERS] = if (enabled) current + presetKey else current - presetKey
+            prefs[Keys.PRESET_BACKUP_MIGRATED] = true
+        }
+    }
+
+    suspend fun setEnabledPresetBackupFolders(keys: Set<String>, markMigrated: Boolean = true) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ENABLED_PRESET_BACKUP_FOLDERS] = keys
+            if (markMigrated) {
+                prefs[Keys.PRESET_BACKUP_MIGRATED] = true
+            }
+        }
+    }
+
+    suspend fun markPresetBackupMigrated() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PRESET_BACKUP_MIGRATED] = true
         }
     }
 
@@ -259,6 +300,17 @@ class AppSettingsRepository @Inject constructor(
         context.dataStore.edit { it[Keys.VAULT_AUTO_LOCK_SECONDS] = seconds.coerceIn(0, 600) }
     }
 
+    suspend fun setVaultBlockScreenshots(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VAULT_BLOCK_SCREENSHOTS] = enabled }
+    }
+
+    suspend fun setVaultManifestMeta(messageId: Long, revision: Int) {
+        context.dataStore.edit {
+            it[Keys.VAULT_MANIFEST_MESSAGE_ID] = messageId
+            it[Keys.VAULT_MANIFEST_REVISION] = revision
+        }
+    }
+
     suspend fun setDriveGridView(grid: Boolean) {
         context.dataStore.edit { it[Keys.DRIVE_GRID_VIEW] = grid }
     }
@@ -277,6 +329,10 @@ class AppSettingsRepository @Inject constructor(
 
     suspend fun setDuplicateScanLastCompletedAt(timestamp: Long) {
         context.dataStore.edit { it[Keys.DUPLICATE_SCAN_LAST_COMPLETED_AT] = timestamp }
+    }
+
+    suspend fun setPendingCloudIndexPublish(pending: Boolean) {
+        context.dataStore.edit { it[Keys.PENDING_CLOUD_INDEX_PUBLISH] = pending }
     }
 
     suspend fun clearAll() {

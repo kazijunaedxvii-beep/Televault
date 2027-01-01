@@ -18,6 +18,7 @@ import com.example.core.network.AndroidNetworkConnectivityMonitor
 import com.example.core.network.NetworkConnectivityMonitor
 import com.example.core.prefs.AppSettingsRepository
 import com.example.core.security.KeystoreCryptoManager
+import com.example.core.security.VaultCryptoManager
 import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.HashUtils
 import com.example.core.util.MediaIdentityUtils
@@ -42,9 +43,12 @@ import com.example.database.TransferRecordEntity
 import com.example.database.TransferStatus
 import com.example.database.VirtualFolderDao
 import com.example.database.VirtualFolderEntity
+import com.example.gallery.AddToFolderHelper
+import com.example.gallery.AddToFolderResult
 import com.example.gallery.DefaultMediaComparator
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.search.ContentIndexer
+import com.example.ui.theme.FolderColorPalette
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TdLibFileTransferCoordinator
 import com.example.telegram.TdLibGateway
@@ -173,7 +177,8 @@ class StorageRepository @Inject constructor(
     private val contentIndexer: ContentIndexer,
     private val tombstoneStore: DeletedMediaTombstoneStore,
     private val networkMonitor: NetworkConnectivityMonitor = AndroidNetworkConnectivityMonitor(context),
-    private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared
+    private val transferCoordinator: TdLibFileTransferCoordinator = TdLibFileTransferCoordinator.shared,
+    private val vaultCryptoManager: VaultCryptoManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val indexPublishMutex = Mutex()
@@ -4590,10 +4595,25 @@ class StorageRepository @Inject constructor(
     private suspend fun decryptIntoEphemeralTemp(entity: CloudFileEntity, source: File): Result<File> {
         val decryptedTarget = File(vaultDecryptedTempDir, MediaIdentityUtils.buildVaultDecryptedFilename(entity))
         return runCatching {
+            val isTve1 = source.length() >= 4 && source.inputStream().use {
+                val magic = ByteArray(4)
+                it.read(magic) == 4 && magic[0] == 'T'.code.toByte() && magic[1] == 'V'.code.toByte() &&
+                    magic[2] == 'E'.code.toByte() && magic[3] == '1'.code.toByte()
+            }
             val tempOut = File(vaultDecryptedTempDir, "${decryptedTarget.name}.${UUID.randomUUID().toString().take(8)}.part")
-            source.inputStream().use { input ->
+            if (isTve1 && vaultCryptoManager != null) {
                 FileOutputStream(tempOut).use { out ->
-                    cryptoManager.decryptVaultStream(input, out)
+                    vaultCryptoManager.decryptVaultPartFilesToStream(
+                        partFiles = listOf(source),
+                        output = out,
+                        expectedPlaintextSha256 = entity.plaintextSha256
+                    )
+                }
+            } else {
+                source.inputStream().use { input ->
+                    FileOutputStream(tempOut).use { out ->
+                        cryptoManager.decryptVaultStream(input, out)
+                    }
                 }
             }
             if (decryptedTarget.exists()) decryptedTarget.delete()
@@ -4616,6 +4636,13 @@ class StorageRepository @Inject constructor(
         val entity = cloudFileDao.getFileById(internalId)
             ?: return@withContext Result.failure(IllegalArgumentException("File not found"))
         cloudFileDao.updateLastViewedAt(internalId, System.currentTimeMillis())
+
+        if (entity.isClientEncrypted && !entity.vaultLocalEncryptedPath.isNullOrBlank()) {
+            val localEnc = File(entity.vaultLocalEncryptedPath)
+            if (localEnc.exists() && localEnc.length() > 0L) {
+                return@withContext decryptIntoEphemeralTemp(entity, localEnc)
+            }
+        }
 
         val rawDownloaded = downloadFile(internalId, pinOffline = false, priority = 32)
             .getOrElse { return@withContext Result.failure(it) }
@@ -4893,6 +4920,106 @@ class StorageRepository @Inject constructor(
             }
             Result.success(Unit)
         }
+
+    /**
+     * Adds existing cloud-backed files to [folderId] without re-uploading, duplicating,
+     * or deleting originals. Skips items already in [folderId], checks connectivity before
+     * editing Telegram captions, persists each item only after Telegram confirms, and reports
+     * progress for large batches.
+     */
+    suspend fun addCloudItemsToFolder(
+        ids: List<String>,
+        folderId: String,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<AddToFolderResult> = withContext(Dispatchers.IO) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        val folder = virtualFolderDao.getAllFolders().find { it.folderId == folderId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Folder not found"))
+        if (distinctIds.isEmpty()) {
+            return@withContext Result.success(
+                AddToFolderResult(folder = folder, addedCount = 0, skippedAlreadyInFolderCount = 0)
+            )
+        }
+
+        val entityById = HashMap<String, CloudFileEntity>(distinctIds.size)
+        for (chunk in distinctIds.chunked(400)) {
+            for (entity in cloudFileDao.getFilesByIds(chunk)) {
+                entityById[entity.internalId] = entity
+            }
+        }
+
+        var skippedAlready = 0
+        val toMove = ArrayList<CloudFileEntity>()
+        for (id in distinctIds) {
+            val entity = entityById[id] ?: continue
+            if (entity.folderId == folderId) {
+                skippedAlready++
+            } else {
+                toMove.add(entity)
+            }
+        }
+
+        if (toMove.isEmpty()) {
+            return@withContext Result.success(
+                AddToFolderResult(
+                    folder = folder,
+                    addedCount = 0,
+                    skippedAlreadyInFolderCount = skippedAlready
+                )
+            )
+        }
+
+        val needsTelegramSync = toMove.any { it.telegramChannelId != 0L && it.telegramMessageId > 0L }
+        if (needsTelegramSync && !networkMonitor.isOnline(wifiOnly = false)) {
+            return@withContext Result.failure(
+                NetworkOfflineException("No internet connection. Connect and try again.")
+            )
+        }
+
+        val total = toMove.size
+        var addedCount = 0
+        val failedIds = ArrayList<String>()
+        var firstError: String? = null
+        onProgress(0, total)
+
+        for ((index, entity) in toMove.withIndex()) {
+            val updated = entity.copy(folderId = folderId)
+            val isRemote = entity.telegramChannelId != 0L && entity.telegramMessageId > 0L
+            if (isRemote) {
+                val syncRes = syncFileCaptionToTelegram(updated)
+                if (syncRes.isSuccess) {
+                    cloudFileDao.upsert(updated)
+                    addedCount++
+                } else {
+                    failedIds.add(entity.internalId)
+                    if (firstError == null) {
+                        firstError = syncRes.exceptionOrNull()?.message ?: "Telegram sync failed"
+                    }
+                }
+            } else {
+                cloudFileDao.upsert(updated)
+                addedCount++
+            }
+            onProgress(index + 1, total)
+        }
+
+        if (failedIds.isNotEmpty()) {
+            val errMsg = if (failedIds.size == total) {
+                firstError ?: "Couldn't add items to ${folder.name}"
+            } else {
+                "Couldn't update ${failedIds.size} of $total item(s): ${firstError ?: "Telegram sync failed"}"
+            }
+            return@withContext Result.failure(IllegalStateException(errMsg))
+        }
+
+        Result.success(
+            AddToFolderResult(
+                folder = folder,
+                addedCount = addedCount,
+                skippedAlreadyInFolderCount = skippedAlready
+            )
+        )
+    }
 
     suspend fun assignFilesToAlbum(ids: List<String>, albumId: String?): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -5364,6 +5491,56 @@ class StorageRepository @Inject constructor(
         Result.success(folder)
     }
 
+    /**
+     * Strict folder creation used by Gallery "Add to folder": blocks empty and
+     * case-insensitive duplicate names, checks connectivity before publishing to Telegram,
+     * and rolls back local insertion if the Telegram index message cannot be updated.
+     */
+    suspend fun createFolderStrict(
+        name: String,
+        parentFolderId: String? = null,
+        colorHex: String = "#C9CCD6",
+        publishToCloud: Boolean = true
+    ): Result<VirtualFolderEntity> = withContext(Dispatchers.IO) {
+        val existingFolders = virtualFolderDao.getAllFolders()
+        val validationError = AddToFolderHelper.validateNewFolderName(
+            rawName = name,
+            existingFolders = existingFolders,
+            parentFolderId = parentFolderId
+        )
+        if (validationError != null) {
+            return@withContext Result.failure(IllegalArgumentException(validationError))
+        }
+        if (publishToCloud) {
+            val channelId = settingsRepository.getSnapshot().selectedChannelId
+            if (channelId != null && !networkMonitor.isOnline(wifiOnly = false)) {
+                return@withContext Result.failure(
+                    NetworkOfflineException("No internet connection. Connect and try again.")
+                )
+            }
+        }
+        val trimmed = name.trim()
+        val folder = VirtualFolderEntity(
+            folderId = UUID.randomUUID().toString(),
+            name = trimmed,
+            parentFolderId = parentFolderId,
+            createdAt = System.currentTimeMillis(),
+            colorHex = colorHex
+        )
+        virtualFolderDao.upsert(folder)
+        if (publishToCloud && settingsRepository.getSnapshot().selectedChannelId != null) {
+            val publishRes = publishCloudIndexToTelegramResult()
+            if (publishRes.isFailure) {
+                virtualFolderDao.deleteFolder(folder.folderId)
+                return@withContext Result.failure(
+                    publishRes.exceptionOrNull()
+                        ?: IllegalStateException("Couldn't sync folder to Telegram")
+                )
+            }
+        }
+        Result.success(folder)
+    }
+
     suspend fun renameFolder(
         folderId: String,
         newName: String
@@ -5381,6 +5558,20 @@ class StorageRepository @Inject constructor(
         val updated = folder.copy(name = trimmed)
         virtualFolderDao.upsert(updated)
         publishCloudIndexToTelegram()
+        Result.success(updated)
+    }
+
+    suspend fun updateFolderColor(
+        folderId: String,
+        colorId: String?
+    ): Result<VirtualFolderEntity> = withContext(Dispatchers.IO) {
+        val folder = virtualFolderDao.getAllFolders().find { it.folderId == folderId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Folder not found"))
+        val normalizedColorId = FolderColorPalette.normalizeId(colorId)
+        val updated = folder.copy(colorId = normalizedColorId)
+        virtualFolderDao.upsert(updated)
+        settingsRepository.setPendingCloudIndexPublish(true)
+        publishCloudIndexToTelegramResult()
         Result.success(updated)
     }
 
@@ -6187,8 +6378,24 @@ class StorageRepository @Inject constructor(
         )
     }
 
-    suspend fun publishCloudIndexToTelegram() = indexPublishMutex.withLock {
-        val channelId = settingsRepository.getSnapshot().selectedChannelId ?: return@withLock
+    suspend fun publishCloudIndexToTelegram() {
+        publishCloudIndexToTelegramResult()
+    }
+
+    suspend fun flushPendingCloudIndexIfNeeded(): Result<Unit> {
+        if (!settingsRepository.getSnapshot().pendingCloudIndexPublish) {
+            return Result.success(Unit)
+        }
+        return publishCloudIndexToTelegramResult()
+    }
+
+    private suspend fun publishCloudIndexToTelegramResult(): Result<Unit> = indexPublishMutex.withLock {
+        val channelId = settingsRepository.getSnapshot().selectedChannelId
+            ?: return@withLock Result.success(Unit)
+        if (!networkMonitor.isOnline(wifiOnly = false)) {
+            settingsRepository.setPendingCloudIndexPublish(true)
+            return@withLock Result.failure(NetworkOfflineException("Offline — index changes queued to sync"))
+        }
         val folders = virtualFolderDao.getAllFolders()
         val albums = photoAlbumDao.getAllAlbums()
         val indexText = CloudMetadataCodec.encodeIndexMessage(folders, albums)
@@ -6198,32 +6405,51 @@ class StorageRepository @Inject constructor(
 
         if (existingIndexMsgId != null) {
             val editRes = tdLibGateway.editTextMessage(channelId, existingIndexMsgId, indexText)
-            if (editRes.isSuccess) return@withLock
+            if (editRes.isSuccess) {
+                settingsRepository.setPendingCloudIndexPublish(false)
+                return@withLock Result.success(Unit)
+            }
         }
 
-        val sent = tdLibGateway.uploadTextMessage(channelId, indexText).getOrNull() ?: return@withLock
+        val sentRes = tdLibGateway.uploadTextMessage(channelId, indexText)
+        val sent = sentRes.getOrElse { err ->
+            settingsRepository.setPendingCloudIndexPublish(true)
+            return@withLock Result.failure(err)
+        }
         if (folders.isNotEmpty()) {
             virtualFolderDao.upsertAll(folders.map { it.copy(telegramIndexMessageId = sent.messageId) })
         }
         if (albums.isNotEmpty()) {
             photoAlbumDao.upsertAll(albums.map { it.copy(telegramIndexMessageId = sent.messageId) })
         }
+        settingsRepository.setPendingCloudIndexPublish(false)
+        Result.success(Unit)
     }
 
     suspend fun ingestRemoteChannelMessage(record: TelegramMessageRecord) {
         val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(record.caption)
         if (indexSnapshot != null) {
+            val hasPendingLocal = settingsRepository.getSnapshot().pendingCloudIndexPublish
+            val existingById = if (hasPendingLocal) {
+                virtualFolderDao.getAllFolders().associateBy { it.folderId }
+            } else emptyMap()
             val folders = indexSnapshot.folders
                 .filterNot { CloudHiddenFilter.isHiddenDotEntry(it.name) }
                 .map {
-                    VirtualFolderEntity(
-                        folderId = it.folderId,
-                        name = it.name,
-                        parentFolderId = it.parentFolderId,
-                        createdAt = it.createdAt,
-                        colorHex = it.colorHex,
-                        telegramIndexMessageId = record.messageId
-                    )
+                    val localExisting = existingById[it.folderId]
+                    if (hasPendingLocal && localExisting != null) {
+                        localExisting.copy(telegramIndexMessageId = record.messageId)
+                    } else {
+                        VirtualFolderEntity(
+                            folderId = it.folderId,
+                            name = it.name,
+                            parentFolderId = it.parentFolderId,
+                            createdAt = it.createdAt,
+                            colorHex = it.colorHex,
+                            telegramIndexMessageId = record.messageId,
+                            colorId = FolderColorPalette.normalizeId(it.colorId)
+                        )
+                    }
                 }
             val albums = indexSnapshot.albums.map {
                 PhotoAlbumEntity(

@@ -6,6 +6,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -58,6 +59,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -69,14 +73,15 @@ import androidx.navigation.toRoute
 import com.example.core.display.DisplayRefreshRateOptimizer
 import com.example.core.util.HashUtils
 import com.example.database.CloudFileEntity
+import com.example.gallery.AddToFolderHelper
 import com.example.gallery.AlbumDetailRoute
 import com.example.gallery.AlbumDetailScreen
 import com.example.gallery.AlbumsRoute
 import com.example.gallery.AlbumsScreen
 import com.example.gallery.AnalyticsRoute
 import com.example.gallery.AnalyticsScreen
+import com.example.gallery.AutoBackupScreen
 import com.example.gallery.BackupDashboardRoute
-import com.example.gallery.BackupDashboardScreen
 import com.example.gallery.ChannelSetupScreen
 import com.example.gallery.CloudCategoryFilesScreen
 import com.example.gallery.CloudCategoryRoute
@@ -387,7 +392,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 context = appContext,
                                 internalId = candidate.internalId,
                                 title = candidate.originalFilename,
-                                mimeType = candidate.mimeType
+                                mimeType = candidate.mimeType,
+                                isVault = (scope == ViewerScope.VAULT || candidate.isVaultLocked)
                             )
                             return
                         }
@@ -650,6 +656,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     newGalleryItemKeys = newGalleryItemKeys,
                                     onRetryGallerySync = viewModel::retryGallerySync,
                                     onNotifyUser = viewModel::emitGalleryMessage,
+                                    onAddItemsToFolder = viewModel::addGalleryItemsToFolder,
+                                    onCreateFolderAndAddItems = viewModel::createFolderAndAddGalleryItems,
                                     settings = settings,
                                     vaultFilesCount = vaultFiles.size,
                                     isVaultUnlocked = isVaultUnlocked,
@@ -697,6 +705,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val unifiedGalleryTimeline by viewModel.unifiedGalleryTimeline.collectAsStateWithLifecycle()
                                 val galleryBackupOverlays by viewModel.galleryBackupOverlays.collectAsStateWithLifecycle()
                                 val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
+                                val photosFolderCounts = remember(folders, allFiles) {
+                                    AddToFolderHelper.computeFolderItemCounts(folders, allFiles)
+                                }
 
                                 PhotosScreen(
                                     photos = images,
@@ -790,6 +801,9 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onRollbackHiddenCloudFiles = viewModel::rollbackHiddenCloudFiles,
                                     onReportBrokenDeviceUri = viewModel::reportBrokenDeviceMediaUri,
                                     onNotifyUser = viewModel::emitGalleryMessage,
+                                    folderItemCounts = photosFolderCounts,
+                                    onAddItemsToFolder = viewModel::addGalleryItemsToFolder,
+                                    onCreateFolderAndAddItems = viewModel::createFolderAndAddGalleryItems,
                                     onBack = { navController.popBackStack() }
                                 )
                             }
@@ -905,6 +919,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onCancelUpload = viewModel::cancelUpload,
                                     onCreateFolder = viewModel::createFolder,
                                     onRenameFolder = viewModel::renameFolder,
+                                    onChangeFolderColor = viewModel::setFolderColor,
                                     onDeleteFolder = viewModel::deleteFolder,
                                     onMoveFolders = viewModel::moveFoldersToFolder,
                                     onDeleteFolders = viewModel::deleteFolders,
@@ -975,40 +990,20 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             }
 
                             composable<BackupDashboardRoute> {
-                                val backupFolders by viewModel.backupFolders.collectAsStateWithLifecycle()
-                                val revokedFolderUris by viewModel.revokedFolderUris.collectAsStateWithLifecycle()
-                                val trackedBackupFiles by viewModel.trackedBackupFiles.collectAsStateWithLifecycle()
-                                val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
-                                val backupHistory by viewModel.backupHistory.collectAsStateWithLifecycle()
-                                val backupScanProgress by viewModel.backupScanProgress.collectAsStateWithLifecycle()
-                                val restoreProgress by viewModel.restoreProgress.collectAsStateWithLifecycle()
+                                val autoBackupFolders by viewModel.autoBackupFolders.collectAsStateWithLifecycle()
 
-                                BackupDashboardScreen(
+                                AutoBackupScreen(
                                     settings = settings,
-                                    backupFolders = backupFolders,
-                                    revokedFolderUris = revokedFolderUris,
-                                    trackedFiles = trackedBackupFiles,
-                                    pendingUploads = pendingUploads,
-                                    backupHistory = backupHistory,
-                                    scanProgress = backupScanProgress,
-                                    restoreProgress = restoreProgress,
+                                    folders = autoBackupFolders,
                                     onBack = {
                                         if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
                                     },
-                                    onSetAutoBackup = viewModel::setAutoBackup,
-                                    onSetAutoVideoBackup = viewModel::setAutoVideoBackup,
                                     onSetWifiOnly = viewModel::setWifiOnlyBackup,
-                                    onPauseBackup = viewModel::pauseBackup,
-                                    onResumeBackup = viewModel::resumeBackup,
-                                    onBackupNow = viewModel::runBackupNow,
-                                    onRetryFailed = viewModel::retryFailedBackups,
+                                    onTogglePresetFolder = viewModel::togglePresetBackupFolder,
+                                    onToggleCustomFolder = viewModel::toggleCustomBackupFolder,
                                     onAddFolder = viewModel::addBackupFolder,
-                                    onChangeFolder = viewModel::replaceBackupFolder,
-                                    onRemoveFolder = viewModel::removeBackupFolder,
-                                    onUpdateFolderExclusions = viewModel::updateFolderExcludePatterns,
-                                    onUpdateGlobalExclusions = viewModel::updateGlobalExcludePatterns,
-                                    onRestoreFolder = viewModel::restoreFolderToUri,
-                                    onRestoreFile = viewModel::restoreTrackedFileToUri
+                                    onRemoveCustomFolder = viewModel::removeBackupFolder,
+                                    onRefreshFolders = { viewModel.refreshAutoBackupFolders(showLoading = false) }
                                 )
                             }
 
@@ -1113,7 +1108,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                                 context = appContext,
                                                 internalId = targetCloudFile.internalId,
                                                 title = targetCloudFile.originalFilename,
-                                                mimeType = targetCloudFile.mimeType
+                                                mimeType = targetCloudFile.mimeType,
+                                                isVault = (scopeEnum == ViewerScope.VAULT || targetCloudFile.isVaultLocked)
                                             )
                                             navController.popBackStack()
                                         }
@@ -1540,29 +1536,74 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
 
                             composable<PrivateVaultRoute> {
                                 val vaultFiles by viewModel.vaultFiles.collectAsStateWithLifecycle()
-                                val hasVaultPin by viewModel.hasVaultPin.collectAsStateWithLifecycle()
-                                val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsStateWithLifecycle()
+                                val vaultUiState by viewModel.vaultUiState.collectAsStateWithLifecycle()
+                                val context = LocalContext.current
+                                val biometricStrongAvailable = remember(context) {
+                                    BiometricManager.from(context).canAuthenticate(
+                                        BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                    ) == BiometricManager.BIOMETRIC_SUCCESS
+                                }
+
+                                LaunchedEffect(Unit) {
+                                    viewModel.onEnterPrivateVaultScreen()
+                                }
+
                                 PrivateVaultScreen(
                                     settings = settings,
+                                    uiState = vaultUiState,
                                     vaultFiles = vaultFiles,
-                                    hasVaultPin = hasVaultPin,
-                                    isUnlocked = isVaultUnlocked,
+                                    biometricStrongAvailable = biometricStrongAvailable,
                                     onBack = {
                                         if (!navController.popBackStack()) navigateTopLevel(HomeRoute)
                                     },
-                                    onSetupPin = viewModel::setupOrUpdateVaultPin,
-                                    onVerifyPin = viewModel::unlockVaultWithPin,
-                                    onBiometricUnlocked = viewModel::unlockVaultWithBiometricSuccess,
+                                    onCreatePinOrPassword = viewModel::createNewVaultPinOrPassword,
+                                    onConfirmRecoverySaved = viewModel::confirmVaultRecoveryKeySaved,
+                                    onUnlockWithPin = viewModel::unlockVaultV2WithPin,
+                                    onUnlockWithBiometricSuccess = viewModel::completeBiometricUnlock,
+                                    onCreateBiometricUnlockCipher = viewModel::createBiometricUnlockCipher,
+                                    onUnlockWithRecoveryKey = viewModel::unlockVaultWithRecoveryKey,
+                                    onRestoreCloudVault = viewModel::restoreCloudVault,
+                                    onRetryCloudDiscovery = viewModel::retryCloudVaultCheck,
+                                    onMigrateLegacyVault = viewModel::verifyAndMigrateLegacyVault,
                                     onLockVault = { viewModel.lockVault(silent = false) },
-                                    onSetBiometricEnabled = viewModel::setVaultBiometricEnabled,
-                                    onSetEncryptUploads = viewModel::setVaultEncryptUploads,
+                                    onRequestEnableFingerprint = { activity ->
+                                        val cipher = viewModel.createBiometricEnrollCipher()
+                                        if (cipher != null) {
+                                            val executor = ContextCompat.getMainExecutor(activity)
+                                            val prompt = BiometricPrompt(
+                                                activity,
+                                                executor,
+                                                object : BiometricPrompt.AuthenticationCallback() {
+                                                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                                        val resCipher = result.cryptoObject?.cipher
+                                                        if (resCipher != null) {
+                                                            viewModel.completeBiometricEnroll(resCipher)
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                            val info = BiometricPrompt.PromptInfo.Builder()
+                                                .setTitle("Enroll Fingerprint for Private Vault")
+                                                .setSubtitle("Authenticate to bind hardware Keystore key")
+                                                .setNegativeButtonText("Cancel")
+                                                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                                                .build()
+                                            prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+                                        }
+                                    },
+                                    onDisableFingerprint = { viewModel.setVaultBiometricEnabled(false) },
                                     onSetAutoLockSeconds = viewModel::setVaultAutoLockSeconds,
-                                    onExportRecoveryKey = viewModel::exportVaultRecoveryKey,
-                                    onImportRecoveryKey = viewModel::importVaultRecoveryKey,
-                                    onUploadToVault = { uris -> viewModel.uploadUris(uris, isVaultLocked = true) },
-                                    onRemoveFromVault = { id -> viewModel.moveFilesToVault(listOf(id), false) },
-                                    onMoveToRecycleBin = { id -> viewModel.deleteFiles(listOf(id)) },
-                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.VAULT) }
+                                    onSetBlockScreenshots = viewModel::setVaultBlockScreenshots,
+                                    onSetEncryptUploads = viewModel::setVaultEncryptUploads,
+                                    onChangePinOrPassword = viewModel::changeVaultPinOrPassword,
+                                    onRegenerateRecoveryKey = viewModel::regenerateVaultRecoveryKey,
+                                    onBackupNow = viewModel::backupPendingVaultNow,
+                                    onEncryptUris = viewModel::encryptAndAddVaultUris,
+                                    onOpenViewer = { id -> openMediaViewer(id, ViewerScope.VAULT) },
+                                    onRestoreToPhone = viewModel::restoreVaultFileToPhone,
+                                    onPermanentlyDelete = viewModel::permanentlyDeleteVaultFile,
+                                    onConfirmRemoveOriginals = viewModel::confirmRemoveOriginalsFromPhone,
+                                    onDismissRemoveOriginals = viewModel::dismissRemoveOriginalsPrompt
                                 )
                             }
 
@@ -1836,6 +1877,25 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                         }
                         val backStackEntry by navController.currentBackStackEntryAsState()
                         val currentDestination = backStackEntry?.destination
+                        val isVaultRoute = currentDestination?.hasRoute<PrivateVaultRoute>() == true
+                        val isVaultViewer = currentDestination?.hasRoute<MediaViewerRoute>() == true && runCatching {
+                            backStackEntry?.toRoute<MediaViewerRoute>()?.scope == ViewerScope.VAULT.name
+                        }.getOrDefault(false)
+                        val shouldBlockScreenshots = settings.vaultBlockScreenshots && (isVaultRoute || isVaultViewer)
+                        val hostActivity = LocalContext.current as? FragmentActivity
+                        DisposableEffect(shouldBlockScreenshots, hostActivity) {
+                            if (shouldBlockScreenshots) {
+                                hostActivity?.window?.setFlags(
+                                    WindowManager.LayoutParams.FLAG_SECURE,
+                                    WindowManager.LayoutParams.FLAG_SECURE
+                                )
+                            } else {
+                                hostActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            }
+                            onDispose {
+                                hostActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            }
+                        }
                         val isHiddenMiniPlayerRoute = currentDestination?.let { dest ->
                             dest.hasRoute<MusicPlayerRoute>() ||
                                 dest.hasRoute<PrivateVaultRoute>() ||

@@ -147,6 +147,13 @@ fun PhotosScreen(
     onRollbackHiddenCloudFiles: (List<String>) -> Unit = {},
     onReportBrokenDeviceUri: (String) -> Unit = {},
     onNotifyUser: (String) -> Unit = {},
+    folderItemCounts: Map<String, Int>? = null,
+    onAddItemsToFolder: suspend (cloudIds: List<String>, folderId: String, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder updates unavailable"))
+    },
+    onCreateFolderAndAddItems: suspend (name: String, cloudIds: List<String>, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder creation unavailable"))
+    },
     onBack: (() -> Unit)? = null
 ) {
     val resolvedPhotosGalleryItems = remember(
@@ -197,6 +204,10 @@ fun PhotosScreen(
         onOpenCloudAlbum = onOpenCloudAlbum,
         onCreateCloudAlbum = onCreateCloudAlbum,
         onDeleteCloudAlbum = onDeleteCloudAlbum,
+        folders = folders,
+        folderItemCounts = folderItemCounts,
+        onAddItemsToFolder = onAddItemsToFolder,
+        onCreateFolderAndAddItems = onCreateFolderAndAddItems,
         onUploadSelectedUris = onUploadMedia,
         onShareDeviceItems = onShareDeviceItems,
         onShareUnifiedItems = onShareUnifiedItems,

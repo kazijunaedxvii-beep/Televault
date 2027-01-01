@@ -109,6 +109,46 @@ object GalleryPermissionHelper {
         else -> isPermissionGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
+    fun hasAudioAccess(
+        context: Context,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean = hasAudioAccess(sdkInt) { perm ->
+        runCatching {
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
+    fun hasAudioAccess(
+        sdkInt: Int,
+        isPermissionGranted: (String) -> Boolean
+    ): Boolean = when {
+        sdkInt >= Build.VERSION_CODES.TIRAMISU ->
+            isPermissionGranted(Manifest.permission.READ_MEDIA_AUDIO)
+        else -> isPermissionGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    fun requiredAutoBackupPermissions(sdkInt: Int = Build.VERSION.SDK_INT): Array<String> = when {
+        sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        sdkInt >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO
+        )
+        else -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        )
+    }
+
+    fun hasFullAutoBackupMediaAccess(context: Context): Boolean {
+        return checkPermissionState(context) == GalleryPermissionState.FULL_GRANTED &&
+            hasAudioAccess(context)
+    }
+
     fun openAppSettings(context: Context) {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

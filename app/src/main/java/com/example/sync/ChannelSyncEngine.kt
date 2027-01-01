@@ -17,9 +17,11 @@ import com.example.storage.DeletedMediaTombstoneStore
 import com.example.storage.GalleryScrollGate
 import com.example.storage.MicroThumbnailStore
 import com.example.storage.ThumbnailCacheKeyBuilder
+import com.example.storage.VaultCloudManifestPayload
 import com.example.telegram.ChannelHistoryPage
 import com.example.telegram.TdLibGateway
 import com.example.telegram.TelegramMessageRecord
+import com.example.ui.theme.FolderColorPalette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +71,21 @@ data class SyncProgressState(
         } else {
             0f
         }
+}
+
+sealed interface CloudVaultDiscoveryState {
+    data object Unknown : CloudVaultDiscoveryState
+    data object Checking : CloudVaultDiscoveryState
+    data class Found(
+        val manifest: VaultCloudManifestPayload,
+        val manifestMessageId: Long,
+        val revision: Int,
+        val entryCount: Int,
+        val updatedAt: Long,
+        val isFileBacked: Boolean = false
+    ) : CloudVaultDiscoveryState
+    data object ConfirmedEmpty : CloudVaultDiscoveryState
+    data class Error(val message: String) : CloudVaultDiscoveryState
 }
 
 /**
@@ -241,6 +258,83 @@ class ChannelSyncEngine @Inject constructor(
     private val _syncState = MutableStateFlow(SyncProgressState())
     val syncState: StateFlow<SyncProgressState> = _syncState.asStateFlow()
 
+    private val _cloudVaultDiscovery = MutableStateFlow<CloudVaultDiscoveryState>(CloudVaultDiscoveryState.Unknown)
+    val cloudVaultDiscovery: StateFlow<CloudVaultDiscoveryState> = _cloudVaultDiscovery.asStateFlow()
+
+    suspend fun discoverCloudVault(channelId: Long, forceRefresh: Boolean = false): CloudVaultDiscoveryState = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            val current = _cloudVaultDiscovery.value
+            if (current is CloudVaultDiscoveryState.Found) return@withContext current
+        }
+        _cloudVaultDiscovery.value = CloudVaultDiscoveryState.Checking
+
+        val historyResult = tdLibGateway.getChatHistory(channelId, fromMessageId = 0L, limit = 100)
+        val records = historyResult.getOrElse { err ->
+            val errorState = CloudVaultDiscoveryState.Error(err.message ?: "Failed to check Telegram channel")
+            _cloudVaultDiscovery.value = errorState
+            return@withContext errorState
+        }
+
+        for (rec in records) {
+            val manifestPayload = CloudMetadataCodec.decodeVaultManifestText(rec.caption)
+            if (manifestPayload != null) {
+                val found = CloudVaultDiscoveryState.Found(
+                    manifest = manifestPayload,
+                    manifestMessageId = rec.messageId,
+                    revision = manifestPayload.revision,
+                    entryCount = manifestPayload.entryCount,
+                    updatedAt = manifestPayload.updatedAt,
+                    isFileBacked = false
+                )
+                _cloudVaultDiscovery.value = found
+                return@withContext found
+            }
+            val docHeader = CloudMetadataCodec.decodeVaultManifestFileCaption(rec.caption)
+            if (docHeader != null && rec.fileId != null) {
+                val dlRes = tdLibGateway.downloadFile(rec.fileId)
+                if (dlRes.isSuccess) {
+                    val fileContent = File(dlRes.getOrThrow()).readText(Charsets.UTF_8)
+                    val filePayload = CloudMetadataCodec.decodeVaultManifestJson(fileContent)
+                    if (filePayload != null) {
+                        val found = CloudVaultDiscoveryState.Found(
+                            manifest = filePayload,
+                            manifestMessageId = rec.messageId,
+                            revision = filePayload.revision,
+                            entryCount = filePayload.entryCount,
+                            updatedAt = filePayload.updatedAt,
+                            isFileBacked = true
+                        )
+                        _cloudVaultDiscovery.value = found
+                        return@withContext found
+                    }
+                }
+            }
+        }
+
+        val emptyState = CloudVaultDiscoveryState.ConfirmedEmpty
+        _cloudVaultDiscovery.value = emptyState
+        emptyState
+    }
+
+    fun canSafelyPublishVaultManifest(channelId: Long): Boolean {
+        return when (_cloudVaultDiscovery.value) {
+            is CloudVaultDiscoveryState.Found,
+            CloudVaultDiscoveryState.ConfirmedEmpty -> true
+            else -> false
+        }
+    }
+
+    fun markCloudVaultAdopted(manifest: VaultCloudManifestPayload, messageId: Long, isFileBacked: Boolean) {
+        _cloudVaultDiscovery.value = CloudVaultDiscoveryState.Found(
+            manifest = manifest,
+            manifestMessageId = messageId,
+            revision = manifest.revision,
+            entryCount = manifest.entryCount,
+            updatedAt = manifest.updatedAt,
+            isFileBacked = isFileBacked
+        )
+    }
+
     @Volatile
     var attachedAudioMetadataReader: com.example.audio.AudioMetadataReader? = null
 
@@ -378,16 +472,23 @@ class ChannelSyncEngine @Inject constructor(
                                 val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(msg.caption)
                                 if (indexSnapshot != null) {
                                     if (msg.messageId >= latestIndexSnapshotMsgId) {
+                                        val hasPendingLocal = settingsRepository.getSnapshot().pendingCloudIndexPublish
                                         latestIndexSnapshotMsgId = msg.messageId
                                         latestFolders = indexSnapshot.folders.map {
-                                            VirtualFolderEntity(
-                                                folderId = it.folderId,
-                                                name = it.name,
-                                                parentFolderId = it.parentFolderId,
-                                                createdAt = it.createdAt,
-                                                colorHex = it.colorHex,
-                                                telegramIndexMessageId = msg.messageId
-                                            )
+                                            val localExisting = if (hasPendingLocal) existingFoldersById[it.folderId] else null
+                                            if (localExisting != null) {
+                                                localExisting.copy(telegramIndexMessageId = msg.messageId)
+                                            } else {
+                                                VirtualFolderEntity(
+                                                    folderId = it.folderId,
+                                                    name = it.name,
+                                                    parentFolderId = it.parentFolderId,
+                                                    createdAt = it.createdAt,
+                                                    colorHex = it.colorHex,
+                                                    telegramIndexMessageId = msg.messageId,
+                                                    colorId = FolderColorPalette.normalizeId(it.colorId)
+                                                )
+                                            }
                                         }
                                         latestAlbums = indexSnapshot.albums.map {
                                             PhotoAlbumEntity(
@@ -491,9 +592,19 @@ class ChannelSyncEngine @Inject constructor(
 
                 // Reconcile folders & albums cleanly at end of full reconstruction
                 if (latestIndexSnapshotMsgId > 0L) {
-                    virtualFolderDao.clearAll()
+                    val hasPendingLocal = settingsRepository.getSnapshot().pendingCloudIndexPublish
+                    if (!hasPendingLocal) {
+                        virtualFolderDao.clearAll()
+                        virtualFolderDao.upsertAll(latestFolders)
+                    } else {
+                        val mergedById = LinkedHashMap<String, VirtualFolderEntity>()
+                        latestFolders.forEach { mergedById[it.folderId] = it }
+                        existingFoldersById.values.forEach { mergedById[it.folderId] = it }
+                        if (mergedById.isNotEmpty()) {
+                            virtualFolderDao.upsertAll(mergedById.values.toList())
+                        }
+                    }
                     photoAlbumDao.clearAll()
-                    virtualFolderDao.upsertAll(latestFolders)
                     photoAlbumDao.upsertAll(latestAlbums)
                 } else {
                     val inferredById = mutableMapOf<String, VirtualFolderEntity>()
@@ -730,8 +841,22 @@ class ChannelSyncEngine @Inject constructor(
 
                     val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(msg.caption)
                     if (indexSnapshot != null) {
+                        val hasPendingLocal = settingsRepository.getSnapshot().pendingCloudIndexPublish
                         val changedFolders = indexSnapshot.folders.map {
-                            VirtualFolderEntity(it.folderId, it.name, it.parentFolderId, it.createdAt, it.colorHex, msg.messageId)
+                            val localExisting = if (hasPendingLocal) existingFoldersById[it.folderId] else null
+                            if (localExisting != null) {
+                                localExisting.copy(telegramIndexMessageId = msg.messageId)
+                            } else {
+                                VirtualFolderEntity(
+                                    folderId = it.folderId,
+                                    name = it.name,
+                                    parentFolderId = it.parentFolderId,
+                                    createdAt = it.createdAt,
+                                    colorHex = it.colorHex,
+                                    telegramIndexMessageId = msg.messageId,
+                                    colorId = FolderColorPalette.normalizeId(it.colorId)
+                                )
+                            }
                         }.filter { existingFoldersById[it.folderId] != it }
                         val changedAlbums = indexSnapshot.albums.map {
                             PhotoAlbumEntity(it.albumId, it.name, it.coverFileId, it.createdAt, msg.messageId, it.isHidden)

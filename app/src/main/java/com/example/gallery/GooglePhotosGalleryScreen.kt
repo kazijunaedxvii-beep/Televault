@@ -79,6 +79,7 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Image
@@ -199,6 +200,7 @@ import com.example.database.CloudFileEntity
 import com.example.database.PendingUploadEntity
 import com.example.database.PhotoAlbumEntity
 import com.example.database.SyncStatus
+import com.example.database.VirtualFolderEntity
 import com.example.sync.GallerySyncPhase
 import com.example.sync.SyncProgressState
 import com.example.ui.theme.CoverThumb
@@ -313,6 +315,14 @@ fun GooglePhotosGalleryScreen(
     onOpenCloudAlbum: (String) -> Unit = {},
     onCreateCloudAlbum: (String) -> Unit = {},
     onDeleteCloudAlbum: (String) -> Unit = {},
+    folders: List<VirtualFolderEntity> = emptyList(),
+    folderItemCounts: Map<String, Int>? = null,
+    onAddItemsToFolder: suspend (cloudIds: List<String>, folderId: String, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder updates unavailable"))
+    },
+    onCreateFolderAndAddItems: suspend (name: String, cloudIds: List<String>, onProgress: (Int, Int) -> Unit) -> Result<AddToFolderResult> = { _, _, _ ->
+        Result.failure(IllegalStateException("Folder creation unavailable"))
+    },
     onUploadSelectedUris: (List<Uri>) -> Unit,
     onShareDeviceItems: (List<DeviceMediaItem>) -> Unit,
     onShareUnifiedItems: (List<UnifiedGalleryItem>) -> Unit = { items ->
@@ -375,6 +385,7 @@ fun GooglePhotosGalleryScreen(
     var pendingLegacyRemainingItems by remember { mutableStateOf<List<DeviceMediaItem>>(emptyList()) }
     var pendingLegacyAlreadyDeletedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
+    var showAddToFolderSheet by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchFilter by rememberSaveable { mutableStateOf(GallerySearchFilter.ALL) }
 
@@ -1514,6 +1525,11 @@ fun GooglePhotosGalleryScreen(
                 onUploadButtonCenterCaptured = { pt ->
                     originTracker.record(pt.x, pt.y, firstSelectedUploadThumb)
                 },
+                onAddToFolderSelected = {
+                    if (selectedItems.isNotEmpty()) {
+                        showAddToFolderSheet = true
+                    }
+                },
                 onShareSelected = {
                     if (selectedItems.isNotEmpty()) {
                         onShareUnifiedItems(selectedItems)
@@ -1524,7 +1540,7 @@ fun GooglePhotosGalleryScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
             )
         } else if (!embeddedInHomeShell) {
             GalleryBottomNavigationBar(
@@ -1762,6 +1778,40 @@ fun GooglePhotosGalleryScreen(
                 }
             }
         }
+    }
+
+    if (showAddToFolderSheet && selectionMode) {
+        AddToFolderBottomSheet(
+            selectedItems = selectedItems,
+            folders = folders,
+            allFiles = cloudFiles,
+            precomputedFolderCounts = folderItemCounts,
+            onAddToExistingFolder = onAddItemsToFolder,
+            onCreateFolderAndAdd = onCreateFolderAndAddItems,
+            onBackupUnbackedSelected = {
+                val uris = selectedItems.mapNotNull { item ->
+                    if (!item.isBackedUp) item.deviceItem?.contentUri() else null
+                }
+                if (uris.isNotEmpty()) {
+                    showAddToFolderSheet = false
+                    onUploadSelectedUris(uris)
+                    selectedKeys = emptySet()
+                }
+            },
+            onSuccess = { addResult, unbackedSkipped ->
+                showAddToFolderSheet = false
+                selectedKeys = emptySet()
+                onNotifyUser(
+                    AddToFolderHelper.buildAddedMessage(
+                        folderName = addResult.folder.name,
+                        addedCount = addResult.addedCount,
+                        skippedAlreadyInFolder = addResult.skippedAlreadyInFolderCount,
+                        skippedUnbacked = unbackedSkipped
+                    )
+                )
+            },
+            onDismiss = { showAddToFolderSheet = false }
+        )
     }
     }
 }
@@ -2004,6 +2054,7 @@ private fun GallerySelectionBottomBar(
     onToggleSelectAll: () -> Unit,
     onDownloadSelected: () -> Unit,
     onUploadSelected: () -> Unit,
+    onAddToFolderSelected: () -> Unit,
     onShareSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2015,7 +2066,7 @@ private fun GallerySelectionBottomBar(
     var uploadBtnCenter by remember { mutableStateOf(Offset.Zero) }
     NeuCard(
         cornerRadius = TeleVaultTheme.Radii.Card,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
         modifier = modifier
             .fillMaxWidth()
             .testTag("gallery_selection_bottom_bar")
@@ -2080,7 +2131,7 @@ private fun GallerySelectionBottomBar(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 GalleryBottomActionButton(
@@ -2112,6 +2163,15 @@ private fun GallerySelectionBottomBar(
                         .weight(1f)
                         .onGloballyPositioned { uploadBtnCenter = it.boundsInWindow().center }
                         .testTag("gallery_upload_selected")
+                )
+                GalleryBottomActionButton(
+                    icon = Icons.Outlined.CreateNewFolder,
+                    label = "Add to folder",
+                    tint = colors.accent,
+                    onClick = onAddToFolderSelected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gallery_add_to_folder_selected")
                 )
                 GalleryBottomActionButton(
                     icon = Icons.Outlined.Share,
@@ -2152,7 +2212,7 @@ private fun GalleryBottomActionButton(
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 6.dp)
+            .padding(horizontal = 2.dp, vertical = 6.dp)
     ) {
         Icon(
             imageVector = icon,
@@ -2165,9 +2225,12 @@ private fun GalleryBottomActionButton(
             text = label,
             fontFamily = RobotoBoldFontFamily,
             fontWeight = FontWeight.Bold,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
             color = tint,
-            maxLines = 1,
+            maxLines = 2,
+            softWrap = true,
+            textAlign = TextAlign.Center,
             overflow = TextOverflow.Ellipsis
         )
     }

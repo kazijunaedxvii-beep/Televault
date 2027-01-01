@@ -60,7 +60,10 @@ class BackupWorker @AssistedInject constructor(
         }
 
         val uploadRes = withTransferWakeLocks(applicationContext, "TeleVault:BackupWorker") {
-            val hasAnySources = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
+            val hasPresets = settings.enabledPresetBackupFolders.isNotEmpty()
+            val hasAnySources = settings.backupFolderUris.isNotEmpty() ||
+                settings.selectedMediaBucketIds.isNotEmpty() ||
+                hasPresets
             if ((anyAutoEnabled || forceScan) && hasAnySources) {
                 backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = forceScan)
             }
@@ -71,10 +74,16 @@ class BackupWorker @AssistedInject constructor(
             }
 
             if (anyAutoEnabled && !settings.backupPaused && hasAnySources) {
+                val hasAudioPreset = PresetBackupFolderId.MUSIC.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.RECORDINGS.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.DOCUMENTS.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.DOWNLOAD.key in settings.enabledPresetBackupFolders
                 backupScheduler.scheduleTreeContentTriggers(
                     folderUris = settings.backupFolderUris,
                     wifiOnly = settings.wifiOnlyBackup,
-                    includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
+                    includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty() || hasPresets,
+                    includeAudioMediaStore = hasAudioPreset,
+                    hasPresetSources = hasPresets
                 )
             }
             res

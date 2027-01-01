@@ -52,7 +52,9 @@ object DatabaseModule {
                 CloudDatabase.MIGRATION_12_13,
                 CloudDatabase.MIGRATION_13_14,
                 CloudDatabase.MIGRATION_14_15,
-                CloudDatabase.MIGRATION_15_16
+                CloudDatabase.MIGRATION_15_16,
+                CloudDatabase.MIGRATION_16_17,
+                CloudDatabase.MIGRATION_17_18
             )
             .fallbackToDestructiveMigration()
             .build()

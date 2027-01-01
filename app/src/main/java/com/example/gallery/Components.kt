@@ -113,6 +113,7 @@ import com.example.database.TransferDirection
 import com.example.database.TransferRecordEntity
 import com.example.database.TransferStatus
 import com.example.database.VirtualFolderEntity
+import com.example.ui.theme.FolderColorPalette
 import com.example.sharing.QrCodeEncoder
 import com.example.storage.OverallTransferStats
 import com.example.storage.TransferMetricsFormatter
@@ -1742,9 +1743,13 @@ fun FolderPickerDialog(
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(
-                        Icons.Default.Folder,
+                        imageVector = Icons.Default.Folder,
                         contentDescription = null,
-                        tint = palette.accent
+                        tint = FolderColorPalette.resolveIconColor(
+                            colorId = folder.colorId,
+                            defaultColor = palette.accent,
+                            isDarkTheme = palette.isDark
+                        )
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(folder.name, fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = palette.text)

@@ -88,8 +88,8 @@ class CloudOperationsRepository @Inject constructor(
 
     fun observeVaultFiles(): Flow<List<CloudFileEntity>> =
         settingsRepository.settingsFlow.flatMapLatest { settings ->
-            val id = settings.selectedChannelId
-            if (id == null) flowOf(emptyList()) else cloudFileDao.observeVaultFiles(id)
+            val id = settings.selectedChannelId ?: 0L
+            cloudFileDao.observeVaultFilesForChannelOrLocal(id)
         }
 
     fun observeOfflinePinnedFiles(): Flow<List<CloudFileEntity>> =

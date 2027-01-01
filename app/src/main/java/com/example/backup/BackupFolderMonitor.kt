@@ -50,9 +50,16 @@ class BackupFolderMonitor @Inject constructor(
         registerNetworkCallback()
         scope.launch {
             settingsRepository.settingsFlow.collect { settings ->
+                val hasPresets = settings.enabledPresetBackupFolders.isNotEmpty()
+                val hasAudioPreset = PresetBackupFolderId.MUSIC.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.RECORDINGS.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.DOCUMENTS.key in settings.enabledPresetBackupFolders ||
+                    PresetBackupFolderId.DOWNLOAD.key in settings.enabledPresetBackupFolders
                 syncObservers(
                     folderUris = settings.backupFolderUris,
-                    hasMediaBuckets = settings.selectedMediaBucketIds.isNotEmpty(),
+                    hasMediaBuckets = settings.selectedMediaBucketIds.isNotEmpty() || hasPresets,
+                    hasPresetSources = hasPresets,
+                    hasAudioPreset = hasAudioPreset,
                     enabled = (settings.autoBackupEnabled || settings.autoVideoBackupEnabled) && !settings.backupPaused,
                     wifiOnly = settings.wifiOnlyBackup
                 )
@@ -80,7 +87,10 @@ class BackupFolderMonitor @Inject constructor(
         val snap = settingsRepository.getSnapshot()
         val anyAutoEnabled = snap.autoBackupEnabled || snap.autoVideoBackupEnabled
         if (snap.selectedChannelId == null || !anyAutoEnabled || snap.backupPaused) return
-        if (snap.backupFolderUris.isEmpty() && snap.selectedMediaBucketIds.isEmpty()) return
+        if (snap.backupFolderUris.isEmpty() &&
+            snap.selectedMediaBucketIds.isEmpty() &&
+            snap.enabledPresetBackupFolders.isEmpty()
+        ) return
 
         val enqueued = backupEngine.scanAndEnqueueAllFolders(forceScanEvenIfDisabled = false)
         if (isNetworkEligible(snap.wifiOnlyBackup)) {
@@ -108,6 +118,8 @@ class BackupFolderMonitor @Inject constructor(
     private fun syncObservers(
         folderUris: Set<String>,
         hasMediaBuckets: Boolean,
+        hasPresetSources: Boolean,
+        hasAudioPreset: Boolean,
         enabled: Boolean,
         wifiOnly: Boolean
     ) {
@@ -119,9 +131,9 @@ class BackupFolderMonitor @Inject constructor(
             }
         }
 
-        if (!enabled || (folderUris.isEmpty() && !hasMediaBuckets)) {
+        if (!enabled || (folderUris.isEmpty() && !hasMediaBuckets && !hasPresetSources)) {
             if (mediaObserversRegistered) {
-                listOf(KEY_MEDIA_IMAGES, KEY_MEDIA_VIDEO, KEY_MEDIA_FILES).forEach { key ->
+                listOf(KEY_MEDIA_IMAGES, KEY_MEDIA_VIDEO, KEY_MEDIA_AUDIO, KEY_MEDIA_FILES).forEach { key ->
                     registeredObservers.remove(key)?.let { obs ->
                         runCatching { resolver.unregisterContentObserver(obs) }
                     }
@@ -154,11 +166,12 @@ class BackupFolderMonitor @Inject constructor(
             }
         }
 
-        // Register zero-permission MediaStore ContentObservers so Camera / Downloads wake scan fast
+        // Register zero-permission MediaStore ContentObservers so Camera / Downloads / Recordings wake scan fast
         if (!mediaObserversRegistered) {
             listOf(
                 KEY_MEDIA_IMAGES to MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 KEY_MEDIA_VIDEO to MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                KEY_MEDIA_AUDIO to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 KEY_MEDIA_FILES to MediaStore.Files.getContentUri("external")
             ).forEach { (key, uri) ->
                 runCatching {
@@ -172,7 +185,9 @@ class BackupFolderMonitor @Inject constructor(
         backupScheduler.scheduleTreeContentTriggers(
             folderUris = folderUris,
             wifiOnly = wifiOnly,
-            includeMediaStore = hasMediaBuckets
+            includeMediaStore = hasMediaBuckets,
+            includeAudioMediaStore = hasAudioPreset,
+            hasPresetSources = hasPresetSources
         )
     }
 
@@ -191,7 +206,10 @@ class BackupFolderMonitor @Inject constructor(
                     ) {
                         if (storageRepository.hasActionableUploads()) {
                             storageRepository.processPendingUploads()
-                        } else if (snap.backupFolderUris.isNotEmpty() || snap.selectedMediaBucketIds.isNotEmpty()) {
+                        } else if (snap.backupFolderUris.isNotEmpty() ||
+                            snap.selectedMediaBucketIds.isNotEmpty() ||
+                            snap.enabledPresetBackupFolders.isNotEmpty()
+                        ) {
                             reconcileAndUploadIfEligible()
                         }
                     }
@@ -224,6 +242,7 @@ class BackupFolderMonitor @Inject constructor(
     companion object {
         private const val KEY_MEDIA_IMAGES = "__media_images_observer__"
         private const val KEY_MEDIA_VIDEO = "__media_video_observer__"
+        private const val KEY_MEDIA_AUDIO = "__media_audio_observer__"
         private const val KEY_MEDIA_FILES = "__media_files_observer__"
     }
 }

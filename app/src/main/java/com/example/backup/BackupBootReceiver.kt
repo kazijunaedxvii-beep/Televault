@@ -48,13 +48,22 @@ class BackupBootReceiver : BroadcastReceiver() {
                 val scheduler = entryPoint.backupScheduler()
                 val storageRepository = entryPoint.storageRepository()
                 val anyAuto = (settings.autoBackupEnabled || settings.autoVideoBackupEnabled) && !settings.backupPaused
-                val hasFolders = settings.backupFolderUris.isNotEmpty() || settings.selectedMediaBucketIds.isNotEmpty()
+                val hasPresets = settings.enabledPresetBackupFolders.isNotEmpty()
+                val hasFolders = settings.backupFolderUris.isNotEmpty() ||
+                    settings.selectedMediaBucketIds.isNotEmpty() ||
+                    hasPresets
                 if (anyAuto && hasFolders && settings.selectedChannelId != null) {
+                    val hasAudioPreset = PresetBackupFolderId.MUSIC.key in settings.enabledPresetBackupFolders ||
+                        PresetBackupFolderId.RECORDINGS.key in settings.enabledPresetBackupFolders ||
+                        PresetBackupFolderId.DOCUMENTS.key in settings.enabledPresetBackupFolders ||
+                        PresetBackupFolderId.DOWNLOAD.key in settings.enabledPresetBackupFolders
                     scheduler.schedulePeriodicBackup(enabled = true, wifiOnly = settings.wifiOnlyBackup)
                     scheduler.scheduleTreeContentTriggers(
                         folderUris = settings.backupFolderUris,
                         wifiOnly = settings.wifiOnlyBackup,
-                        includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty()
+                        includeMediaStore = settings.selectedMediaBucketIds.isNotEmpty() || hasPresets,
+                        includeAudioMediaStore = hasAudioPreset,
+                        hasPresetSources = hasPresets
                     )
                     scheduler.triggerBackupScanNow(wifiOnly = settings.wifiOnlyBackup, forceScan = false)
                 } else if (!settings.backupPaused && settings.selectedChannelId != null && storageRepository.hasActionableUploads()) {

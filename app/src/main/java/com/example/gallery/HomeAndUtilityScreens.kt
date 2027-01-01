@@ -125,6 +125,7 @@ import com.example.search.SearchFilterQuery
 import com.example.search.SmartSearchEngine
 import com.example.storage.StorageAnalyticsSummary
 import com.example.storage.TransferMetricsFormatter
+import com.example.ui.theme.FolderColorPalette
 import com.example.ui.theme.LocalVaultColors
 import com.example.ui.theme.NeuCard
 import com.example.ui.theme.NeuChip
@@ -238,6 +239,14 @@ fun SmartSearchScreen(
         asyncLargeResults = computed
     }
     val results = syncSmallResults ?: asyncLargeResults
+    val matchingFolders = remember(folders, queryText, selectedFolderId) {
+        val q = queryText.trim()
+        if (q.isNotEmpty() && selectedFolderId == null) {
+            folders.filter { it.name.contains(q, ignoreCase = true) }
+        } else {
+            emptyList()
+        }
+    }
     val visibleMetadataResults = results
     val selectionSummary = remember(results, selectedIds) {
         MultiSelectLogic.computeSummary(
@@ -302,8 +311,9 @@ fun SmartSearchScreen(
                         color = palette.text,
                         modifier = Modifier.weight(1f)
                     )
+                    val totalMatchCount = visibleMetadataResults.size + matchingFolders.size
                     Text(
-                        text = "${visibleMetadataResults.size} found",
+                        text = "$totalMatchCount found",
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -376,13 +386,19 @@ fun SmartSearchScreen(
                     NeuChip(
                         label = f.name,
                         selected = selected,
+                        leadingIcon = FolderColorPalette.resolveFolderIcon(f.colorId),
+                        leadingIconTint = FolderColorPalette.resolveIconColor(
+                            colorId = f.colorId,
+                            defaultColor = palette.accent,
+                            isDarkTheme = palette.isDark
+                        ),
                         onClick = { selectedFolderId = if (selected) null else f.folderId }
                     )
                 }
             }
         }
 
-        if (visibleMetadataResults.isEmpty()) {
+        if (visibleMetadataResults.isEmpty() && matchingFolders.isEmpty()) {
             EmptyCloudState(
                 title = "No Results",
                 subtitle = "Try another filename, folder, file type, or clear active filters.",
@@ -410,12 +426,65 @@ fun SmartSearchScreen(
                         isSelectionModeProvider = { selectionMode },
                         onSelectionChanged = { selectedIds = it },
                         onDragSelectActiveChanged = { searchDragActive[0] = it },
+                        isSelectableKey = { !it.startsWith("search_folder_") },
                         resetKey = "${queryText}_${category.name}_${selectedFolderId.orEmpty()}_${datePreset.name}",
                         bottomInsetDp = 32.dp + navBottomPadding,
                         checkboxCorner = DragSelectCheckboxCorner.CENTER_START,
                         checkboxHitZoneDp = 56.dp
                     )
             ) {
+                items(
+                    items = matchingFolders,
+                    key = { "search_folder_${it.folderId}" },
+                    contentType = { "search_folder" }
+                ) { folder ->
+                    NeuCard(
+                        cornerRadius = TeleVaultTheme.Radii.Card,
+                        contentPadding = PaddingValues(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(TeleVaultTheme.Radii.Card))
+                            .clickable { selectedFolderId = folder.folderId }
+                            .testTag("smart_search_folder_${folder.folderId}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            NeuIconWell(size = 48.dp, cornerRadius = TeleVaultTheme.Radii.IconWell) {
+                                Icon(
+                                    imageVector = FolderColorPalette.resolveFolderIcon(folder.colorId),
+                                    contentDescription = null,
+                                    tint = FolderColorPalette.resolveIconColor(
+                                        colorId = folder.colorId,
+                                        defaultColor = palette.accent,
+                                        isDarkTheme = palette.isDark
+                                    ),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = folder.name,
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Folder",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.sp,
+                                    color = palette.mutedText
+                                )
+                            }
+                        }
+                    }
+                }
                 itemsIndexed(
                     items = visibleMetadataResults,
                     key = { _, it -> it.internalId },

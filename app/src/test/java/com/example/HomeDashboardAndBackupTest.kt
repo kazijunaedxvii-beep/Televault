@@ -1,8 +1,11 @@
 package com.example
 
+import com.example.backup.AutoBackupFolderItem
 import com.example.backup.BackupEngine
 import com.example.backup.FreeSpaceCalculator
 import com.example.backup.FreeSpaceCandidate
+import com.example.backup.PresetBackupFolderId
+import com.example.backup.PresetBackupFolderMatcher
 import com.example.database.BackupFileStatus
 import com.example.database.BackupTrackedFileEntity
 import com.example.database.CloudFileEntity
@@ -195,5 +198,102 @@ class HomeDashboardAndBackupTest {
         assertEquals(1, summary.safCount)
         assertTrue(summary.candidates.any { it is FreeSpaceCandidate.MediaStoreItem && it.uniqueKey == "k1" })
         assertTrue(summary.candidates.any { it is FreeSpaceCandidate.SafDocument && it.displayName == "Tax.pdf" })
+    }
+
+    @Test
+    fun presetFolderMatcher_handlesOemAndAndroidVersionPaths() {
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.CAMERA,
+                "/storage/emulated/0/DCIM/Camera/Subfolder/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.CAMERA,
+                "DCIM/100MEDIA/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.SCREENSHOTS,
+                "DCIM/Screenshots/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.SCREENSHOTS,
+                "Pictures/Screenshots/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.WHATSAPP_IMAGES,
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/Sent/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.WHATSAPP_IMAGES,
+                "WhatsApp/Media/WhatsApp Images/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.RECORDINGS,
+                "Music/Recordings/Voice/"
+            )
+        )
+        assertFalse(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.MUSIC,
+                "Music/Recordings/Voice/"
+            )
+        )
+        assertTrue(
+            PresetBackupFolderMatcher.matchesRelativePath(
+                PresetBackupFolderId.MUSIC,
+                "Music/Albums/"
+            )
+        )
+    }
+
+    @Test
+    fun presetFolderMatcher_mapsSafDocIdsAndLegacyBuckets() {
+        assertEquals(
+            PresetBackupFolderId.DOCUMENTS,
+            PresetBackupFolderMatcher.matchSafDocIdToPreset("primary:Documents")
+        )
+        assertEquals(
+            PresetBackupFolderId.CAMERA,
+            PresetBackupFolderMatcher.matchSafDocIdToPreset("primary:DCIM/Camera")
+        )
+        assertNull(
+            PresetBackupFolderMatcher.matchSafDocIdToPreset("primary:Documents/Taxes")
+        )
+        assertEquals(
+            PresetBackupFolderId.WHATSAPP_IMAGES,
+            PresetBackupFolderMatcher.matchLegacyBucketNameToPreset("WhatsApp Images")
+        )
+    }
+
+    @Test
+    fun autoBackupFolderItem_formatsCountLabelsCorrectly() {
+        val emptyItem = AutoBackupFolderItem(
+            id = "preset://pictures",
+            displayName = "Pictures",
+            fileCount = 0,
+            isEnabled = false,
+            isPreset = true,
+            presetId = PresetBackupFolderId.PICTURES
+        )
+        val singleItem = emptyItem.copy(fileCount = 1)
+        val multiItem = emptyItem.copy(fileCount = 120)
+        val revokedItem = emptyItem.copy(isPermissionRevoked = true)
+
+        assertEquals("Empty", emptyItem.countLabel)
+        assertEquals("1 file", singleItem.countLabel)
+        assertEquals("120 files", multiItem.countLabel)
+        assertEquals("Permission needed", revokedItem.countLabel)
     }
 }
