@@ -125,7 +125,7 @@ class PlayerActivity : ComponentActivity() {
                 val req = currentRequestState.value
                 val isVault = req?.isVault == true || (req?.cloudInternalId?.let { id ->
                     withContext(Dispatchers.IO) {
-                        storageRepository.getCloudFile(id)?.isVaultLocked == true
+                        storageRepository.observeFileById(id).firstOrNull()?.isVaultLocked == true
                     }
                 } == true)
                 if (appSettings.vaultBlockScreenshots && isVault) {

@@ -609,7 +609,7 @@ private fun AutoBackupScreenPreview() {
         AutoBackupFolderItem("preset://whatsapp_images", "WhatsApp Images", 300, isEnabled = false, isPreset = true, presetId = PresetBackupFolderId.WHATSAPP_IMAGES),
         AutoBackupFolderItem("preset://recordings", "Recordings", 0, isEnabled = false, isPreset = true, presetId = PresetBackupFolderId.RECORDINGS)
     )
-    TeleVaultTheme(themePreference = com.example.ui.theme.ThemePreference.DARK_NEUMORPHIC) {
+    TeleVaultTheme(themePreference = com.example.ui.theme.ThemePreference.MIDNIGHT_DIM) {
         AutoBackupScreen(
             settings = AppSettings(wifiOnlyBackup = true),
             folders = sampleFolders,

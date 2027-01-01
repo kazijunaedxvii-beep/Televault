@@ -12,6 +12,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.example.core.util.CloudHiddenFilter
 import com.example.database.BackupFolderConfigEntity
 import com.example.gallery.GalleryPermissionHelper
+import com.example.gallery.GalleryPermissionState
 import java.io.File
 import java.util.Locale
 

@@ -821,20 +821,8 @@ class PrivateVaultRepository @Inject constructor(
         val deferred = CompletableDeferred<TelegramMessageRecord>()
         val job = launch(start = CoroutineStart.UNDISPATCHED) {
             tdLibGateway.updates.collect { event ->
-                if (event is TdLibUpdateEvent.MessageSent && event.chatId == channelId) {
-                    deferred.complete(
-                        TelegramMessageRecord(
-                            messageId = event.messageId,
-                            chatId = event.chatId,
-                            dateEpochSeconds = System.currentTimeMillis() / 1000L,
-                            caption = caption,
-                            fileId = event.fileId,
-                            remoteFileId = null,
-                            fileName = File(filePath).name,
-                            mimeType = "application/octet-stream",
-                            fileSize = File(filePath).length()
-                        )
-                    )
+                if (event is TdLibUpdateEvent.MessageSendSucceeded && event.chatId == channelId) {
+                    deferred.complete(event.message)
                 }
             }
         }

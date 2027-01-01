@@ -47,6 +47,7 @@ object TeleVaultMotion {
 
     const val ItemEnterMs: Int = 260
     const val MaxStaggeredItems: Int = 10
+    val ItemSlideDp: Dp = 16.dp
 
     // Home
     val HomeHeaderSlideDp: Dp = 10.dp
