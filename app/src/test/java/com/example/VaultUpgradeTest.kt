@@ -126,128 +126,136 @@ class VaultUpgradeTest {
     }
 
     @Test
-    fun testCreateVaultUnlockChangePinAndRotateRecoveryKey() = runBlocking {
-        assertFalse(vaultCryptoManager.hasV2Envelope())
+    fun testCreateVaultUnlockChangePinAndRotateRecoveryKey(): Unit {
+        runBlocking {
+            assertFalse(vaultCryptoManager.hasV2Envelope())
 
-        // 1. Create vault with PIN
-        val outcome = vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
-        assertTrue(vaultCryptoManager.hasV2Envelope())
-        assertTrue(vaultCryptoManager.isUnlocked)
-        assertEquals(79, outcome.formattedRecoveryKey.length)
+            // 1. Create vault with PIN
+            val outcome = vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
+            assertTrue(vaultCryptoManager.hasV2Envelope())
+            assertTrue(vaultCryptoManager.isUnlocked)
+            assertEquals(79, outcome.formattedRecoveryKey.length)
 
-        // Lock & zero key
-        vaultCryptoManager.lockAndZeroKey()
-        assertFalse(vaultCryptoManager.isUnlocked)
+            // Lock & zero key
+            vaultCryptoManager.lockAndZeroKey()
+            assertFalse(vaultCryptoManager.isUnlocked)
 
-        // 2. Unlock with wrong PIN (first 3 fail without cooldown, 4th triggers 5s cooldown)
-        val fail1 = vaultCryptoManager.unlockWithPin("000000")
-        assertTrue(fail1 is VaultUnlockOutcome.InvalidCredential)
-        assertFalse(vaultCryptoManager.isUnlocked)
+            // 2. Unlock with wrong PIN (first 3 fail without cooldown, 4th triggers 5s cooldown)
+            val fail1 = vaultCryptoManager.unlockWithPin("000000")
+            assertTrue(fail1 is VaultUnlockOutcome.InvalidCredential)
+            assertFalse(vaultCryptoManager.isUnlocked)
 
-        // 3. Unlock with correct PIN
-        val success = vaultCryptoManager.unlockWithPin("123456")
-        assertTrue(success is VaultUnlockOutcome.Success)
-        assertTrue(vaultCryptoManager.isUnlocked)
+            // 3. Unlock with correct PIN
+            val success = vaultCryptoManager.unlockWithPin("123456")
+            assertTrue(success is VaultUnlockOutcome.Success)
+            assertTrue(vaultCryptoManager.isUnlocked)
 
-        // 4. Change PIN without re-encrypting vault key
-        vaultCryptoManager.changePin("654321", isPasswordMode = false).getOrThrow()
-        vaultCryptoManager.lockAndZeroKey()
+            // 4. Change PIN without re-encrypting vault key
+            vaultCryptoManager.changePin("654321", isPasswordMode = false).getOrThrow()
+            vaultCryptoManager.lockAndZeroKey()
 
-        val oldPinOutcome = vaultCryptoManager.unlockWithPin("123456")
-        assertTrue(oldPinOutcome is VaultUnlockOutcome.InvalidCredential)
+            val oldPinOutcome = vaultCryptoManager.unlockWithPin("123456")
+            assertTrue(oldPinOutcome is VaultUnlockOutcome.InvalidCredential)
 
-        val newPinOutcome = vaultCryptoManager.unlockWithPin("654321")
-        assertTrue(newPinOutcome is VaultUnlockOutcome.Success)
+            val newPinOutcome = vaultCryptoManager.unlockWithPin("654321")
+            assertTrue(newPinOutcome is VaultUnlockOutcome.Success)
 
-        // 5. Rotate recovery key
-        val (newRecoveryKey, _) = vaultCryptoManager.rotateRecoveryKey().getOrThrow()
-        vaultCryptoManager.lockAndZeroKey()
+            // 5. Rotate recovery key
+            val (newRecoveryKey, _) = vaultCryptoManager.rotateRecoveryKey().getOrThrow()
+            vaultCryptoManager.lockAndZeroKey()
 
-        vaultCryptoManager.unlockWithRecoveryKey(newRecoveryKey).getOrThrow()
-        assertTrue(vaultCryptoManager.isUnlocked)
-    }
-
-    @Test
-    fun testBiometricCipherBindingLifecycle() = runBlocking {
-        val rawBioAesKey = ByteArray(32) { (it + 11).toByte() }
-        vaultCryptoManager.biometricProvider = object : VaultBiometricCipherProvider {
-            override fun isBiometricKeyAvailable(): Boolean = true
-            override fun createEncryptCipher(): Cipher {
-                return Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.ENCRYPT_MODE, SecretKeySpec(rawBioAesKey, "AES"))
-                }
-            }
-            override fun createDecryptCipher(iv: ByteArray): Cipher {
-                return Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.DECRYPT_MODE, SecretKeySpec(rawBioAesKey, "AES"), GCMParameterSpec(128, iv))
-                }
-            }
-            override fun deleteKey() = Unit
+            vaultCryptoManager.unlockWithRecoveryKey(newRecoveryKey).getOrThrow()
+            assertTrue(vaultCryptoManager.isUnlocked)
         }
-
-        vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
-        val enrollCipher = vaultCryptoManager.createBiometricEnrollCipher()
-        assertNotNull(enrollCipher)
-        assertTrue(vaultCryptoManager.completeBiometricEnroll(enrollCipher!!))
-        assertTrue(vaultCryptoManager.hasBiometricBinding())
-
-        vaultCryptoManager.lockAndZeroKey()
-        assertFalse(vaultCryptoManager.isUnlocked)
-
-        val unlockCipher = vaultCryptoManager.createBiometricUnlockCipher()
-        assertNotNull(unlockCipher)
-        assertTrue(vaultCryptoManager.completeBiometricUnlock(unlockCipher!!))
-        assertTrue(vaultCryptoManager.isUnlocked)
     }
 
     @Test
-    fun testStreamingChunkedEncryptionSplitAndReassemblyRoundtrip() = runBlocking {
-        vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
+    fun testBiometricCipherBindingLifecycle(): Unit {
+        runBlocking {
+            val rawBioAesKey = ByteArray(32) { (it + 11).toByte() }
+            vaultCryptoManager.biometricProvider = object : VaultBiometricCipherProvider {
+                override fun isBiometricKeyAvailable(): Boolean = true
+                override fun createEncryptCipher(): Cipher {
+                    return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                        init(Cipher.ENCRYPT_MODE, SecretKeySpec(rawBioAesKey, "AES"))
+                    }
+                }
+                override fun createDecryptCipher(iv: ByteArray): Cipher {
+                    return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                        init(Cipher.DECRYPT_MODE, SecretKeySpec(rawBioAesKey, "AES"), GCMParameterSpec(128, iv))
+                    }
+                }
+                override fun deleteKey() = Unit
+            }
 
-        val testBytes = ByteArray(1024 * 160) { (it % 251).toByte() }
-        val outputDir = File(context.cacheDir, "vault_encrypted_parts_test").apply {
-            deleteRecursively()
-            mkdirs()
+            vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
+            val enrollCipher = vaultCryptoManager.createBiometricEnrollCipher()
+            assertNotNull(enrollCipher)
+            assertTrue(vaultCryptoManager.completeBiometricEnroll(enrollCipher!!))
+            assertTrue(vaultCryptoManager.hasBiometricBinding())
+
+            vaultCryptoManager.lockAndZeroKey()
+            assertFalse(vaultCryptoManager.isUnlocked)
+
+            val unlockCipher = vaultCryptoManager.createBiometricUnlockCipher()
+            assertNotNull(unlockCipher)
+            assertTrue(vaultCryptoManager.completeBiometricUnlock(unlockCipher!!))
+            assertTrue(vaultCryptoManager.isUnlocked)
         }
-
-        val splitResult = vaultCryptoManager.splitEncryptStream(
-            input = ByteArrayInputStream(testBytes),
-            plaintextSize = testBytes.size.toLong(),
-            outputDir = outputDir,
-            filePrefix = "tv_part",
-            splitThresholdBytes = 64 * 1024L
-        )
-
-        assertTrue(splitResult.partFiles.size >= 2)
-        assertEquals(testBytes.size.toLong(), splitResult.plaintextSize)
-
-        val restoredOut = ByteArrayOutputStream()
-        vaultCryptoManager.decryptVaultPartFilesToStream(
-            partFiles = splitResult.partFiles.map { it.file },
-            output = restoredOut,
-            expectedPlaintextSha256 = splitResult.plaintextSha256
-        )
-
-        assertArrayEquals(testBytes, restoredOut.toByteArray())
-        outputDir.deleteRecursively()
     }
 
     @Test
-    fun testLegacyVaultMigrationPreservesKeyAndCreatesRecovery() = runBlocking {
-        legacyKeystoreManager.setVaultPin("1234")
-        val legacyKeyBefore = legacyKeystoreManager.getOrCreateVaultDataKey().encoded.copyOf()
-        assertTrue(vaultCryptoManager.hasLegacyVaultOnly())
+    fun testStreamingChunkedEncryptionSplitAndReassemblyRoundtrip(): Unit {
+        runBlocking {
+            vaultCryptoManager.createNewVault("123456", isPasswordMode = false).getOrThrow()
 
-        val migrated = vaultCryptoManager.migrateLegacyVault(
-            legacyPin = "1234",
-            upgradedPinOrPassword = "654321",
-            isPasswordMode = false
-        ).getOrThrow()
+            val testBytes = ByteArray(1024 * 160) { (it % 251).toByte() }
+            val outputDir = File(context.cacheDir, "vault_encrypted_parts_test").apply {
+                deleteRecursively()
+                mkdirs()
+            }
 
-        assertTrue(vaultCryptoManager.hasV2Envelope())
-        assertTrue(vaultCryptoManager.needsLegacyCaptionScrub())
-        assertNotNull(migrated.formattedRecoveryKey)
-        assertArrayEquals(legacyKeyBefore, vaultCryptoManager.currentSecretKey().encoded)
+            val splitResult = vaultCryptoManager.splitEncryptStream(
+                input = ByteArrayInputStream(testBytes),
+                plaintextSize = testBytes.size.toLong(),
+                outputDir = outputDir,
+                filePrefix = "tv_part",
+                splitThresholdBytes = 64 * 1024L
+            )
+
+            assertTrue(splitResult.partFiles.size >= 2)
+            assertEquals(testBytes.size.toLong(), splitResult.plaintextSize)
+
+            val restoredOut = ByteArrayOutputStream()
+            vaultCryptoManager.decryptVaultPartFilesToStream(
+                partFiles = splitResult.partFiles.map { it.file },
+                output = restoredOut,
+                expectedPlaintextSha256 = splitResult.plaintextSha256
+            )
+
+            assertArrayEquals(testBytes, restoredOut.toByteArray())
+            outputDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testLegacyVaultMigrationPreservesKeyAndCreatesRecovery(): Unit {
+        runBlocking {
+            legacyKeystoreManager.setVaultPin("1234")
+            val legacyKeyBefore = legacyKeystoreManager.getOrCreateVaultDataKey().encoded.copyOf()
+            assertTrue(vaultCryptoManager.hasLegacyVaultOnly())
+
+            val migrated = vaultCryptoManager.migrateLegacyVault(
+                legacyPin = "1234",
+                upgradedPinOrPassword = "654321",
+                isPasswordMode = false
+            ).getOrThrow()
+
+            assertTrue(vaultCryptoManager.hasV2Envelope())
+            assertTrue(vaultCryptoManager.needsLegacyCaptionScrub())
+            assertNotNull(migrated.formattedRecoveryKey)
+            assertArrayEquals(legacyKeyBefore, vaultCryptoManager.currentSecretKey().encoded)
+        }
     }
 
     @Test
