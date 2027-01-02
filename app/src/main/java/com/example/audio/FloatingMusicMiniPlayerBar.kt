@@ -199,7 +199,7 @@ fun FloatingMusicMiniPlayerBar(
                                 val miniArtKey = remember(miniStorageSource, trackId, artworkFile.lastModified(), artworkFile.length()) {
                                     ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
                                         storageSource = miniStorageSource,
-                                        stableUniqueIdOrHash = "${trackId.ifBlank { artworkFile.name }}_${artworkFile.length()}_${artworkFile.lastModified()}",
+                                        stableUniqueIdOrHash = "${trackId?.takeIf { it.isNotBlank() } ?: artworkFile.name}_${artworkFile.length()}_${artworkFile.lastModified()}",
                                         sizeBucketPx = 144
                                     )
                                 }

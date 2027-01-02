@@ -136,7 +136,7 @@ data class FolderPickerItem(
 
     val durationSeconds: Long
         get() = when {
-            cloudFile != null && cloudFile.durationSeconds > 0L -> cloudFile.durationSeconds
+            cloudFile != null && cloudFile.durationSeconds > 0 -> cloudFile.durationSeconds.toLong()
             deviceItem != null && deviceItem.durationMs > 0L -> deviceItem.durationMs / 1000L
             else -> 0L
         }

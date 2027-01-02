@@ -93,6 +93,7 @@ import com.example.gallery.DocumentScannerRoute
 import com.example.gallery.DocumentScannerScreen
 import com.example.gallery.DuplicatesRoute
 import com.example.gallery.CloudDuplicatesScreen
+import com.example.gallery.FileSortOption
 import com.example.gallery.FilesRoute
 import com.example.gallery.FilesScreen
 import com.example.gallery.HomeRoute
