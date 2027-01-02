@@ -3,6 +3,7 @@ package com.example.audio
 import androidx.compose.runtime.Immutable
 import com.example.core.util.CloudHiddenFilter
 import com.example.database.CloudFileEntity
+import com.example.storage.ThumbnailCacheKeyBuilder
 import kotlinx.serialization.Serializable
 import java.io.File
 import kotlin.random.Random
@@ -157,6 +158,13 @@ data class MusicTrack(
             displayArtist,
             album?.takeIf { it.isNotBlank() }
         ).joinToString(" - ")
+
+    fun stableArtworkCacheKey(sizeBucketPx: Int = 0): String =
+        ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+            storageSource = sourceType.name,
+            stableUniqueIdOrHash = id,
+            sizeBucketPx = sizeBucketPx
+        )
 }
 
 @Serializable
@@ -278,8 +286,13 @@ object MusicQueueEngine {
             val meta = metadataMap[cloud.internalId]
             val cachedFile = cloud.localCachedPath?.takeIf { it.isNotBlank() }?.let(::File)
             val hasValidOffline = cloud.isOfflinePinned && cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L
-            val artPath = meta?.artworkPath?.takeIf { AudioMetadataNormalizer.isValidImageFile(File(it)) }
-                ?: cloud.thumbnailLocalPath?.takeIf { AudioMetadataNormalizer.isValidImageFile(File(it)) }
+            val artPath = meta?.artworkPath?.takeIf {
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                    AudioMetadataNormalizer.isValidImageFile(File(it))
+            } ?: cloud.thumbnailLocalPath?.takeIf {
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                    AudioMetadataNormalizer.isValidImageFile(File(it))
+            }
             val resolvedMime = CloudHiddenFilter.inferMimeType(cloud.mimeType, cloud.originalFilename)
             val stats = trackStats[cloud.internalId]
             val normalizedTitle = AudioMetadataNormalizer.cleanDisplayTitle(meta?.title, cloud.originalFilename)
@@ -330,8 +343,13 @@ object MusicQueueEngine {
             val meta = metadataMap[local.id]
             val offlineFile = local.offlineFilePath?.takeIf { it.isNotBlank() }?.let(::File)
             val hasOffline = offlineFile != null && offlineFile.exists() && offlineFile.length() > 0L
-            val artPath = meta?.artworkPath?.takeIf { AudioMetadataNormalizer.isValidImageFile(File(it)) }
-                ?: local.artworkPath?.takeIf { AudioMetadataNormalizer.isValidImageFile(File(it)) }
+            val artPath = meta?.artworkPath?.takeIf {
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                    AudioMetadataNormalizer.isValidImageFile(File(it))
+            } ?: local.artworkPath?.takeIf {
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                    AudioMetadataNormalizer.isValidImageFile(File(it))
+            }
             val resolvedMime = CloudHiddenFilter.inferMimeType(local.mimeType, local.displayFilename)
             val stats = trackStats[local.id]
             val normalizedTitle = AudioMetadataNormalizer.cleanDisplayTitle(

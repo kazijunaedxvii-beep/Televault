@@ -295,11 +295,13 @@ class DeviceMediaThumbnailFetcher(
             sizeBytes: Long,
             volumeName: String? = null,
             widthPx: Int,
-            heightPx: Int
+            heightPx: Int,
+            isVideo: Boolean = false
         ): String {
             val uriHash = stableUriHash(contentUriString)
             val vol = normalizeVolume(volumeName)
-            return "mediastore_thumb_v2_${uniqueKey}_${vol}_${uriHash}_${dateModifiedSec}_${sizeBytes}_${widthPx}x${heightPx}"
+            val mediaType = if (isVideo || contentUriString.contains("/video/", ignoreCase = true)) "VIDEO" else "PHOTO"
+            return "media_thumb_v2_${mediaType}_LOCAL_${uniqueKey}_${vol}_${uriHash}_${dateModifiedSec}_${sizeBytes}_${widthPx}x${heightPx}"
         }
 
         fun buildThumbnailCacheKey(
@@ -387,6 +389,8 @@ class DeviceMediaThumbnailFetcher(
             allKnownDiskKeysByUniqueKey.remove(uniqueKey)?.let { keysToEvict.addAll(it) }
             if (memCache != null) {
                 val prefixes = listOf(
+                    "media_thumb_v2_PHOTO_LOCAL_${uniqueKey}_",
+                    "media_thumb_v2_VIDEO_LOCAL_${uniqueKey}_",
                     "mediastore_thumb_v2_${uniqueKey}_",
                     "mediastore_thumb_${uniqueKey}_",
                     "device_gallery_${uniqueKey}_",

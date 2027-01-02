@@ -168,15 +168,53 @@ object MediaIdentityUtils {
         }.getOrDefault(false)
     }
 
+    fun resolveMediaTypeTag(file: CloudFileEntity): String = when {
+        file.isVideo -> "VIDEO"
+        file.isImage -> "PHOTO"
+        file.isAudio -> "AUDIO"
+        else -> "FILE"
+    }
+
+    fun resolveSourceTypeTag(file: CloudFileEntity): String = when {
+        file.relativePath?.contains("takeout", ignoreCase = true) == true -> "TAKEOUT"
+        file.isCloudBackedUp -> "CLOUD"
+        else -> "LOCAL"
+    }
+
+    fun buildAudioArtCacheKey(file: CloudFileEntity, sizeBucketPx: Int = 0): String {
+        val shaPrefix = file.sha256Hash.takeIf { it.isNotBlank() }?.take(12) ?: "nosha"
+        val stableId = "${safeToken(file.internalId, 32)}_${file.telegramChannelId}_${file.telegramMessageId}_v${file.versionNumber}_${shaPrefix}"
+        return com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+            storageSource = resolveSourceTypeTag(file),
+            stableUniqueIdOrHash = stableId,
+            sizeBucketPx = sizeBucketPx
+        )
+    }
+
     fun coilCacheKey(scope: String, file: CloudFileEntity, localFile: File? = null): String {
         val shaPrefix = file.sha256Hash.takeIf { it.isNotBlank() }?.take(8) ?: "nosha"
         val fileToken = if (localFile != null) {
-            "${localFile.absolutePath}_${localFile.lastModified()}_${localFile.length()}"
+            "${localFile.name}_${localFile.lastModified()}_${localFile.length()}"
         } else {
             val remote = file.telegramRemoteFileId?.takeIf { it.isNotBlank() }
             remote?.let { "tg_${safeToken(it, 48)}" } ?: "cloud_${file.telegramFileId ?: 0}"
         }
-        return "${scope}_${file.internalId}_${file.telegramChannelId}_${file.telegramMessageId}_v${file.versionNumber}_${file.fileSize}_${shaPrefix}_$fileToken"
+        val verToken = "v${file.versionNumber}_${shaPrefix}"
+        val mediaType = resolveMediaTypeTag(file)
+        val sourceType = resolveSourceTypeTag(file)
+        return if (file.isAudio) {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                storageSource = sourceType,
+                stableUniqueIdOrHash = "${scope}_${safeToken(file.internalId, 36)}_${file.telegramChannelId}_${file.telegramMessageId}_${verToken}_${safeToken(fileToken, 40)}"
+            )
+        } else {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildMediaThumbKeyV2(
+                mediaType = mediaType,
+                sourceType = sourceType,
+                stableUniqueId = "${safeToken(file.internalId, 36)}_${file.telegramChannelId}_${file.telegramMessageId}_${file.fileSize}",
+                versionOrChecksum = "${verToken}_${safeToken(scope, 20)}_${safeToken(fileToken, 24)}"
+            )
+        }
     }
 
     /**
@@ -187,25 +225,48 @@ object MediaIdentityUtils {
     fun coilCacheKeyNoStat(scope: String, file: CloudFileEntity, localPath: String? = null): String {
         val shaPrefix = file.sha256Hash.takeIf { it.isNotBlank() }?.take(8) ?: "nosha"
         val fileToken = if (!localPath.isNullOrBlank()) {
-            localPath
+            File(localPath).name
         } else {
             val remote = file.telegramRemoteFileId?.takeIf { it.isNotBlank() }
             remote?.let { "tg_${safeToken(it, 48)}" } ?: "cloud_${file.telegramFileId ?: 0}"
         }
-        return "${scope}_${file.internalId}_${file.telegramChannelId}_${file.telegramMessageId}_v${file.versionNumber}_${file.fileSize}_${shaPrefix}_$fileToken"
+        val verToken = "v${file.versionNumber}_${shaPrefix}"
+        val mediaType = resolveMediaTypeTag(file)
+        val sourceType = resolveSourceTypeTag(file)
+        return if (file.isAudio) {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                storageSource = sourceType,
+                stableUniqueIdOrHash = "${scope}_${safeToken(file.internalId, 36)}_${file.telegramChannelId}_${file.telegramMessageId}_${verToken}_${safeToken(fileToken, 36)}"
+            )
+        } else {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildMediaThumbKeyV2(
+                mediaType = mediaType,
+                sourceType = sourceType,
+                stableUniqueId = "${safeToken(file.internalId, 36)}_${file.telegramChannelId}_${file.telegramMessageId}_${file.fileSize}",
+                versionOrChecksum = "${verToken}_${safeToken(scope, 20)}_${safeToken(fileToken, 24)}"
+            )
+        }
     }
 
     /**
-     * Stable thumbnail cache key anchored on Telegram's persistent unique file ID and normalized
-     * size bucket so URL/fileId rotation never invalidates cached thumbnails.
+     * Stable thumbnail cache key anchored on mediaType, sourceType, Telegram's persistent unique
+     * file ID, version/checksum, and normalized size bucket so URL/fileId rotation never
+     * invalidates cached thumbnails and mismatched items never collide.
      */
     fun buildStableThumbnailCacheKey(file: CloudFileEntity, sizeBucketPx: Int): String =
-        com.example.storage.ThumbnailCacheKeyBuilder.buildStableThumbnailKey(
-            thumbnailRemoteFileId = file.thumbnailRemoteFileId,
-            telegramRemoteFileId = file.telegramRemoteFileId,
-            channelId = file.telegramChannelId,
-            messageId = file.telegramMessageId,
-            versionNumber = file.versionNumber,
-            sizeBucketPx = sizeBucketPx
-        )
+        if (file.isAudio) {
+            buildAudioArtCacheKey(file, sizeBucketPx)
+        } else {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildStableThumbnailKey(
+                thumbnailRemoteFileId = file.thumbnailRemoteFileId,
+                telegramRemoteFileId = file.telegramRemoteFileId,
+                channelId = file.telegramChannelId,
+                messageId = file.telegramMessageId,
+                versionNumber = file.versionNumber,
+                sizeBucketPx = sizeBucketPx,
+                mediaType = resolveMediaTypeTag(file),
+                sourceType = resolveSourceTypeTag(file),
+                checksumPrefix = file.sha256Hash.takeIf { it.isNotBlank() }?.take(8) ?: "nosha"
+            )
+        }
 }

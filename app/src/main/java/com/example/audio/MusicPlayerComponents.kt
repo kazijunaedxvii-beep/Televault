@@ -285,28 +285,31 @@ fun MusicCoverArtwork(
     decodeMaxPx: Int? = 512,
     contentScale: ContentScale = ContentScale.Crop,
     enableCrossfade: Boolean = false,
-    useDiskCacheKey: Boolean = false
+    useDiskCacheKey: Boolean = false,
+    storageSource: String = "AUDIO"
 ) {
     val context = LocalContext.current
     val artFile = remember(artworkPath) {
-        artworkPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf {
+        artworkPath?.takeIf {
+            com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it)
+        }?.let(::File)?.takeIf {
             AudioMetadataNormalizer.isValidImageFile(it)
         }
     }
     val gradientColors = remember(trackId) {
         coverGradientForTrack(trackId ?: "televault_music")
     }
-    val sizeKey = decodeMaxPx?.toString() ?: "orig"
-    val resolvedCacheKey = remember(trackId, artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), sizeKey) {
-        artFile?.let { "${trackId}_${it.absolutePath}_${it.lastModified()}_${it.length()}_$sizeKey" } ?: trackId
+    val sizeBucket = decodeMaxPx ?: 0
+    val resolvedCacheKey = remember(storageSource, trackId, artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), sizeBucket) {
+        artFile?.let {
+            com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                storageSource = storageSource,
+                stableUniqueIdOrHash = "${trackId ?: it.name}_${it.length()}_${it.lastModified()}",
+                sizeBucketPx = sizeBucket
+            )
+        } ?: trackId
     }
-    val stableDiskKey = remember(trackId, artFile?.length(), artFile?.lastModified(), sizeKey) {
-        if (!trackId.isNullOrBlank() && artFile != null) {
-            "track_art_${trackId}_${artFile.length()}_${artFile.lastModified()}_$sizeKey"
-        } else {
-            resolvedCacheKey
-        }
-    }
+    val stableDiskKey = resolvedCacheKey
     val request = remember(resolvedCacheKey, stableDiskKey, context, enableCrossfade, useDiskCacheKey) {
         artFile?.let {
             ImageRequest.Builder(context)
@@ -317,7 +320,7 @@ fun MusicCoverArtwork(
                     } else {
                         size(Size.ORIGINAL)
                     }
-                    if (useDiskCacheKey) {
+                    if (useDiskCacheKey && !stableDiskKey.isNullOrBlank()) {
                         diskCachePolicy(CachePolicy.ENABLED)
                         diskCacheKey(stableDiskKey)
                     } else {

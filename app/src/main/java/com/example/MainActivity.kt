@@ -402,6 +402,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                         id: String,
                         scope: ViewerScope,
                         albumId: String? = null,
+                        folderId: String? = null,
+                        sortOption: FileSortOption? = null,
                         initialPage: Int = 0
                     ) {
                         val candidate = viewModel.allFiles.value.find { it.internalId == id }
@@ -430,6 +432,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             internalId = id,
                             scope = scope.name,
                             albumId = albumId,
+                            folderId = folderId,
+                            sortOption = sortOption?.name,
                             initialPage = initialPage
                         )
                         navController.navigate(targetRoute) {
@@ -956,6 +960,17 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onDeleteFolders = viewModel::deleteFolders,
                                     onDownloadFolderOffline = viewModel::downloadFolderOffline,
                                     onOpenViewer = { id -> openMediaViewer(id, ViewerScope.DRIVE) },
+                                    onOpenFolderViewer = { id, folderId, sortOption ->
+                                        openMediaViewer(
+                                            id = id,
+                                            scope = ViewerScope.FOLDER,
+                                            folderId = folderId,
+                                            sortOption = sortOption
+                                        )
+                                    },
+                                    onDownloadSelectedInFolder = { folderId, folderName, ids ->
+                                        viewModel.downloadSelectedFolderFiles(folderId, folderName, ids)
+                                    },
                                     onDownloadOffline = { ids -> ids.forEach { viewModel.downloadFile(it, true) } },
                                     onRemoveLocalCopy = viewModel::removeLocalCopyOnly,
                                     onShareFile = { file -> shareTargetFile = file },
@@ -1074,7 +1089,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         "routeEnter=CLOUD_ROUTE scope=${route.scope} key=${route.internalId.hashCode().toUInt().toString(16)}"
                                     )
                                 }
-                                var activeViewerId by remember(route.internalId) { mutableStateOf(route.internalId) }
+                                var activeViewerId by rememberSaveable(route.internalId) { mutableStateOf(route.internalId) }
                                 val file by viewModel.observeFile(activeViewerId)
                                     .collectAsStateWithLifecycle(initialValue = null)
                                 val versions by viewModel.observeFileVersions(activeViewerId)
@@ -1085,7 +1100,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
                                 val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
                                 val audioListStatus by viewModel.audioListStatus.collectAsStateWithLifecycle()
-                                val scopedFiles by remember(scopeEnum, route.albumId) {
+                                val scopedFiles by remember(scopeEnum, route.albumId, route.folderId, route.sortOption) {
                                     when (scopeEnum) {
                                         ViewerScope.MEDIA -> {
                                             viewModel.allFiles.let { flow ->
@@ -1111,6 +1126,14 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                         ViewerScope.RECENT -> viewModel.recentlyViewedFiles
                                         ViewerScope.ALBUM -> if (route.albumId != null) {
                                             viewModel.observeAlbumFiles(route.albumId)
+                                        } else {
+                                            flowOf(emptyList())
+                                        }
+                                        ViewerScope.FOLDER -> if (route.folderId != null) {
+                                            val sort = runCatching {
+                                                route.sortOption?.let { FileSortOption.valueOf(it) }
+                                            }.getOrNull() ?: FileSortOption.NAME_ASC
+                                            viewModel.observeFolderFiles(route.folderId, sort)
                                         } else {
                                             flowOf(emptyList())
                                         }

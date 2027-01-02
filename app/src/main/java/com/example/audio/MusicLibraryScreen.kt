@@ -575,7 +575,16 @@ fun MusicLibraryScreen(
                     val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     val libraryListState = rememberLazyListState()
                     val libraryDragActive = remember { BooleanArray(1) }
-                    val orderedTrackIds = remember(visibleTracks) { visibleTracks.map { it.id } }
+                    val orderedDragKeys = remember(visibleTracks) { visibleTracks.map { "audio_${it.sourceType.name}_${it.id}" } }
+                    val dragKeyToTrackId = remember(visibleTracks) {
+                        visibleTracks.associate { "audio_${it.sourceType.name}_${it.id}" to it.id }
+                    }
+                    val selectedDragKeys = remember(visibleTracks, selectedIds) {
+                        visibleTracks.asSequence()
+                            .filter { it.id in selectedIds }
+                            .map { "audio_${it.sourceType.name}_${it.id}" }
+                            .toSet()
+                    }
                     val listBottomInset = (if (activeTrack != null) 88.dp else 20.dp) + navBarBottomInset
                     LazyColumn(
                         state = libraryListState,
@@ -588,12 +597,13 @@ fun MusicLibraryScreen(
                             .fillMaxWidth()
                             .dragSelectForList(
                                 listState = libraryListState,
-                                orderedSelectableKeysProvider = { orderedTrackIds },
-                                selectedKeysProvider = { selectedIds },
+                                orderedSelectableKeysProvider = { orderedDragKeys },
+                                selectedKeysProvider = { selectedDragKeys },
                                 isSelectionModeProvider = { selectionMode },
-                                onSelectionChanged = { next ->
-                                    if (next.isNotEmpty() && !selectionMode) selectionMode = true
-                                    selectedIds = next
+                                onSelectionChanged = { nextKeys ->
+                                    val nextIds = nextKeys.mapNotNull { dragKeyToTrackId[it] }.toSet()
+                                    if (nextIds.isNotEmpty() && !selectionMode) selectionMode = true
+                                    selectedIds = nextIds
                                 },
                                 onDragSelectActiveChanged = { libraryDragActive[0] = it },
                                 resetKey = "${debouncedQuery}_${activeChip.name}",
@@ -605,8 +615,8 @@ fun MusicLibraryScreen(
                     ) {
                         items(
                             items = visibleTracks,
-                            key = { it.id },
-                            contentType = { "music_track_row" }
+                            key = { "audio_${it.sourceType.name}_${it.id}" },
+                            contentType = { "audio_track" }
                         ) { track ->
                             val isActive = track.id == activeTrack?.id
                             val isSelected = track.id in selectedIds

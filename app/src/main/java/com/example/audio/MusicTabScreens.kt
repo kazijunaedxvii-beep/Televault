@@ -172,7 +172,11 @@ fun MusicHomeTabContent(
                         contentPadding = PaddingValues(horizontal = SIDE_PAD.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(recentSongs, key = { it.id }) { track ->
+                        items(
+                            items = recentSongs,
+                            key = { "audio_${it.sourceType.name}_${it.id}" },
+                            contentType = { "audio_track" }
+                        ) { track ->
                             val liveMeta = liveMetaMap[track.id]
                             val title = AudioMetadataNormalizer.cleanDisplayTitle(
                                 liveMeta?.title?.takeIf { it.isNotBlank() } ?: track.title,
@@ -182,6 +186,7 @@ fun MusicHomeTabContent(
                                 colorKey = track.id,
                                 artworkPath = liveMeta?.artworkPath ?: track.artworkPath,
                                 title = title,
+                                storageSource = track.sourceType.name,
                                 onClick = {
                                     onPlayTrack(recentSongs.map { it.id }, track.id)
                                 }
@@ -326,22 +331,32 @@ private fun MusicHomeFeaturedSongCard(
     colorKey: String,
     artworkPath: String?,
     title: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    storageSource: String = "AUDIO"
 ) {
     val context = LocalContext.current
     val gradient = remember(colorKey) { MusicPlayerPalette.gradientForKey(colorKey) }
     val shape = RoundedCornerShape(MusicPlayerPalette.CardRadius)
     val artFile = remember(artworkPath) {
-        artworkPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { AudioMetadataNormalizer.isValidImageFile(it) }
+        artworkPath?.takeIf {
+            com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it)
+        }?.let(::File)?.takeIf { AudioMetadataNormalizer.isValidImageFile(it) }
     }
-    val req = remember(artFile?.absolutePath, artFile?.lastModified(), context) {
+    val req = remember(storageSource, colorKey, artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), context) {
         artFile?.let {
+            val artKey = com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                storageSource = storageSource,
+                stableUniqueIdOrHash = "${colorKey}_${it.length()}_${it.lastModified()}",
+                sizeBucketPx = 640
+            )
             ImageRequest.Builder(context)
                 .data(it)
                 .size(640, 360)
                 .allowRgb565(false)
                 .memoryCachePolicy(CachePolicy.ENABLED)
-                .diskCachePolicy(CachePolicy.DISABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .memoryCacheKey(artKey)
+                .diskCacheKey(artKey)
                 .crossfade(false)
                 .build()
         }
@@ -747,7 +762,11 @@ fun MusicSongsTabContent(
                     )
                 }
             } else {
-                items(songs, key = { it.id }) { track ->
+                items(
+                    items = songs,
+                    key = { "audio_${it.sourceType.name}_${it.id}" },
+                    contentType = { "audio_track" }
+                ) { track ->
                     MusicMockupSongRow(
                         track = track,
                         liveMeta = liveMetaMap[track.id],
@@ -793,7 +812,11 @@ fun MusicSongsTabContent(
                     )
                 }
             } else {
-                items(songs, key = { it.id }) { track ->
+                items(
+                    items = songs,
+                    key = { "audio_${it.sourceType.name}_${it.id}" },
+                    contentType = { "audio_track" }
+                ) { track ->
                     val colors = TeleVaultTheme.colors
                     val liveMeta = liveMetaMap[track.id]
                     val title = AudioMetadataNormalizer.cleanDisplayTitle(
@@ -817,6 +840,7 @@ fun MusicSongsTabContent(
                             contentDescription = title,
                             cornerRadius = MusicPlayerPalette.CoverRadius,
                             iconSize = 34.dp,
+                            storageSource = track.sourceType.name,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
@@ -898,6 +922,7 @@ fun MusicMockupSongRow(
             iconSize = 22.dp,
             showRaisedShadow = true,
             decodeMaxPx = 256,
+            storageSource = track.sourceType.name,
             modifier = Modifier.size(52.dp)
         )
         Spacer(Modifier.width(14.dp))

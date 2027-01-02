@@ -42,7 +42,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.request.CachePolicy
 import coil.request.ImageRequest
+import com.example.storage.ThumbnailCacheKeyBuilder
 import com.example.ui.theme.CoverThumb
 import com.example.ui.theme.LocalInsideRaisedSurface
 import com.example.ui.theme.RobotoBoldFontFamily
@@ -133,7 +135,9 @@ fun FloatingMusicMiniPlayerBar(
             activeTrack?.artworkPath,
             activeCloud?.thumbnailLocalPath
         ).firstNotNullOfOrNull { path ->
-            path.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+            path.takeIf { ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) }
+                ?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 0L }
         }
     }
 
@@ -191,16 +195,28 @@ fun FloatingMusicMiniPlayerBar(
                                 .background(colors.surfaceMuted)
                         ) {
                             if (artworkFile != null) {
-                                val thumbReq = remember(artworkFile.absolutePath, artworkFile.lastModified()) {
+                                val miniStorageSource = activeTrack?.sourceType?.name ?: "CLOUD"
+                                val miniArtKey = remember(miniStorageSource, trackId, artworkFile.lastModified(), artworkFile.length()) {
+                                    ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                                        storageSource = miniStorageSource,
+                                        stableUniqueIdOrHash = "${trackId.ifBlank { artworkFile.name }}_${artworkFile.length()}_${artworkFile.lastModified()}",
+                                        sizeBucketPx = 144
+                                    )
+                                }
+                                val thumbReq = remember(artworkFile.absolutePath, miniArtKey) {
                                     ImageRequest.Builder(context)
                                         .data(artworkFile)
                                         .size(144, 144)
+                                        .memoryCachePolicy(CachePolicy.ENABLED)
+                                        .diskCachePolicy(CachePolicy.ENABLED)
+                                        .memoryCacheKey(miniArtKey)
+                                        .diskCacheKey(miniArtKey)
                                         .crossfade(false)
                                         .build()
                                 }
                                 CoverThumb(
                                     model = thumbReq,
-                                    cacheKey = "mini_${artworkFile.absolutePath}_${artworkFile.lastModified()}",
+                                    cacheKey = miniArtKey,
                                     contentDescription = displayTitle,
                                     outerRadius = 12.dp,
                                     gap = 0.dp,

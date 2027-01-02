@@ -6,8 +6,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.provider.DocumentsContract
+import android.os.StatFs
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import androidx.annotation.VisibleForTesting
@@ -46,6 +47,7 @@ import com.example.database.VirtualFolderEntity
 import com.example.gallery.AddToFolderHelper
 import com.example.gallery.AddToFolderResult
 import com.example.gallery.BulkFolderExecutor
+import com.example.gallery.BulkFolderProgress
 import com.example.gallery.DefaultMediaComparator
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.search.ContentIndexer
@@ -182,6 +184,7 @@ class StorageRepository @Inject constructor(
     private val vaultCryptoManager: VaultCryptoManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope: CoroutineScope get() = scope
     private val indexPublishMutex = Mutex()
     private val uploadProcessingMutex = Mutex()
     private val downloadProcessingMutex = Mutex()
@@ -210,6 +213,12 @@ class StorageRepository @Inject constructor(
     private val legacyCacheDir by lazy { File(context.filesDir, "vault_cache") }
     private val thumbDir by lazy {
         File(context.filesDir, "vault_thumbs").apply {
+            mkdirs()
+            CloudHiddenFilter.ensureNoMediaFile(this)
+        }
+    }
+    private val audioThumbsDir by lazy {
+        File(context.filesDir, ThumbnailCacheKeyBuilder.AUDIO_THUMBS_DIR_NAME).apply {
             mkdirs()
             CloudHiddenFilter.ensureNoMediaFile(this)
         }
@@ -2755,6 +2764,112 @@ class StorageRepository @Inject constructor(
         )
     }
 
+    data class FolderDownloadRequestResult(
+        val queuedCount: Int,
+        val alreadyOnDeviceCount: Int,
+        val skippedNotInFolderCount: Int,
+        val skippedStorageFullCount: Int,
+        val alreadyActiveCount: Int = 0
+    )
+
+    /**
+     * Strictly intersects [selectedIds] with members of [folderId], skips intact local copies,
+     * checks device free storage via [StatFs], and queues only cloud-only items into the existing
+     * Scoped Storage download manager (preserving filename, extension, MIME, and timestamp).
+     */
+    suspend fun enqueueFolderScopedDownloads(
+        folderId: String?,
+        selectedIds: List<String>,
+        availableBytesOverride: Long? = null
+    ): FolderDownloadRequestResult = withContext(Dispatchers.IO) {
+        val uniqueIds = selectedIds.asSequence().filter { it.isNotBlank() }.distinct().toList()
+        if (uniqueIds.isEmpty()) {
+            return@withContext FolderDownloadRequestResult(0, 0, 0, 0)
+        }
+
+        val fetchedById = HashMap<String, CloudFileEntity>(uniqueIds.size)
+        for (chunk in uniqueIds.chunked(400)) {
+            for (entity in cloudFileDao.getFilesByIds(chunk)) {
+                fetchedById[entity.internalId] = entity
+            }
+        }
+
+        val folderMembers = uniqueIds.mapNotNull { id ->
+            val entity = fetchedById[id] ?: return@mapNotNull null
+            if (entity.isDeleted || entity.isVaultLocked) return@mapNotNull null
+            if (entity.folderId != folderId) return@mapNotNull null
+            entity
+        }
+        val skippedNotInFolder = uniqueIds.size - folderMembers.size
+
+        var alreadyOnDevice = 0
+        val cloudOnlyTargets = ArrayList<CloudFileEntity>()
+        for (entity in folderMembers) {
+            val localFile = entity.localCachedPath?.takeIf { it.isNotBlank() }?.let(::File)
+            val intactLocal = localFile != null && MediaIdentityUtils.validateCachedMediaFile(
+                file = localFile,
+                expectedSize = entity.fileSize,
+                expectedSha256 = entity.sha256Hash,
+                verifySha256 = false
+            )
+            if (intactLocal || !entity.isCloudBackedUp) {
+                alreadyOnDevice++
+            } else {
+                cloudOnlyTargets.add(entity)
+            }
+        }
+
+        if (cloudOnlyTargets.isEmpty()) {
+            return@withContext FolderDownloadRequestResult(
+                queuedCount = 0,
+                alreadyOnDeviceCount = alreadyOnDevice,
+                skippedNotInFolderCount = skippedNotInFolder,
+                skippedStorageFullCount = 0
+            )
+        }
+
+        val safetyReserveBytes = 50L * 1024L * 1024L
+        var remainingFreeBytes = availableBytesOverride ?: runCatching {
+            StatFs(context.filesDir.absolutePath).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+
+        val fitsIds = ArrayList<String>(cloudOnlyTargets.size)
+        var skippedStorageFull = 0
+        for (entity in cloudOnlyTargets) {
+            val needed = entity.fileSize.coerceAtLeast(0L)
+            if (remainingFreeBytes == Long.MAX_VALUE || (needed > 0L && remainingFreeBytes - needed >= safetyReserveBytes) || needed == 0L) {
+                fitsIds.add(entity.internalId)
+                if (remainingFreeBytes != Long.MAX_VALUE) {
+                    remainingFreeBytes = (remainingFreeBytes - needed).coerceAtLeast(0L)
+                }
+            } else {
+                skippedStorageFull++
+            }
+        }
+
+        if (fitsIds.isEmpty()) {
+            return@withContext FolderDownloadRequestResult(
+                queuedCount = 0,
+                alreadyOnDeviceCount = alreadyOnDevice,
+                skippedNotInFolderCount = skippedNotInFolder,
+                skippedStorageFullCount = skippedStorageFull
+            )
+        }
+
+        val enqueueRes = enqueueDownloads(
+            internalIds = fitsIds,
+            exportToGallery = true,
+            pinOffline = false
+        )
+        FolderDownloadRequestResult(
+            queuedCount = enqueueRes.queuedCount,
+            alreadyOnDeviceCount = alreadyOnDevice,
+            skippedNotInFolderCount = skippedNotInFolder,
+            skippedStorageFullCount = skippedStorageFull,
+            alreadyActiveCount = enqueueRes.alreadyActiveCount
+        )
+    }
+
     suspend fun hasActionableDownloads(): Boolean = withContext(Dispatchers.IO) {
         transferRecordDao.getAllTransfers().any { rec ->
             rec.direction == TransferDirection.DOWNLOAD.name &&
@@ -4686,7 +4801,8 @@ class StorageRepository @Inject constructor(
                 return@withContext current
             }
         }
-        val diskTarget = File(thumbDir, MediaIdentityUtils.buildThumbnailFilename(freshEntity))
+        val targetDir = if (freshEntity.isAudio) audioThumbsDir else thumbDir
+        val diskTarget = File(targetDir, MediaIdentityUtils.buildThumbnailFilename(freshEntity))
         if (diskTarget.exists() && diskTarget.length() > 0L) {
             val diskPath = diskTarget.absolutePath
             com.example.core.util.VerifiedMediaPathCache.markValidity(diskPath, true)
@@ -4760,7 +4876,8 @@ class StorageRepository @Inject constructor(
                 }
             }
 
-            val target = File(thumbDir, MediaIdentityUtils.buildThumbnailFilename(latest))
+            val targetDir = if (latest.isAudio) audioThumbsDir else thumbDir
+            val target = File(targetDir, MediaIdentityUtils.buildThumbnailFilename(latest))
             var resultPath: String? = null
 
             // For audio files already cached locally, extract original embedded artwork FIRST so
@@ -4811,8 +4928,22 @@ class StorageRepository @Inject constructor(
                     val srcFile = File(path)
                     if (srcFile.exists() && srcFile.length() > 0L) {
                         resultPath = runCatching {
-                            val tempPart = File(thumbDir, "${target.name}.${UUID.randomUUID().toString().take(8)}.part")
+                            val currentOwner = cloudFileDao.getFileById(latest.internalId)
+                            if (currentOwner != null && currentOwner.internalId != latest.internalId) {
+                                return@runCatching null
+                            }
+                            if (currentOwner != null &&
+                                currentOwner.telegramMessageId != latest.telegramMessageId &&
+                                currentOwner.versionNumber != latest.versionNumber
+                            ) {
+                                return@runCatching null
+                            }
+                            val tempPart = File(targetDir, "${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
                             srcFile.copyTo(tempPart, overwrite = true)
+                            if (tempPart.length() <= 0L) {
+                                tempPart.delete()
+                                return@runCatching null
+                            }
                             if (target.exists()) target.delete()
                             if (!tempPart.renameTo(target)) {
                                 tempPart.copyTo(target, overwrite = true)
@@ -4920,7 +5051,8 @@ class StorageRepository @Inject constructor(
     suspend fun moveFilesToFolder(
         ids: List<String>,
         folderId: String?,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onProgressDetail: (BulkFolderProgress) -> Unit = {}
     ): Result<AddToFolderResult> = withContext(Dispatchers.IO) {
         val distinctIds = ids.filter(String::isNotBlank).distinct()
         val folder = if (folderId != null) {
@@ -4963,7 +5095,8 @@ class StorageRepository @Inject constructor(
                     syncFileCaptionToTelegramCached(updated, foldersMap, albumsMap)
                 }
             },
-            onProgress = onProgress
+            onProgress = onProgress,
+            onProgressDetail = onProgressDetail
         )
 
         if (report.addedIds.isEmpty() && report.skippedAlreadyInFolderIds.isEmpty() && report.failedIds.isNotEmpty()) {
@@ -4996,7 +5129,8 @@ class StorageRepository @Inject constructor(
     suspend fun addCloudItemsToFolder(
         ids: List<String>,
         folderId: String,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onProgressDetail: (BulkFolderProgress) -> Unit = {}
     ): Result<AddToFolderResult> = withContext(Dispatchers.IO) {
         val distinctIds = ids.filter(String::isNotBlank).distinct()
         val allFolders = virtualFolderDao.getAllFolders()
@@ -5046,7 +5180,8 @@ class StorageRepository @Inject constructor(
             syncRemoteItem = { updated ->
                 syncFileCaptionToTelegramCached(updated, foldersMap, albumsMap)
             },
-            onProgress = onProgress
+            onProgress = onProgress,
+            onProgressDetail = onProgressDetail
         )
 
         val totalAttempted = report.addedIds.size + report.failedIds.size

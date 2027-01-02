@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
@@ -249,7 +250,13 @@ fun FilesScreen(
     },
     onCancelBulkTransfer: () -> Unit = {},
     onRetryFailedBulkTransfer: () -> Unit = {},
-    onDismissBulkTransfer: () -> Unit = {}
+    onDismissBulkTransfer: () -> Unit = {},
+    onOpenFolderViewer: (fileId: String, folderId: String, sortOption: FileSortOption) -> Unit = { id, _, _ ->
+        onOpenViewer(id)
+    },
+    onDownloadSelectedInFolder: (folderId: String?, folderName: String, selectedIds: List<String>) -> Unit = { _, _, ids ->
+        onDownloadOffline(ids)
+    }
 ) {
     val colors = TeleVaultTheme.colors
     var activeNavTab by rememberSaveable { mutableStateOf(FilesNavTab.FOLDER) }
@@ -266,6 +273,7 @@ fun FilesScreen(
     var pendingTargetFolderId by remember { mutableStateOf<String?>(null) }
     var folderDialogIsCopy by remember { mutableStateOf(false) }
     var moveIntoFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
+    var openPickerCloudOnlyMode by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
     var renameFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
     var colorFolderTarget by remember { mutableStateOf<VirtualFolderEntity?>(null) }
@@ -505,7 +513,20 @@ fun FilesScreen(
                         selectedFolderIds = emptySet()
                     }
                 } else null,
-                onDownloadOffline = if (selectedBackedUpIds.isNotEmpty()) {
+                onDownloadSelected = if (currentFolderId != null && selectedIds.isNotEmpty()) {
+                    val activeFolderId = currentFolderId
+                    val folderScopedSelected = visibleFiles
+                        .filter { it.folderId == activeFolderId && it.internalId in selectedIds }
+                        .map { it.internalId }
+                    if (folderScopedSelected.isNotEmpty()) {
+                        {
+                            onDownloadSelectedInFolder(activeFolderId, currentFolderName, folderScopedSelected)
+                            selectedIds = emptySet()
+                            selectedFolderIds = emptySet()
+                        }
+                    } else null
+                } else null,
+                onDownloadOffline = if (selectedBackedUpIds.isNotEmpty() && currentFolderId == null) {
                     {
                         onDownloadOffline(selectedBackedUpIds)
                         selectedIds = emptySet()
@@ -538,6 +559,7 @@ fun FilesScreen(
                 extraActions = {
                     NeuPillButton(
                         onClick = {
+                            openPickerCloudOnlyMode = false
                             moveIntoFolderTarget = currentFolderId?.let { foldersById[it] }
                         },
                         isAccent = true,
@@ -617,6 +639,7 @@ fun FilesScreen(
                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = null, tint = colors.accent) },
                                 onClick = {
                                     showTopMenu = false
+                                    openPickerCloudOnlyMode = false
                                     moveIntoFolderTarget = currentFolderId?.let { foldersById[it] }
                                 }
                             )
@@ -886,6 +909,7 @@ fun FilesScreen(
                         Spacer(Modifier.height(20.dp))
                         NeuPillButton(
                             onClick = {
+                                openPickerCloudOnlyMode = false
                                 moveIntoFolderTarget = currentFolderId?.let { foldersById[it] }
                             },
                             isAccent = true,
@@ -1161,7 +1185,12 @@ fun FilesScreen(
                                     if (selectionMode) {
                                         selectedIds = if (isSelected) selectedIds - file.internalId else selectedIds + file.internalId
                                     } else {
-                                        onOpenViewer(file.internalId)
+                                        val activeFid = currentFolderId
+                                        if (activeFid != null && file.folderId == activeFid) {
+                                            onOpenFolderViewer(file.internalId, activeFid, sortOption)
+                                        } else {
+                                            onOpenViewer(file.internalId)
+                                        }
                                     }
                                 },
                                 onLongClick = {
@@ -1601,7 +1630,12 @@ fun FilesScreen(
                                             selectedIds + file.internalId
                                         }
                                     } else {
-                                        onOpenViewer(file.internalId)
+                                        val activeFid = currentFolderId
+                                        if (activeFid != null && file.folderId == activeFid) {
+                                            onOpenFolderViewer(file.internalId, activeFid, sortOption)
+                                        } else {
+                                            onOpenViewer(file.internalId)
+                                        }
                                     }
                                 },
                                 onLongClick = {
@@ -1998,6 +2032,34 @@ fun FilesScreen(
                             },
                             modifier = Modifier.testTag("files_menu_add_file")
                         )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Select from cloud",
+                                    fontFamily = RobotoBoldFontFamily,
+                                    color = colors.text
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.CloudDone,
+                                    contentDescription = null,
+                                    tint = colors.accent
+                                )
+                            },
+                            onClick = {
+                                showFabMenu = false
+                                val target = currentFolderId?.let { foldersById[it] }
+                                    ?: folders.firstOrNull()
+                                if (target != null) {
+                                    openPickerCloudOnlyMode = true
+                                    moveIntoFolderTarget = target
+                                } else {
+                                    showCreateFolderDialog = true
+                                }
+                            },
+                            modifier = Modifier.testTag("files_menu_select_from_cloud")
+                        )
                     }
                 }
             }
@@ -2227,6 +2289,12 @@ fun FilesScreen(
             cloudFiles = allFiles,
             deviceMediaItems = deviceMediaItems,
             onRequestCloudThumb = onRequestThumb,
+            initialSourceFilter = if (openPickerCloudOnlyMode) {
+                FolderPickerSourceFilter.CLOUD
+            } else {
+                FolderPickerSourceFilter.ALL
+            },
+            cloudMediaOnlyMode = openPickerCloudOnlyMode,
             onAddSelected = { existingCloudIds, deviceUris ->
                 if (existingCloudIds.isNotEmpty()) {
                     onAddCloudItemsToFolder(existingCloudIds, targetFolder)
@@ -2235,8 +2303,12 @@ fun FilesScreen(
                     onUploadDocuments(deviceUris, targetFolder.folderId)
                 }
                 moveIntoFolderTarget = null
+                openPickerCloudOnlyMode = false
             },
-            onDismiss = { moveIntoFolderTarget = null }
+            onDismiss = {
+                moveIntoFolderTarget = null
+                openPickerCloudOnlyMode = false
+            }
         )
     }
 }

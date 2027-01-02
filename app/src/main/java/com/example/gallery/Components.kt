@@ -1306,6 +1306,7 @@ fun MultiSelectTopBar(
     onCopyToFolder: (() -> Unit)? = null,
     onShareSelected: (() -> Unit)? = null,
     onMoveToVault: (() -> Unit)? = null,
+    onDownloadSelected: (() -> Unit)? = null,
     onDownloadOffline: (() -> Unit)? = null,
     onDelete: () -> Unit
 ) {
@@ -1369,6 +1370,14 @@ fun MultiSelectTopBar(
         if (onMoveToVault != null) {
             IconButton(onClick = onMoveToVault) {
                 Icon(Icons.Default.Lock, contentDescription = "Move to Private Vault", tint = palette.text)
+            }
+        }
+        if (onDownloadSelected != null) {
+            IconButton(
+                onClick = onDownloadSelected,
+                modifier = Modifier.testTag("multi_select_download")
+            ) {
+                Icon(Icons.Default.Download, contentDescription = "Download selected", tint = palette.accent)
             }
         }
         if (onDownloadOffline != null) {

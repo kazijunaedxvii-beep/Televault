@@ -104,25 +104,34 @@ fun MusicMockupCoverArt(
     iconSize: Dp = 32.dp,
     showRaisedShadow: Boolean = true,
     decodeMaxPx: Int = 512,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    storageSource: String = "AUDIO"
 ) {
     val context = LocalContext.current
     val shape = if (isCircular) CircleShape else RoundedCornerShape(cornerRadius)
     val gradient = remember(colorKey) { MusicPlayerPalette.gradientForKey(colorKey) }
     val artFile = remember(artworkPath) {
-        artworkPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf {
+        artworkPath?.takeIf {
+            com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it)
+        }?.let(::File)?.takeIf {
             AudioMetadataNormalizer.isValidImageFile(it)
         }
     }
-    val request = remember(artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), decodeMaxPx, context) {
+    val request = remember(storageSource, colorKey, artFile?.absolutePath, artFile?.lastModified(), artFile?.length(), decodeMaxPx, context) {
         artFile?.let {
+            val artKey = com.example.storage.ThumbnailCacheKeyBuilder.buildAudioArtKeyV2(
+                storageSource = storageSource,
+                stableUniqueIdOrHash = "${colorKey}_${it.length()}_${it.lastModified()}",
+                sizeBucketPx = decodeMaxPx
+            )
             ImageRequest.Builder(context)
                 .data(it)
                 .size(decodeMaxPx, decodeMaxPx)
                 .allowRgb565(false)
                 .memoryCachePolicy(CachePolicy.ENABLED)
-                .diskCachePolicy(CachePolicy.DISABLED)
-                .memoryCacheKey("mp_${it.absolutePath}_${it.lastModified()}_${it.length()}_$decodeMaxPx")
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .memoryCacheKey(artKey)
+                .diskCacheKey(artKey)
                 .crossfade(false)
                 .build()
         }

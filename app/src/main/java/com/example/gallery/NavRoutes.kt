@@ -31,6 +31,8 @@ data class MediaViewerRoute(
     val internalId: String,
     val scope: String = ViewerScope.PHOTOS.name,
     val albumId: String? = null,
+    val folderId: String? = null,
+    val sortOption: String? = null,
     val initialPage: Int = 0
 )
 

@@ -1035,6 +1035,31 @@ class VaultViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .distinctUntilChanged()
 
+    fun observeFolderFiles(
+        folderId: String,
+        sortOption: FileSortOption = FileSortOption.NAME_ASC
+    ): Flow<List<CloudFileEntity>> = allFiles
+        .map { list ->
+            val scoped = list.filter { !it.isDeleted && !it.isVaultLocked && it.folderId == folderId }
+                .distinctBy { it.internalId }
+            when (sortOption) {
+                FileSortOption.DATE_DESC -> scoped.sortedWith(
+                    compareByDescending<CloudFileEntity> { it.uploadTimestamp }.thenBy { it.internalId }
+                )
+                FileSortOption.NAME_ASC -> scoped.sortedWith(
+                    compareBy<CloudFileEntity> { it.originalFilename.lowercase() }.thenBy { it.internalId }
+                )
+                FileSortOption.SIZE_DESC -> scoped.sortedWith(
+                    compareByDescending<CloudFileEntity> { it.fileSize }.thenBy { it.internalId }
+                )
+                FileSortOption.TYPE_ASC -> scoped.sortedWith(
+                    compareBy<CloudFileEntity> { it.mimeType.lowercase() }.thenBy { it.internalId }
+                )
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+
     fun observeFileVersions(fileInternalId: String): Flow<List<FileVersionEntity>> =
         cloudOperationsRepository.observeVersions(fileInternalId)
 
@@ -1765,6 +1790,37 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    fun downloadSelectedFolderFiles(
+        folderId: String?,
+        folderName: String,
+        selectedIds: List<String>
+    ) {
+        val distinctIds = selectedIds.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return
+        viewModelScope.launch {
+            val res = storageRepository.enqueueFolderScopedDownloads(
+                folderId = folderId,
+                selectedIds = distinctIds
+            )
+            val msg = buildFolderDownloadSummaryMessage(
+                folderName = folderName,
+                queuedCount = res.queuedCount,
+                alreadyActiveCount = res.alreadyActiveCount,
+                alreadyOnDeviceCount = res.alreadyOnDeviceCount,
+                skippedStorageFullCount = res.skippedStorageFullCount
+            )
+            _snackbarEvents.tryEmit(msg)
+            if (res.queuedCount > 0) {
+                emitTransferLaunch(
+                    direction = PaperPlaneDirection.DOWNLOAD,
+                    label = if (res.queuedCount == 1) "Downloading 1 file" else "Downloading ${res.queuedCount} files",
+                    thumbnailModel = null
+                )
+            }
+            refreshCacheSize()
+        }
+    }
+
     fun removeLocalCopyOnly(internalId: String) {
         viewModelScope.launch {
             cloudOperationsRepository.removeLocalCopyOnly(internalId)
@@ -2390,7 +2446,7 @@ class VaultViewModel @Inject constructor(
 
     private val bulkFolderTransferCoordinator by lazy {
         BulkFolderTransferCoordinator(
-            scope = viewModelScope,
+            scope = storageRepository.appScope,
             executeAdd = { ids, folderId, onProgress ->
                 storageRepository.addCloudItemsToFolder(ids, folderId, onProgress)
             },
@@ -2398,6 +2454,13 @@ class VaultViewModel @Inject constructor(
                 if (state.isComplete && state.failedIds.isEmpty()) {
                     _snackbarEvents.tryEmit(state.phaseLabel)
                 }
+            },
+            executeAddDetailed = { ids, folderId, onProgressDetail ->
+                storageRepository.addCloudItemsToFolder(
+                    ids = ids,
+                    folderId = folderId,
+                    onProgressDetail = onProgressDetail
+                )
             }
         )
     }

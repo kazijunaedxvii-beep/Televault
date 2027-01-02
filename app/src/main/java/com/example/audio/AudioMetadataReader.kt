@@ -74,6 +74,12 @@ class AudioMetadataReader @Inject constructor(
             com.example.core.util.CloudHiddenFilter.ensureNoMediaFile(this)
         }
     }
+    private val audioThumbsDir by lazy {
+        File(context.filesDir, com.example.storage.ThumbnailCacheKeyBuilder.AUDIO_THUMBS_DIR_NAME).apply {
+            mkdirs()
+            com.example.core.util.CloudHiddenFilter.ensureNoMediaFile(this)
+        }
+    }
     private val memoryCache = ConcurrentHashMap<String, AudioTrackMeta>()
     private val roomByFileId = ConcurrentHashMap<String, AudioMetadataEntity>()
     @Volatile
@@ -1450,7 +1456,7 @@ class AudioMetadataReader @Inject constructor(
         val isNativeDisplayFormat = detectedExt in setOf("jpg", "png", "webp", "gif")
 
         if (isNativeDisplayFormat && rawBytes.size <= MAX_VERBATIM_ARTWORK_BYTES) {
-            val target = File(metaCacheDir, "${cacheKey}_art.$detectedExt")
+            val target = File(audioThumbsDir, "${cacheKey}_art.$detectedExt")
             return if (writeBytesAtomically(target, rawBytes)) target.absolutePath else null
         }
 
@@ -1473,7 +1479,7 @@ class AudioMetadataReader @Inject constructor(
             val scaled = scaleDownMax(bmp, MAX_ARTWORK_DIMENSION_PX)
             val usePng = detectedExt == "png" || detectedExt == "bmp" || bmp.hasAlpha()
             val outExt = if (usePng) "png" else "jpg"
-            val target = File(metaCacheDir, "${cacheKey}_art.$outExt")
+            val target = File(audioThumbsDir, "${cacheKey}_art.$outExt")
             val encoded = ByteArrayOutputStream().use { baos ->
                 if (usePng) {
                     scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
@@ -1490,7 +1496,7 @@ class AudioMetadataReader @Inject constructor(
 
     private fun findCachedArtworkFile(cacheKey: String): File? {
         for (ext in listOf("png", "jpg", "webp", "gif")) {
-            val candidate = File(metaCacheDir, "${cacheKey}_art.$ext")
+            val candidate = File(audioThumbsDir, "${cacheKey}_art.$ext")
             if (AudioMetadataNormalizer.isValidImageFile(candidate)) return candidate
         }
         return null
@@ -1498,6 +1504,7 @@ class AudioMetadataReader @Inject constructor(
 
     private fun isValidArtPath(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
+        if (!com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(path)) return false
         return AudioMetadataNormalizer.isValidImageFile(File(path))
     }
 

@@ -442,7 +442,7 @@ class GalleryScalePerformanceTest {
             widthPx = 288,
             heightPx = 288
         )
-        assertTrue(pureKey.startsWith("mediastore_thumb_v2_pure_unseen_item_"))
+        assertTrue(pureKey.startsWith("media_thumb_v2_PHOTO_LOCAL_pure_unseen_item_"))
         assertNull(DeviceMediaThumbnailFetcher.getKnownDiskKey("pure_unseen_item"))
         assertEquals(beforeSize, DeviceMediaThumbnailFetcher.knownThumbCacheSize())
 

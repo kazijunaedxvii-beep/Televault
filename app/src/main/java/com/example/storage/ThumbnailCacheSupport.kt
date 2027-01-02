@@ -17,11 +17,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Builds stable thumbnail cache keys anchored on Telegram's persistent unique file ID
- * (`file_unique_id` / `thumbnailRemoteFileId` / `telegramRemoteFileId`) and a fixed size bucket,
- * never on ephemeral or signed URLs that rotate/expire.
+ * Builds stable thumbnail and audio-artwork cache keys anchored on persistent unique IDs
+ * (`file_unique_id` / `thumbnailRemoteFileId` / `telegramRemoteFileId` / MediaStore ID)
+ * and namespaced strictly by media type and source type so thumbnails NEVER collide across
+ * photos, videos, audio tracks, local items, cloud items, or takeout imports.
  */
 object ThumbnailCacheKeyBuilder {
+
+    const val THUMB_CACHE_VERSION = 2
+    const val AUDIO_ART_CACHE_VERSION = 2
+    const val AUDIO_THUMBS_DIR_NAME = "audio_thumbs"
+    private const val PREFS_NAME = "televault_thumb_cache_migrations"
+    private const val KEY_PURGED_AUDIO_ART_V2 = "purged_audio_art_v2"
+    private const val KEY_PURGED_MEDIA_THUMB_V2 = "purged_media_thumb_v2"
 
     private val UNSAFE_TOKEN_CHARS = Regex("[^A-Za-z0-9._-]")
 
@@ -44,13 +52,63 @@ object ThumbnailCacheKeyBuilder {
         }
     }
 
+    /**
+     * Globally unique photo/video thumbnail cache key:
+     * `media_thumb_v2_${mediaType}_${sourceType}_${stableUniqueId}_${versionOrChecksum}`
+     */
+    fun buildMediaThumbKeyV2(
+        mediaType: String,
+        sourceType: String,
+        stableUniqueId: String,
+        versionOrChecksum: String,
+        sizeBucketPx: Int = 0
+    ): String {
+        val cleanMedia = sanitize(mediaType.uppercase(java.util.Locale.US), 16)
+        val cleanSource = sanitize(sourceType.uppercase(java.util.Locale.US), 16)
+        val cleanId = sanitize(stableUniqueId, 96)
+        val cleanVer = sanitize(versionOrChecksum, 96)
+        val base = "media_thumb_v${THUMB_CACHE_VERSION}_${cleanMedia}_${cleanSource}_${cleanId}_${cleanVer}"
+        return if (sizeBucketPx > 0) "${base}_s${normalizeSizeBucket(sizeBucketPx)}" else base
+    }
+
+    /**
+     * Isolated audio artwork cache key:
+     * `audio_art_v2_${storageSource}_${stableUniqueIdOrHash}`
+     */
+    fun buildAudioArtKeyV2(
+        storageSource: String,
+        stableUniqueIdOrHash: String,
+        sizeBucketPx: Int = 0
+    ): String {
+        val cleanSource = sanitize(storageSource.uppercase(java.util.Locale.US), 20)
+        val cleanId = sanitize(stableUniqueIdOrHash, 96)
+        val base = "audio_art_v${AUDIO_ART_CACHE_VERSION}_${cleanSource}_${cleanId}"
+        return if (sizeBucketPx > 0) "${base}_s${normalizeSizeBucket(sizeBucketPx)}" else base
+    }
+
+    /**
+     * Verifies a local artwork file path resides strictly inside TeleVault's isolated
+     * `audio_thumbs/` directory so gallery/vault photo thumbnails can never bleed into music UI.
+     */
+    fun isIsolatedAudioArtworkPath(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        val normalized = path.replace('\\', '/').lowercase(java.util.Locale.US)
+        if (!normalized.contains("/$AUDIO_THUMBS_DIR_NAME/")) return false
+        return !normalized.contains("/vault_thumbs/") &&
+            !normalized.contains("/dcim/") &&
+            !normalized.contains("/pictures/")
+    }
+
     fun buildStableThumbnailKey(
         thumbnailRemoteFileId: String?,
         telegramRemoteFileId: String?,
         channelId: Long,
         messageId: Long,
         versionNumber: Int,
-        sizeBucketPx: Int
+        sizeBucketPx: Int,
+        mediaType: String = "MEDIA",
+        sourceType: String = "CLOUD",
+        checksumPrefix: String = "nosha"
     ): String {
         val normalizedBucket = normalizeSizeBucket(sizeBucketPx)
         val stableId = when {
@@ -59,7 +117,13 @@ object ThumbnailCacheKeyBuilder {
             channelId != 0L || messageId > 0L -> "msg_${channelId}_${messageId}"
             else -> "unknown"
         }
-        return "thumb_${stableId}_v${versionNumber}_${normalizedBucket}"
+        return buildMediaThumbKeyV2(
+            mediaType = mediaType,
+            sourceType = sourceType,
+            stableUniqueId = stableId,
+            versionOrChecksum = "v${versionNumber}_${sanitize(checksumPrefix, 12)}",
+            sizeBucketPx = normalizedBucket
+        )
     }
 
     fun buildMicroThumbKey(
@@ -73,6 +137,52 @@ object ThumbnailCacheKeyBuilder {
             !thumbnailRemoteFileId.isNullOrBlank() -> "mini_t_${sanitize(thumbnailRemoteFileId, 64)}"
             !telegramRemoteFileId.isNullOrBlank() -> "mini_m_${sanitize(telegramRemoteFileId, 64)}"
             else -> ""
+        }
+    }
+
+    /**
+     * One-time safe purge of generated audio artwork cache files ONLY (never touches user media,
+     * cloud records, or Room tables).
+     */
+    fun purgeLegacyAudioArtworkCacheOnce(context: android.content.Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_PURGED_AUDIO_ART_V2, false)) return
+        runCatching {
+            val legacyMetaDir = File(context.cacheDir, "audio_meta")
+            if (legacyMetaDir.exists() && legacyMetaDir.isDirectory) {
+                legacyMetaDir.listFiles()?.forEach { file ->
+                    if (file.isFile && (file.name.contains("_art.") || file.name.endsWith(".jpg") || file.name.endsWith(".png") || file.name.endsWith(".webp"))) {
+                        file.delete()
+                    }
+                }
+            }
+            val isolatedDir = File(context.filesDir, AUDIO_THUMBS_DIR_NAME)
+            if (isolatedDir.exists() && isolatedDir.isDirectory) {
+                isolatedDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name != ".nomedia") {
+                        file.delete()
+                    }
+                }
+            }
+            prefs.edit().putBoolean(KEY_PURGED_AUDIO_ART_V2, true).apply()
+        }
+    }
+
+    /**
+     * One-time bump helper discarding only stale generated thumbnail disk cache files on upgrade
+     * to v2 namespaced keys (never touches user files or Room records).
+     */
+    fun purgeLegacyPhotoThumbCacheOnce(context: android.content.Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_PURGED_MEDIA_THUMB_V2, false)) return
+        runCatching {
+            val miniDir = File(context.filesDir, "vault_minithumbs")
+            if (miniDir.exists() && miniDir.isDirectory) {
+                miniDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.endsWith(".mini")) file.delete()
+                }
+            }
+            prefs.edit().putBoolean(KEY_PURGED_MEDIA_THUMB_V2, true).apply()
         }
     }
 }

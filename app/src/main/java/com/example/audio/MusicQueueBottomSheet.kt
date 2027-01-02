@@ -311,6 +311,7 @@ fun MusicQueueBottomSheet(
                         surfaceColor = flat.divider,
                         iconSize = 18.dp,
                         decodeMaxPx = 256,
+                        storageSource = currentTrack.sourceType.name,
                         modifier = Modifier.size(44.dp)
                     )
                     Spacer(Modifier.width(12.dp))
@@ -398,7 +399,8 @@ fun MusicQueueBottomSheet(
                 ) {
                     itemsIndexed(
                         items = upcomingTracks,
-                        key = { _, item -> item.id }
+                        key = { _, item -> "audio_${item.sourceType.name}_${item.id}" },
+                        contentType = { _, _ -> "audio_track" }
                     ) { idx, track ->
                         val liveMeta = playbackState.trackMetadataMap[track.id]
                         var dragOffsetY by remember(track.id) { mutableFloatStateOf(0f) }
@@ -487,6 +489,7 @@ fun MusicQueueBottomSheet(
                                 surfaceColor = flat.divider,
                                 iconSize = 18.dp,
                                 decodeMaxPx = 256,
+                                storageSource = track.sourceType.name,
                                 modifier = Modifier.size(42.dp)
                             )
 

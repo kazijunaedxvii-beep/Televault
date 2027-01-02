@@ -16,6 +16,7 @@ enum class ViewerScope {
     SCREENSHOTS,
     RECENT,
     ALBUM,
+    FOLDER,
     VIDEOS,
     DRIVE,
     VAULT

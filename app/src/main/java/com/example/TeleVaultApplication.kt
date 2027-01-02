@@ -87,6 +87,8 @@ class TeleVaultApplication : Application(), Configuration.Provider, ImageLoaderF
             }
             storageRepository.cleanupOrphanedUploadTempFiles()
             storageRepository.cleanupTemporaryViewingCachesOnStartup()
+            com.example.storage.ThumbnailCacheKeyBuilder.purgeLegacyAudioArtworkCacheOnce(this@TeleVaultApplication)
+            com.example.storage.ThumbnailCacheKeyBuilder.purgeLegacyPhotoThumbCacheOnce(this@TeleVaultApplication)
             storageRepository.reconcileInterruptedDownloadsOnStartup()
             storageRepository.evictThumbnailsIfExceedsCap(384L * 1024L * 1024L)
             backupScheduler.cancelMediaPreload()

@@ -1233,15 +1233,17 @@ fun MediaViewerScreen(
 
     val pagerItems = remember(files, file) {
         val distinctFiles = ViewerPaginationHelper.deduplicateById(files) { it.internalId }
+            .filterNot { it.isDeleted }
+        val activeNonDeleted = file?.takeUnless { it.isDeleted }
         when {
             distinctFiles.isNotEmpty() -> {
-                if (file != null && distinctFiles.none { it.internalId == file.internalId }) {
-                    listOf(file) + distinctFiles
+                if (activeNonDeleted != null && distinctFiles.none { it.internalId == activeNonDeleted.internalId }) {
+                    listOf(activeNonDeleted) + distinctFiles
                 } else {
                     distinctFiles
                 }
             }
-            file != null -> listOf(file)
+            activeNonDeleted != null -> listOf(activeNonDeleted)
             else -> emptyList()
         }
     }
@@ -1266,7 +1268,12 @@ fun MediaViewerScreen(
     // Keep pager aligned to committedActiveId across initial load AND genuine list reorders/inserts,
     // without snapping back during user swipes or metadata-only updates.
     LaunchedEffect(pagerItems, targetId) {
-        if (pagerItems.isEmpty()) return@LaunchedEffect
+        if (pagerItems.isEmpty()) {
+            if (hasAlignedInitialPage) {
+                onBack()
+            }
+            return@LaunchedEffect
+        }
         val currentIds = pagerItems.map { it.internalId }
         if (hasAlignedInitialPage && currentIds == lastAlignedIds) {
             return@LaunchedEffect
@@ -1341,9 +1348,10 @@ fun MediaViewerScreen(
         }
     }
 
-    val activeFile: CloudFileEntity? = file?.takeIf { it.internalId == committedActiveId }
+    val nonDeletedFile = file?.takeUnless { it.isDeleted }
+    val activeFile: CloudFileEntity? = nonDeletedFile?.takeIf { it.internalId == committedActiveId }
         ?: pagerItems.firstOrNull { it.internalId == committedActiveId }
-        ?: file
+        ?: nonDeletedFile
         ?: pagerItems.getOrNull(pagerState.currentPage)
     var isActivePageZoomed by remember { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }

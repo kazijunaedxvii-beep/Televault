@@ -79,7 +79,9 @@ import com.example.ui.theme.NeuProgressBar
 import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.RobotoLightFontFamily
+import com.example.core.util.MediaIdentityUtils
 import com.example.core.util.rememberVerifiedMediaFile
+import com.example.storage.ThumbnailCacheKeyBuilder
 import com.example.ui.theme.TeleVaultTheme
 import java.util.Locale
 
@@ -131,6 +133,25 @@ data class FolderPickerItem(
 
     val isDocument: Boolean
         get() = !isPhoto && !isVideo && !isAudio
+
+    val durationSeconds: Long
+        get() = when {
+            cloudFile != null && cloudFile.durationSeconds > 0L -> cloudFile.durationSeconds
+            deviceItem != null && deviceItem.durationMs > 0L -> deviceItem.durationMs / 1000L
+            else -> 0L
+        }
+}
+
+private fun formatPickerDuration(totalSeconds: Long): String {
+    if (totalSeconds <= 0L) return ""
+    val h = totalSeconds / 3600L
+    val m = (totalSeconds % 3600L) / 60L
+    val s = totalSeconds % 60L
+    return if (h > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(Locale.US, "%d:%02d", m, s)
+    }
 }
 
 /**
@@ -254,21 +275,36 @@ fun AddFilesToFolderPickerSheet(
     deviceMediaItems: List<DeviceMediaItem>,
     onRequestCloudThumb: (CloudFileEntity) -> Unit,
     onAddSelected: (existingCloudIds: List<String>, deviceUrisToUpload: List<Uri>) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialSourceFilter: FolderPickerSourceFilter = FolderPickerSourceFilter.ALL,
+    cloudMediaOnlyMode: Boolean = false
 ) {
     val colors = TeleVaultTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val gridState = rememberLazyGridState()
 
-    var sourceFilter by remember { mutableStateOf(FolderPickerSourceFilter.ALL) }
-    var categoryFilter by remember { mutableStateOf(FolderPickerMediaCategory.ALL) }
+    var sourceFilter by remember(folderId, initialSourceFilter, cloudMediaOnlyMode) {
+        mutableStateOf(if (cloudMediaOnlyMode) FolderPickerSourceFilter.CLOUD else initialSourceFilter)
+    }
+    var categoryFilter by remember(folderId, cloudMediaOnlyMode) {
+        mutableStateOf(FolderPickerMediaCategory.ALL)
+    }
     var sortOption by remember { mutableStateOf(FolderPickerSortOption.NEWEST) }
     var showSortMenu by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedKeys by remember(folderId) { mutableStateOf(setOf<String>()) }
 
-    val allItems = remember(cloudFiles, deviceMediaItems, folderId) {
-        FolderPickerDataBuilder.buildItems(cloudFiles, deviceMediaItems, folderId)
+    val allItems = remember(cloudFiles, deviceMediaItems, folderId, cloudMediaOnlyMode) {
+        val raw = FolderPickerDataBuilder.buildItems(
+            cloudFiles = cloudFiles,
+            deviceItems = if (cloudMediaOnlyMode) emptyList() else deviceMediaItems,
+            targetFolderId = folderId
+        )
+        if (cloudMediaOnlyMode) {
+            raw.filter { it.isCloudBackedUp && (it.isPhoto || it.isVideo) }
+        } else {
+            raw
+        }
     }
     val visibleItems = remember(allItems, sourceFilter, categoryFilter, searchQuery, sortOption) {
         FolderPickerDataBuilder.filterAndSort(allItems, sourceFilter, categoryFilter, searchQuery, sortOption)
@@ -324,7 +360,7 @@ fun AddFilesToFolderPickerSheet(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Add to $folderName",
+                        text = if (cloudMediaOnlyMode) "Select from cloud" else "Add to $folderName",
                         fontFamily = RobotoBoldFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 19.sp,
@@ -333,7 +369,11 @@ fun AddFilesToFolderPickerSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${allItems.count { it.isCloudBackedUp }} cloud • ${allItems.count { it.isOnDevice }} on device",
+                        text = if (cloudMediaOnlyMode) {
+                            "${allItems.count { it.isPhoto }} photos • ${allItems.count { it.isVideo }} videos → $folderName"
+                        } else {
+                            "${allItems.count { it.isCloudBackedUp }} cloud • ${allItems.count { it.isOnDevice }} on device"
+                        },
                         fontFamily = RobotoLightFontFamily,
                         fontSize = 12.sp,
                         color = colors.mutedText,
@@ -397,25 +437,38 @@ fun AddFilesToFolderPickerSheet(
                     .testTag("folder_picker_search_input")
             )
 
-            // Source filter chips
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-            ) {
-                FolderPickerSourceFilter.entries.forEach { filter ->
-                    NeuChip(
-                        label = filter.label,
-                        selected = sourceFilter == filter,
-                        onClick = { sourceFilter = filter },
-                        modifier = Modifier.testTag("folder_picker_source_${filter.name.lowercase(Locale.ROOT)}")
-                    )
+            // Source filter chips (hidden when launched strictly from "Select from cloud")
+            if (!cloudMediaOnlyMode) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    FolderPickerSourceFilter.entries.forEach { filter ->
+                        NeuChip(
+                            label = filter.label,
+                            selected = sourceFilter == filter,
+                            onClick = { sourceFilter = filter },
+                            modifier = Modifier.testTag("folder_picker_source_${filter.name.lowercase(Locale.ROOT)}")
+                        )
+                    }
                 }
             }
 
-            // Category filter + Select All / Clear row
+            // Category filter row (All / Photos / Videos in cloud picker mode)
+            val categoryChoices = remember(cloudMediaOnlyMode) {
+                if (cloudMediaOnlyMode) {
+                    listOf(
+                        FolderPickerMediaCategory.ALL,
+                        FolderPickerMediaCategory.PHOTOS,
+                        FolderPickerMediaCategory.VIDEOS
+                    )
+                } else {
+                    FolderPickerMediaCategory.entries
+                }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -424,7 +477,7 @@ fun AddFilesToFolderPickerSheet(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
-                FolderPickerMediaCategory.entries.forEach { cat ->
+                categoryChoices.forEach { cat ->
                     NeuChip(
                         label = cat.label,
                         selected = categoryFilter == cat,
@@ -613,7 +666,7 @@ fun AddFilesToFolderPickerSheet(
                             .testTag("folder_picker_add_confirm_button")
                     ) {
                         Text(
-                            text = "Add (${chosen.size})",
+                            text = if (cloudMediaOnlyMode) "Add to Folder" else "Add (${chosen.size})",
                             fontFamily = RobotoBoldFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
@@ -653,18 +706,43 @@ private fun FolderPickerTile(
         }
     }
 
-    val imageModel = remember(thumbFile?.absolutePath, device?.contentUriString, context) {
+    val imageModel = remember(
+        thumbFile?.absolutePath,
+        cloud?.internalId,
+        cloud?.versionNumber,
+        cloud?.sha256Hash,
+        device?.uniqueKey,
+        device?.dateModifiedSec,
+        device?.sizeBytes,
+        context
+    ) {
         when {
-            thumbFile != null -> ImageRequest.Builder(context)
-                .data(thumbFile)
-                .size(220, 220)
-                .crossfade(false)
-                .build()
-            device != null -> ImageRequest.Builder(context)
-                .data(device.contentUri())
-                .size(220, 220)
-                .crossfade(false)
-                .build()
+            thumbFile != null && cloud != null -> {
+                val cacheKey = MediaIdentityUtils.buildStableThumbnailCacheKey(cloud, 240)
+                ImageRequest.Builder(context)
+                    .data(thumbFile)
+                    .size(220, 220)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
+                    .crossfade(false)
+                    .build()
+            }
+            device != null -> {
+                val cacheKey = ThumbnailCacheKeyBuilder.buildMediaThumbKeyV2(
+                    mediaType = if (device.isVideo) "VIDEO" else "PHOTO",
+                    sourceType = "LOCAL",
+                    stableUniqueId = "${device.uniqueKey}_${device.mediaStoreId}",
+                    versionOrChecksum = "${device.dateModifiedSec}_${device.sizeBytes}",
+                    sizeBucketPx = 240
+                )
+                ImageRequest.Builder(context)
+                    .data(device.contentUri())
+                    .size(220, 220)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
+                    .crossfade(false)
+                    .build()
+            }
             else -> null
         }
     }
@@ -740,18 +818,18 @@ private fun FolderPickerTile(
             )
         }
 
-        // Selected check or "In folder" badge (top-right)
+        // Selected check or "Added" badge
         if (item.alreadyInFolder) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.65f))
+                    .background(Color.Black.copy(alpha = 0.72f))
                     .padding(vertical = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "In folder",
+                    text = "Added",
                     fontFamily = RobotoBoldFontFamily,
                     fontSize = 10.sp,
                     color = Color.White,
@@ -772,23 +850,34 @@ private fun FolderPickerTile(
             )
         }
 
-        // Video play pill (bottom-end)
+        // Video play/duration badge (bottom-end)
         if (item.isVideo && !item.alreadyInFolder) {
-            Box(
-                contentAlignment = Alignment.Center,
+            val durLabel = remember(item.durationSeconds) { formatPickerDuration(item.durationSeconds) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(5.dp)
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.62f))
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = if (durLabel.isNotEmpty()) 5.dp else 3.dp, vertical = 2.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "Video",
                     tint = Color.White,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(12.dp)
                 )
+                if (durLabel.isNotEmpty()) {
+                    Text(
+                        text = durLabel,
+                        fontFamily = RobotoBoldFontFamily,
+                        fontSize = 9.sp,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
