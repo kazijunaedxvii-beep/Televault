@@ -554,7 +554,8 @@ class ChannelSyncEngine @Inject constructor(
                         indexSnapshot.folders.forEach { f ->
                             if (!com.example.core.util.CloudHiddenFilter.isHiddenDotEntry(f.name)) {
                                 val prev = batchFolders[f.folderId] ?: existingFolders[f.folderId]
-                                if (prev == null || rec.messageId >= prev.telegramIndexMessageId) {
+                                val prevIndexMsgId = prev?.telegramIndexMessageId
+                                if (prevIndexMsgId == null || rec.messageId >= prevIndexMsgId) {
                                     batchFolders[f.folderId] = VirtualFolderEntity(
                                         folderId = f.folderId,
                                         name = f.name,
@@ -569,7 +570,8 @@ class ChannelSyncEngine @Inject constructor(
                         }
                         indexSnapshot.albums.forEach { a ->
                             val prev = batchAlbums[a.albumId] ?: existingAlbums[a.albumId]
-                            if (prev == null || rec.messageId >= prev.telegramIndexMessageId) {
+                            val prevIndexMsgId = prev?.telegramIndexMessageId
+                            if (prevIndexMsgId == null || rec.messageId >= prevIndexMsgId) {
                                 batchAlbums[a.albumId] = PhotoAlbumEntity(
                                     albumId = a.albumId,
                                     name = a.name,

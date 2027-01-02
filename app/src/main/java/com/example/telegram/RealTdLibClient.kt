@@ -491,7 +491,7 @@ class RealTdLibClient @Inject constructor(
             } else {
                 lastError = chatsResult.exceptionOrNull() ?: loadFailedNon404
             }
-            if (loadFailedNon404 != null && ids.isNullOrEmpty()) {
+            if (loadFailedNon404 != null && (ids == null || ids.isEmpty())) {
                 lastError = loadFailedNon404
             }
         }

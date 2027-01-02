@@ -79,8 +79,8 @@ import com.example.ui.theme.NeuProgressBar
 import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.RobotoLightFontFamily
+import com.example.core.util.rememberVerifiedMediaFile
 import com.example.ui.theme.TeleVaultTheme
-import com.example.ui.theme.rememberVerifiedMediaFile
 import java.util.Locale
 
 enum class FolderPickerSourceFilter(val label: String) {
