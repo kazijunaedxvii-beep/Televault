@@ -67,11 +67,16 @@ import com.example.ui.theme.NeuTextField
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.RobotoLightFontFamily
 import com.example.ui.theme.TeleVaultTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private sealed interface AddToFolderPendingAction {
-    data class ExistingFolder(val folder: VirtualFolderEntity) : AddToFolderPendingAction
+    data class ExistingFolder(
+        val folder: VirtualFolderEntity,
+        val overrideIds: List<String>? = null
+    ) : AddToFolderPendingAction
     data class CreateFolder(val name: String) : AddToFolderPendingAction
 }
 
@@ -107,21 +112,27 @@ fun AddToFolderBottomSheet(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lastFailedAction by remember { mutableStateOf<AddToFolderPendingAction?>(null) }
 
+    var activeJob by remember { mutableStateOf<Job?>(null) }
+
     val canAddBackedUp = partition.cloudIds.isNotEmpty()
     val isActionable = canAddBackedUp && !isSubmitting
 
     fun executeAction(action: AddToFolderPendingAction) {
         if (isSubmitting || !canAddBackedUp) return
+        val idsForCall = when (action) {
+            is AddToFolderPendingAction.ExistingFolder -> action.overrideIds ?: partition.cloudIds
+            is AddToFolderPendingAction.CreateFolder -> partition.cloudIds
+        }
         isSubmitting = true
         errorMessage = null
         lastFailedAction = action
         progressDone = 0
-        progressTotal = partition.cloudIds.size
+        progressTotal = idsForCall.size
         statusLabel = when (action) {
             is AddToFolderPendingAction.ExistingFolder -> "Adding to ${action.folder.name}..."
             is AddToFolderPendingAction.CreateFolder -> "Creating ${action.name}..."
         }
-        scope.launch {
+        activeJob = scope.launch {
             var finished = false
             val reportProgress: (Int, Int) -> Unit = { done, total ->
                 val targetLabel = when (action) {
@@ -138,25 +149,43 @@ fun AddToFolderBottomSheet(
                     }
                 }
             }
-            val result = when (action) {
-                is AddToFolderPendingAction.ExistingFolder -> onAddToExistingFolder(
-                    partition.cloudIds,
-                    action.folder.folderId,
-                    reportProgress
-                )
-                is AddToFolderPendingAction.CreateFolder -> onCreateFolderAndAdd(
-                    action.name,
-                    partition.cloudIds,
-                    reportProgress
-                )
+            val result = try {
+                when (action) {
+                    is AddToFolderPendingAction.ExistingFolder -> onAddToExistingFolder(
+                        idsForCall,
+                        action.folder.folderId,
+                        reportProgress
+                    )
+                    is AddToFolderPendingAction.CreateFolder -> onCreateFolderAndAdd(
+                        action.name,
+                        idsForCall,
+                        reportProgress
+                    )
+                }
+            } catch (_: CancellationException) {
+                finished = true
+                isSubmitting = false
+                statusLabel = null
+                errorMessage = "Cancelled. Any already-synced items were saved."
+                return@launch
             }
             finished = true
             isSubmitting = false
+            activeJob = null
             result.onSuccess { addResult ->
-                lastFailedAction = null
-                errorMessage = null
-                statusLabel = null
-                onSuccess(addResult, partition.unbackedCount)
+                if (addResult.failedIds.isNotEmpty() && !addResult.cancelled) {
+                    statusLabel = null
+                    lastFailedAction = AddToFolderPendingAction.ExistingFolder(
+                        folder = addResult.folder,
+                        overrideIds = addResult.failedIds
+                    )
+                    errorMessage = "Added ${addResult.addedCount}, ${addResult.failedIds.size} failed. Tap Retry to finish remaining items."
+                } else {
+                    lastFailedAction = null
+                    errorMessage = null
+                    statusLabel = null
+                    onSuccess(addResult, partition.unbackedCount)
+                }
             }.onFailure { err ->
                 statusLabel = null
                 errorMessage = err.message?.takeIf { it.isNotBlank() }
@@ -276,13 +305,36 @@ fun AddToFolderBottomSheet(
                         .padding(bottom = 12.dp)
                         .testTag("add_to_folder_progress")
                 ) {
-                    Text(
-                        text = statusLabel ?: "Updating folder...",
-                        fontFamily = RobotoBoldFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = colors.accent
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = statusLabel ?: "Updating folder...",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = colors.accent,
+                            modifier = Modifier.weight(1f)
+                        )
+                        NeuPillButton(
+                            onClick = {
+                                activeJob?.cancel()
+                                activeJob = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("add_to_folder_cancel_button")
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = colors.text
+                            )
+                        }
+                    }
                     if (progressTotal > 1 && progressDone > 0) {
                         NeuProgressBar(
                             progress = progressDone.toFloat() / progressTotal.coerceAtLeast(1).toFloat(),

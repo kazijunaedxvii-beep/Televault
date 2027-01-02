@@ -10,7 +10,9 @@ data class AddToFolderResult(
     val folder: VirtualFolderEntity,
     val addedCount: Int,
     val skippedAlreadyInFolderCount: Int = 0,
-    val failedIds: List<String> = emptyList()
+    val failedIds: List<String> = emptyList(),
+    val firstError: String? = null,
+    val cancelled: Boolean = false
 )
 
 /**
@@ -156,18 +158,32 @@ object AddToFolderHelper {
         folderName: String,
         addedCount: Int,
         skippedAlreadyInFolder: Int = 0,
-        skippedUnbacked: Int = 0
+        skippedUnbacked: Int = 0,
+        failedCount: Int = 0,
+        cancelled: Boolean = false
     ): String {
-        val extras = ArrayList<String>(2)
+        val extras = ArrayList<String>(3)
         if (skippedAlreadyInFolder > 0) {
             extras.add("$skippedAlreadyInFolder already in folder")
         }
         if (skippedUnbacked > 0) {
             extras.add("$skippedUnbacked not backed up skipped")
         }
+        if (failedCount > 0) {
+            extras.add("$failedCount failed")
+        }
+        if (cancelled) {
+            return if (addedCount > 0) {
+                "Cancelled — $addedCount added to $folderName"
+            } else {
+                "Cancelled adding to $folderName"
+            }
+        }
         return when {
-            addedCount == 0 && skippedAlreadyInFolder > 0 ->
+            addedCount == 0 && skippedAlreadyInFolder > 0 && failedCount == 0 ->
                 "Already in $folderName"
+            addedCount == 0 && failedCount > 0 ->
+                "Couldn't add $failedCount item(s) to $folderName"
             extras.isEmpty() ->
                 "Added to $folderName"
             else ->

@@ -33,9 +33,12 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ButtonDefaults
@@ -45,6 +48,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -96,7 +101,11 @@ fun TakeoutImportScreen(
     onPause: () -> Unit,
     onRetryFailed: () -> Unit,
     onResetReport: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    queueForCloudBackup: Boolean = false,
+    onToggleQueueForCloudBackup: (Boolean) -> Unit = {},
+    onCancel: () -> Unit = onPause,
+    onViewLibrary: () -> Unit = onBack
 ) {
     val context = LocalContext.current
     val palette = LocalVaultColors.current
@@ -106,9 +115,14 @@ fun TakeoutImportScreen(
         palette.mutedText.copy(alpha = 0.24f)
     }
     var reportFilter by remember { mutableStateOf(ReportFilter.ALL) }
+    var showErrorLog by remember { mutableStateOf(false) }
 
     val running = isWorkActive || job?.status == TakeoutJobStatus.RUNNING
-    val canResume = !running && job != null && (job.status == TakeoutJobStatus.PAUSED || job.status == TakeoutJobStatus.FAILED)
+    val canResume = !running && job != null && (
+        job.status == TakeoutJobStatus.PAUSED ||
+            job.status == TakeoutJobStatus.FAILED ||
+            job.status == TakeoutJobStatus.CANCELLED
+        )
     val effectiveSources = remember(selectedSources, job?.sourcesJson) {
         if (selectedSources.isNotEmpty()) {
             selectedSources
@@ -130,15 +144,18 @@ fun TakeoutImportScreen(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
                 }
-                val display = runCatching {
-                    DocumentFile.fromSingleUri(context, uri)?.name
-                }.getOrNull()?.takeIf { it.isNotBlank() }
+                val docFile = runCatching {
+                    DocumentFile.fromSingleUri(context, uri)
+                }.getOrNull()
+                val display = docFile?.name?.takeIf { it.isNotBlank() }
                     ?: uri.lastPathSegment?.substringAfterLast('/')
                     ?: "Takeout.zip"
+                val sizeBytes = docFile?.length()?.coerceAtLeast(0L) ?: 0L
                 TakeoutImportSource(
                     uriString = uri.toString(),
                     displayName = display,
-                    kind = TakeoutSourceKind.ZIP
+                    kind = TakeoutSourceKind.ZIP,
+                    sizeBytes = sizeBytes
                 )
             }
             withContext(Dispatchers.Main) {
@@ -301,14 +318,27 @@ fun TakeoutImportScreen(
                                             tint = palette.accent,
                                             modifier = Modifier.size(18.dp)
                                         )
-                                        Text(
-                                            text = src.displayName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.text,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = src.displayName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.text,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val subtitle = when {
+                                                src.sizeBytes > 0L -> formatTakeoutBytes(src.sizeBytes)
+                                                src.kind == TakeoutSourceKind.FOLDER -> "Folder (ZIPs or extracted photos)"
+                                                else -> "ZIP archive"
+                                            }
+                                            Text(
+                                                text = subtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.mutedText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         IconButton(
                                             onClick = { onRemoveSource(src.uriString) },
                                             enabled = !running,
@@ -326,6 +356,48 @@ fun TakeoutImportScreen(
                             }
                         }
 
+                        // Optional cloud backup queue toggle (DEFAULT: OFF)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.surfaceMuted)
+                                .clickable(enabled = !running) { onToggleQueueForCloudBackup(!queueForCloudBackup) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Queue imported media for Cloud Backup",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.text
+                                )
+                                Text(
+                                    text = if (queueForCloudBackup) {
+                                        "Imported files will also be queued for Telegram upload"
+                                    } else {
+                                        "Off by default — files stay local on device"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.mutedText
+                                )
+                            }
+                            Switch(
+                                checked = queueForCloudBackup,
+                                onCheckedChange = onToggleQueueForCloudBackup,
+                                enabled = !running,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = palette.onAccent,
+                                    checkedTrackColor = palette.accent,
+                                    uncheckedThumbColor = palette.mutedText,
+                                    uncheckedTrackColor = palette.cardColor
+                                ),
+                                modifier = Modifier.testTag("takeout_queue_cloud_backup_toggle")
+                            )
+                        }
+
                         // Primary action buttons
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -335,9 +407,10 @@ fun TakeoutImportScreen(
                             if (running) {
                                 Surface(
                                     shape = RoundedCornerShape(TeleVaultTheme.Radii.Pill),
-                                    color = palette.errorTint,
+                                    color = palette.surfaceMuted,
                                     tonalElevation = 0.dp,
                                     shadowElevation = 0.dp,
+                                    border = BorderStroke(1.dp, borderColor),
                                     modifier = Modifier
                                         .weight(1f)
                                         .defaultMinSize(minHeight = 48.dp)
@@ -348,11 +421,33 @@ fun TakeoutImportScreen(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.Center,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                                     ) {
-                                        Icon(Icons.Outlined.PauseCircle, contentDescription = null, tint = palette.onAccent, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Outlined.PauseCircle, contentDescription = null, tint = palette.text, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Pause Import", style = MaterialTheme.typography.labelLarge, color = palette.onAccent)
+                                        Text("Pause", style = MaterialTheme.typography.labelLarge, color = palette.text, maxLines = 1)
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(TeleVaultTheme.Radii.Pill),
+                                    color = palette.errorTint,
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clip(RoundedCornerShape(TeleVaultTheme.Radii.Pill))
+                                        .clickable(onClick = onCancel)
+                                        .testTag("takeout_cancel_button")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.Close, contentDescription = null, tint = palette.onAccent, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Cancel", style = MaterialTheme.typography.labelLarge, color = palette.onAccent, maxLines = 1)
                                     }
                                 }
                             } else {
@@ -429,15 +524,25 @@ fun TakeoutImportScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.padding(16.dp)
                         ) {
+                            val headerText = when {
+                                running && job.totalArchives > 0 && job.currentArchiveIndex > 0 ->
+                                    "${job.phase} • Archive ${job.currentArchiveIndex}/${job.totalArchives}"
+                                running -> "${job.phase}…"
+                                job.status == TakeoutJobStatus.COMPLETED -> "Import Complete"
+                                else -> "Import Report • ${job.status}"
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = if (running) "${job.phase}…" else "Import Report • ${job.status}",
+                                    text = headerText,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = palette.text
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 if (!running) {
                                     TextButton(
@@ -479,14 +584,33 @@ fun TakeoutImportScreen(
                                 )
                             }
 
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                TakeoutStatBox("Imported", job.importedCount.toString(), palette.accent, Modifier.weight(1f))
-                                TakeoutStatBox("Duplicates", job.duplicatesSkipped.toString(), palette.mutedText, Modifier.weight(1f))
-                                TakeoutStatBox("Sidecars", job.sidecarsMatched.toString(), palette.text, Modifier.weight(1f))
-                                TakeoutStatBox("Failed", job.failedCount.toString(), if (job.failedCount > 0) palette.errorTint else palette.mutedText, Modifier.weight(1f))
+                            if (job.status == TakeoutJobStatus.COMPLETED) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    TakeoutStatBox("Photos", job.photosImported.toString(), palette.accent, Modifier.weight(1f))
+                                    TakeoutStatBox("Videos", job.videosImported.toString(), palette.accent, Modifier.weight(1f))
+                                    TakeoutStatBox("Albums", job.albumsCreated.toString(), palette.text, Modifier.weight(1f))
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    TakeoutStatBox("Metadata", job.sidecarsMatched.toString(), palette.text, Modifier.weight(1f))
+                                    TakeoutStatBox("Duplicates", job.duplicatesSkipped.toString(), palette.mutedText, Modifier.weight(1f))
+                                    TakeoutStatBox("Failed", job.failedCount.toString(), if (job.failedCount > 0) palette.errorTint else palette.mutedText, Modifier.weight(1f))
+                                }
+                            } else {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    TakeoutStatBox("Imported", job.importedCount.toString(), palette.accent, Modifier.weight(1f))
+                                    TakeoutStatBox("Duplicates", job.duplicatesSkipped.toString(), palette.mutedText, Modifier.weight(1f))
+                                    TakeoutStatBox("Metadata", job.sidecarsMatched.toString(), palette.text, Modifier.weight(1f))
+                                    TakeoutStatBox("Failed", job.failedCount.toString(), if (job.failedCount > 0) palette.errorTint else palette.mutedText, Modifier.weight(1f))
+                                }
                             }
 
                             Text(
@@ -494,6 +618,93 @@ fun TakeoutImportScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
+
+                            val failedEntries = remember(entries) {
+                                entries.filter { it.status == TakeoutEntryStatus.FAILED }
+                            }
+                            if (!running && failedEntries.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.surfaceMuted)
+                                        .clickable { showErrorLog = !showErrorLog }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("takeout_error_log_toggle")
+                                ) {
+                                    Text(
+                                        text = "Errors & Skipped Log (${failedEntries.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = palette.errorTint
+                                    )
+                                    Icon(
+                                        imageVector = if (showErrorLog) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                        contentDescription = if (showErrorLog) "Collapse error log" else "Expand error log",
+                                        tint = palette.errorTint,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                androidx.compose.animation.AnimatedVisibility(visible = showErrorLog) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp)
+                                    ) {
+                                        failedEntries.take(25).forEach { err ->
+                                            Text(
+                                                text = "• ${err.displayName}: ${err.errorMessage ?: "Skipped"}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.errorTint
+                                            )
+                                        }
+                                        if (failedEntries.size > 25) {
+                                            Text(
+                                                text = "…and ${failedEntries.size - 25} more (filter by Failed below)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.mutedText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!running && job.status == TakeoutJobStatus.COMPLETED) {
+                                Surface(
+                                    shape = RoundedCornerShape(TeleVaultTheme.Radii.Pill),
+                                    color = palette.accent,
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clip(RoundedCornerShape(TeleVaultTheme.Radii.Pill))
+                                        .clickable(onClick = onViewLibrary)
+                                        .testTag("takeout_view_library_button")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.PhotoLibrary,
+                                            contentDescription = null,
+                                            tint = palette.onAccent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "View Library",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = palette.onAccent
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

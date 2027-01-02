@@ -323,7 +323,8 @@ class GalleryCacheFirstTest {
                 photoAlbumDao = db.photoAlbumDao(),
                 backupTrackedFileDao = db.backupTrackedFileDao(),
                 settingsRepository = settings,
-                tombstoneStore = tombstones
+                tombstoneStore = tombstones,
+                channelScanStateDao = db.channelScanStateDao()
             )
 
             // 1. New cloud photo arrives -> UP_TO_DATE with exact newItemKeys

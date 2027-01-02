@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -240,7 +241,15 @@ fun FilesScreen(
     onDeleteFiles: (List<String>) -> Unit,
     onRequestThumb: (CloudFileEntity) -> Unit = {},
     onToggleFavorite: (String) -> Unit = {},
-    onBackupLocalFile: (String) -> Unit = {}
+    onBackupLocalFile: (String) -> Unit = {},
+    deviceMediaItems: List<DeviceMediaItem> = emptyList(),
+    bulkTransferState: BulkFolderTransferState? = null,
+    onAddCloudItemsToFolder: (List<String>, VirtualFolderEntity) -> Unit = { ids, folder ->
+        onMoveFiles(ids, folder.folderId)
+    },
+    onCancelBulkTransfer: () -> Unit = {},
+    onRetryFailedBulkTransfer: () -> Unit = {},
+    onDismissBulkTransfer: () -> Unit = {}
 ) {
     val colors = TeleVaultTheme.colors
     var activeNavTab by rememberSaveable { mutableStateOf(FilesNavTab.FOLDER) }
@@ -527,6 +536,32 @@ fun FilesScreen(
                 searchQuery = searchQuery,
                 onSearchQueryChange = { searchQuery = it },
                 extraActions = {
+                    NeuPillButton(
+                        onClick = {
+                            moveIntoFolderTarget = currentFolderId?.let { foldersById[it] }
+                        },
+                        isAccent = true,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("folder_add_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add files to folder",
+                            tint = colors.onAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Add",
+                            fontFamily = RobotoBoldFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = colors.onAccent,
+                            maxLines = 1
+                        )
+                    }
                     NeuCircleButton(
                         onClick = onToggleGridView,
                         contentDescription = if (isGridView) "Switch to list view" else "Switch to grid view",
@@ -723,6 +758,15 @@ fun FilesScreen(
             showUpToDateConfirmation = false
         )
 
+        if (bulkTransferState != null) {
+            BulkFolderTransferBanner(
+                state = bulkTransferState,
+                onCancel = onCancelBulkTransfer,
+                onRetryFailed = onRetryFailedBulkTransfer,
+                onDismiss = onDismissBulkTransfer
+            )
+        }
+
         // Breadcrumbs & quick actions when inside a subfolder
         if (currentFolderId != null) {
             Row(
@@ -838,6 +882,34 @@ fun FilesScreen(
                         color = colors.mutedText,
                         textAlign = TextAlign.Center
                     )
+                    if (currentFolderId != null && searchQuery.isBlank()) {
+                        Spacer(Modifier.height(20.dp))
+                        NeuPillButton(
+                            onClick = {
+                                moveIntoFolderTarget = currentFolderId?.let { foldersById[it] }
+                            },
+                            isAccent = true,
+                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("folder_empty_add_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = colors.onAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Add files",
+                                fontFamily = RobotoBoldFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = colors.onAccent
+                            )
+                        }
+                    }
                 }
             }
         } else if (isGridView) {
@@ -2149,107 +2221,23 @@ fun FilesScreen(
     }
 
     moveIntoFolderTarget?.let { targetFolder ->
-        val candidates = remember(allFiles, targetFolder.folderId) {
-            allFiles.filter { it.folderId != targetFolder.folderId }
-        }
-        var pickedIds by remember(targetFolder.folderId) { mutableStateOf(setOf<String>()) }
-        NeuDialog(
-            onDismissRequest = { moveIntoFolderTarget = null },
-            title = "Move files into \"${targetFolder.name}\""
-        ) {
-            if (candidates.isEmpty()) {
-                Text(
-                    text = "No other files available to move into this folder.",
-                    fontFamily = RobotoBoldFontFamily,
-                    fontSize = 13.sp,
-                    color = colors.mutedText
-                )
-                Spacer(Modifier.height(14.dp))
-                NeuPillButton(
-                    onClick = { moveIntoFolderTarget = null },
-                    isAccent = true,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Done", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.onAccent)
+        AddFilesToFolderPickerSheet(
+            folderId = targetFolder.folderId,
+            folderName = targetFolder.name,
+            cloudFiles = allFiles,
+            deviceMediaItems = deviceMediaItems,
+            onRequestCloudThumb = onRequestThumb,
+            onAddSelected = { existingCloudIds, deviceUris ->
+                if (existingCloudIds.isNotEmpty()) {
+                    onAddCloudItemsToFolder(existingCloudIds, targetFolder)
                 }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .sizeIn(maxHeight = 280.dp)
-                ) {
-                    items(candidates, key = { it.internalId }) { file ->
-                        val checked = file.internalId in pickedIds
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    pickedIds = if (checked) pickedIds - file.internalId else pickedIds + file.internalId
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = {
-                                    pickedIds = if (checked) pickedIds - file.internalId else pickedIds + file.internalId
-                                }
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = file.originalFilename,
-                                    fontFamily = RobotoBoldFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    color = colors.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = HashUtils.formatBytes(file.fileSize),
-                                    fontFamily = RobotoBoldFontFamily,
-                                    fontSize = 11.sp,
-                                    color = colors.mutedText
-                                )
-                            }
-                        }
-                    }
+                if (deviceUris.isNotEmpty()) {
+                    onUploadDocuments(deviceUris, targetFolder.folderId)
                 }
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    NeuPillButton(
-                        onClick = { moveIntoFolderTarget = null },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Cancel", fontFamily = RobotoBoldFontFamily, fontWeight = FontWeight.Bold, color = colors.text)
-                    }
-                    NeuPillButton(
-                        onClick = {
-                            if (pickedIds.isNotEmpty()) {
-                                onMoveFiles(pickedIds.toList(), targetFolder.folderId)
-                            }
-                            moveIntoFolderTarget = null
-                        },
-                        isAccent = true,
-                        enabled = pickedIds.isNotEmpty(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            "Move (${pickedIds.size})",
-                            fontFamily = RobotoBoldFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.onAccent
-                        )
-                    }
-                }
-            }
-        }
+                moveIntoFolderTarget = null
+            },
+            onDismiss = { moveIntoFolderTarget = null }
+        )
     }
 }
 

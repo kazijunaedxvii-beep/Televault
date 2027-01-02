@@ -187,7 +187,8 @@ class SyncProgressAndSwipeViewerTest {
                 photoAlbumDao = db.photoAlbumDao(),
                 backupTrackedFileDao = db.backupTrackedFileDao(),
                 settingsRepository = settings,
-                tombstoneStore = tombstones
+                tombstoneStore = tombstones,
+                channelScanStateDao = db.channelScanStateDao()
             )
 
             // Launch full history reconstruction asynchronously while page 2 is gated
@@ -436,7 +437,8 @@ class SyncProgressAndSwipeViewerTest {
                 photoAlbumDao = db.photoAlbumDao(),
                 backupTrackedFileDao = db.backupTrackedFileDao(),
                 settingsRepository = settings,
-                tombstoneStore = tombstones
+                tombstoneStore = tombstones,
+                channelScanStateDao = db.channelScanStateDao()
             )
 
             val res = engine.reconstructFromChannelHistory(556L)
@@ -497,7 +499,8 @@ class SyncProgressAndSwipeViewerTest {
                 photoAlbumDao = db.photoAlbumDao(),
                 backupTrackedFileDao = db.backupTrackedFileDao(),
                 settingsRepository = settings,
-                tombstoneStore = tombstones
+                tombstoneStore = tombstones,
+                channelScanStateDao = db.channelScanStateDao()
             )
 
             // Partial response / message not confirmed deleted -> cached file MUST NOT be deleted

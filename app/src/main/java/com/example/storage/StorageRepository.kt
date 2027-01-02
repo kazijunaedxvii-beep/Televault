@@ -45,6 +45,7 @@ import com.example.database.VirtualFolderDao
 import com.example.database.VirtualFolderEntity
 import com.example.gallery.AddToFolderHelper
 import com.example.gallery.AddToFolderResult
+import com.example.gallery.BulkFolderExecutor
 import com.example.gallery.DefaultMediaComparator
 import com.example.gallery.MediaViewerMetadataHelper
 import com.example.search.ContentIndexer
@@ -435,6 +436,12 @@ class StorageRepository @Inject constructor(
                             ingestRemoteChannelMessage(event.message)
                         }
                     }
+                    is TdLibUpdateEvent.MessageEdited -> {
+                        val activeChannel = settingsRepository.getSnapshot().selectedChannelId
+                        if (activeChannel != null && event.message.chatId == activeChannel && !event.message.isSending) {
+                            ingestRemoteChannelMessage(event.message)
+                        }
+                    }
                     is TdLibUpdateEvent.ApiError,
                     is TdLibUpdateEvent.ProfileUpdated -> Unit
                 }
@@ -663,8 +670,8 @@ class StorageRepository @Inject constructor(
 
     fun observeAlbumFiles(albumId: String): Flow<List<CloudFileEntity>> =
         settingsRepository.settingsFlow.flatMapLatest { settings ->
-            val id = settings.selectedChannelId
-            if (id == null) flowOf(emptyList()) else cloudFileDao.observeFilesByAlbum(id, albumId)
+            val id = settings.selectedChannelId ?: 0L
+            cloudFileDao.observeFilesByAlbum(id, albumId)
         }
 
     fun observeFolders(): Flow<List<VirtualFolderEntity>> = virtualFolderDao.observeAllFolders()
@@ -4910,22 +4917,81 @@ class StorageRepository @Inject constructor(
         syncFileCaptionToTelegram(updated)
     }
 
-    suspend fun moveFilesToFolder(ids: List<String>, folderId: String?): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            for (id in ids) {
-                val entity = cloudFileDao.getFileById(id) ?: continue
-                val updated = entity.copy(folderId = folderId)
-                cloudFileDao.upsert(updated)
-                syncFileCaptionToTelegram(updated)
-            }
-            Result.success(Unit)
+    suspend fun moveFilesToFolder(
+        ids: List<String>,
+        folderId: String?,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<AddToFolderResult> = withContext(Dispatchers.IO) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        val folder = if (folderId != null) {
+            virtualFolderDao.getAllFolders().find { it.folderId == folderId }
+                ?: return@withContext Result.failure(IllegalArgumentException("Folder not found"))
+        } else {
+            VirtualFolderEntity(
+                folderId = "",
+                name = "Root Cloud Drive",
+                parentFolderId = null,
+                createdAt = 0L
+            )
+        }
+        if (distinctIds.isEmpty()) {
+            return@withContext Result.success(
+                AddToFolderResult(folder = folder, addedCount = 0, skippedAlreadyInFolderCount = 0)
+            )
         }
 
+        val entityById = HashMap<String, CloudFileEntity>(distinctIds.size)
+        for (chunk in distinctIds.chunked(400)) {
+            for (entity in cloudFileDao.getFilesByIds(chunk)) {
+                entityById[entity.internalId] = entity
+            }
+        }
+        val items = distinctIds.mapNotNull { entityById[it] }
+        val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+        val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+
+        val report = BulkFolderExecutor.execute(
+            items = items,
+            targetFolderId = folderId,
+            commitFolderBatch = { batchIds, targetId ->
+                cloudFileDao.bulkAssignFolder(batchIds, targetId)
+            },
+            syncRemoteItem = { updated ->
+                if (!networkMonitor.isOnline(wifiOnly = false)) {
+                    Result.failure(NetworkOfflineException("No internet connection. Connect and try again."))
+                } else {
+                    syncFileCaptionToTelegramCached(updated, foldersMap, albumsMap)
+                }
+            },
+            onProgress = onProgress
+        )
+
+        if (report.addedIds.isEmpty() && report.skippedAlreadyInFolderIds.isEmpty() && report.failedIds.isNotEmpty()) {
+            Result.failure(
+                IllegalStateException(report.firstError ?: "Couldn't move items to ${folder.name}")
+            )
+        } else {
+            Result.success(
+                AddToFolderResult(
+                    folder = folder,
+                    addedCount = report.addedIds.size,
+                    skippedAlreadyInFolderCount = report.skippedAlreadyInFolderIds.size,
+                    failedIds = report.failedIds,
+                    firstError = report.firstError,
+                    cancelled = report.cancelled
+                )
+            )
+        }
+    }
+
     /**
-     * Adds existing cloud-backed files to [folderId] without re-uploading, duplicating,
-     * or deleting originals. Skips items already in [folderId], checks connectivity before
-     * editing Telegram captions, persists each item only after Telegram confirms, and reports
-     * progress for large batches.
+     * Adds existing cloud-backed (or local-only) files to [folderId] without re-uploading,
+     * duplicating, or deleting originals. Supports unlimited bulk counts by:
+     * - Committing local-only items immediately via SQLite-safe chunked `@Transaction` updates.
+     * - Syncing remote Telegram captions with bounded concurrency, per-item timeouts,
+     *   FloodWait backoff, cached folder/album lookups, and full fault isolation so one failing
+     *   item never stalls or aborts the rest of the batch.
+     * - Preserving the original `folderId` for any item whose Telegram sync fails.
      */
     suspend fun addCloudItemsToFolder(
         ids: List<String>,
@@ -4933,7 +4999,8 @@ class StorageRepository @Inject constructor(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<AddToFolderResult> = withContext(Dispatchers.IO) {
         val distinctIds = ids.filter(String::isNotBlank).distinct()
-        val folder = virtualFolderDao.getAllFolders().find { it.folderId == folderId }
+        val allFolders = virtualFolderDao.getAllFolders()
+        val folder = allFolders.find { it.folderId == folderId }
             ?: return@withContext Result.failure(IllegalArgumentException("Folder not found"))
         if (distinctIds.isEmpty()) {
             return@withContext Result.success(
@@ -4947,24 +5014,15 @@ class StorageRepository @Inject constructor(
                 entityById[entity.internalId] = entity
             }
         }
-
-        var skippedAlready = 0
-        val toMove = ArrayList<CloudFileEntity>()
-        for (id in distinctIds) {
-            val entity = entityById[id] ?: continue
-            if (entity.folderId == folderId) {
-                skippedAlready++
-            } else {
-                toMove.add(entity)
-            }
-        }
+        val items = distinctIds.mapNotNull { entityById[it] }
+        val toMove = items.filter { it.folderId != folderId }
 
         if (toMove.isEmpty()) {
             return@withContext Result.success(
                 AddToFolderResult(
                     folder = folder,
                     addedCount = 0,
-                    skippedAlreadyInFolderCount = skippedAlready
+                    skippedAlreadyInFolderCount = items.size
                 )
             )
         }
@@ -4976,64 +5034,81 @@ class StorageRepository @Inject constructor(
             )
         }
 
-        val total = toMove.size
-        var addedCount = 0
-        val failedIds = ArrayList<String>()
-        var firstError: String? = null
-        onProgress(0, total)
+        val foldersMap = allFolders.associateBy { it.folderId }
+        val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
 
-        for ((index, entity) in toMove.withIndex()) {
-            val updated = entity.copy(folderId = folderId)
-            val isRemote = entity.telegramChannelId != 0L && entity.telegramMessageId > 0L
-            if (isRemote) {
-                val syncRes = syncFileCaptionToTelegram(updated)
-                if (syncRes.isSuccess) {
-                    cloudFileDao.upsert(updated)
-                    addedCount++
-                } else {
-                    failedIds.add(entity.internalId)
-                    if (firstError == null) {
-                        firstError = syncRes.exceptionOrNull()?.message ?: "Telegram sync failed"
-                    }
-                }
-            } else {
-                cloudFileDao.upsert(updated)
-                addedCount++
-            }
-            onProgress(index + 1, total)
+        val report = BulkFolderExecutor.execute(
+            items = items,
+            targetFolderId = folderId,
+            commitFolderBatch = { batchIds, targetId ->
+                cloudFileDao.bulkAssignFolder(batchIds, targetId)
+            },
+            syncRemoteItem = { updated ->
+                syncFileCaptionToTelegramCached(updated, foldersMap, albumsMap)
+            },
+            onProgress = onProgress
+        )
+
+        val totalAttempted = report.addedIds.size + report.failedIds.size
+        if (report.failedIds.isNotEmpty() && report.addedIds.isEmpty() && !report.cancelled) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    report.firstError ?: "Couldn't add items to ${folder.name}"
+                )
+            )
         }
-
-        if (failedIds.isNotEmpty()) {
-            val errMsg = if (failedIds.size == total) {
-                firstError ?: "Couldn't add items to ${folder.name}"
-            } else {
-                "Couldn't update ${failedIds.size} of $total item(s): ${firstError ?: "Telegram sync failed"}"
-            }
-            return@withContext Result.failure(IllegalStateException(errMsg))
+        if (report.failedIds.isNotEmpty() && totalAttempted > 0) {
+            return@withContext Result.success(
+                AddToFolderResult(
+                    folder = folder,
+                    addedCount = report.addedIds.size,
+                    skippedAlreadyInFolderCount = report.skippedAlreadyInFolderIds.size,
+                    failedIds = report.failedIds,
+                    firstError = report.firstError,
+                    cancelled = report.cancelled
+                )
+            )
         }
 
         Result.success(
             AddToFolderResult(
                 folder = folder,
-                addedCount = addedCount,
-                skippedAlreadyInFolderCount = skippedAlready
+                addedCount = report.addedIds.size,
+                skippedAlreadyInFolderCount = report.skippedAlreadyInFolderIds.size,
+                failedIds = report.failedIds,
+                firstError = report.firstError,
+                cancelled = report.cancelled
             )
         )
     }
 
     suspend fun assignFilesToAlbum(ids: List<String>, albumId: String?): Result<Unit> =
         withContext(Dispatchers.IO) {
-            for (id in ids) {
-                val entity = cloudFileDao.getFileById(id) ?: continue
-                val updated = entity.copy(albumId = albumId)
-                cloudFileDao.upsert(updated)
-                syncFileCaptionToTelegram(updated)
+            val distinctIds = ids.filter(String::isNotBlank).distinct()
+            if (distinctIds.isEmpty()) return@withContext Result.success(Unit)
+            val entityById = HashMap<String, CloudFileEntity>(distinctIds.size)
+            for (chunk in distinctIds.chunked(400)) {
+                for (entity in cloudFileDao.getFilesByIds(chunk)) {
+                    entityById[entity.internalId] = entity
+                }
             }
-            if (albumId != null && ids.isNotEmpty()) {
-                val existingAlbums = photoAlbumDao.getAllAlbums()
-                val album = existingAlbums.find { it.albumId == albumId }
+            val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+            val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+            val updatedList = distinctIds.mapNotNull { id ->
+                entityById[id]?.copy(albumId = albumId)
+            }
+            for (chunk in updatedList.chunked(400)) {
+                cloudFileDao.upsertAll(chunk)
+            }
+            for (updated in updatedList) {
+                if (updated.telegramChannelId != 0L && updated.telegramMessageId > 0L) {
+                    runCatching { syncFileCaptionToTelegramCached(updated, foldersMap, albumsMap) }
+                }
+            }
+            if (albumId != null && distinctIds.isNotEmpty()) {
+                val album = albumsMap[albumId]
                 if (album != null && album.coverFileId == null) {
-                    photoAlbumDao.upsert(album.copy(coverFileId = ids.first()))
+                    photoAlbumDao.upsert(album.copy(coverFileId = distinctIds.first()))
                     publishCloudIndexToTelegram()
                 }
             }
@@ -6347,6 +6422,14 @@ class StorageRepository @Inject constructor(
     suspend fun syncFileCaptionToTelegram(entity: CloudFileEntity): Result<Unit> {
         val foldersMap = virtualFolderDao.getAllFolders().associateBy { it.folderId }
         val albumsMap = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+        return syncFileCaptionToTelegramCached(entity, foldersMap, albumsMap)
+    }
+
+    suspend fun syncFileCaptionToTelegramCached(
+        entity: CloudFileEntity,
+        foldersMap: Map<String, VirtualFolderEntity>,
+        albumsMap: Map<String, PhotoAlbumEntity>
+    ): Result<Unit> {
         val payload = FileMetadataPayload(
             internalId = entity.internalId,
             originalFilename = entity.originalFilename,
@@ -6663,6 +6746,20 @@ class StorageRepository @Inject constructor(
                     dir.listFiles()?.forEach { child -> child.deleteRecursively() }
                 }
             }
+        }
+    }
+
+    /**
+     * Clears only in-memory caches when switching between channels so each channel's
+     * Room index (`cloud_files`) and first-scan progress (`channel_scan_states`) remain
+     * intact and re-opening a previously scanned channel loads instantly.
+     */
+    suspend fun clearInMemoryChannelCaches() = withContext(Dispatchers.IO) {
+        inFlightThumbs.clear()
+        runCatching {
+            com.example.core.util.VerifiedMediaPathCache.clear()
+            com.example.gallery.DeviceMediaThumbnailFetcher.clearInMemoryCaches()
+            context.imageLoader.memoryCache?.clear()
         }
     }
 

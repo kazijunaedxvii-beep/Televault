@@ -82,7 +82,8 @@ import com.example.gallery.AnalyticsRoute
 import com.example.gallery.AnalyticsScreen
 import com.example.gallery.AutoBackupScreen
 import com.example.gallery.BackupDashboardRoute
-import com.example.gallery.ChannelSetupScreen
+import com.example.gallery.ChannelsScreen
+import com.example.gallery.FirstScanScreen
 import com.example.gallery.CloudCategoryFilesScreen
 import com.example.gallery.CloudCategoryRoute
 import com.example.gallery.DefaultMediaComparator
@@ -134,8 +135,8 @@ import com.example.ui.theme.NeuDialog
 import com.example.ui.theme.NeuPillButton
 import com.example.ui.theme.RobotoBoldFontFamily
 import com.example.ui.theme.TeleVaultBrandColors
+import com.example.sync.FirstScanUiState
 import com.example.ui.theme.TeleVaultMotion
-import com.example.ui.theme.TeleVaultSplashScreen
 import androidx.compose.foundation.isSystemInDarkTheme
 import com.example.ui.theme.TeleVaultTheme
 import com.example.ui.theme.ThemePreference
@@ -201,7 +202,6 @@ class MainActivity : FragmentActivity() {
             }
             val effectiveThemePref = if (hasHydratedTheme) settings.themePreference else persistedTheme
             val resolvedPalette = vaultPaletteFor(effectiveThemePref, systemIsDark)
-            var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
             val originTracker = remember { TransferOriginTracker() }
 
             LaunchedEffect(Unit) {
@@ -213,7 +213,7 @@ class MainActivity : FragmentActivity() {
                 onDispose { disposeRefreshRate() }
             }
 
-            DisposableEffect(resolvedPalette, showLaunchSplash) {
+            DisposableEffect(resolvedPalette) {
                 val useDarkBars = resolvedPalette.isDark
                 val bgArgb = resolvedPalette.background.toArgb()
                 this@MainActivity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
@@ -243,12 +243,6 @@ class MainActivity : FragmentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         VaultBackdrop {
                             TeleVaultRoot(viewModel = viewModel)
-                        }
-                        if (showLaunchSplash) {
-                            TeleVaultSplashScreen(
-                                onFinished = { showLaunchSplash = false },
-                                modifier = Modifier.fillMaxSize()
-                            )
                         }
                     }
                 }
@@ -330,23 +324,58 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
         }
     }
 
+    val rootContext = LocalContext.current
+
     Box(modifier = Modifier.fillMaxSize()) {
         when (val currentAuth = authState) {
             is TelegramAuthState.Ready -> {
-                if (switchChannelRequested) {
-                    val channels by viewModel.channels.collectAsStateWithLifecycle()
-                    val isLoadingChannels by viewModel.isLoadingChannels.collectAsStateWithLifecycle()
-                    ChannelSetupScreen(
-                        channels = channels,
-                        isLoading = isLoadingChannels,
-                        canCancel = true,
-                        onRefresh = viewModel::refreshChannels,
+                val selectedChannelId = settings.selectedChannelId
+
+                if (selectedChannelId == null || switchChannelRequested) {
+                    val channelsUiState by viewModel.channelsUiState.collectAsStateWithLifecycle()
+                    LaunchedEffect(Unit) {
+                        if (!channelsUiState.hasLoaded && !channelsUiState.isLoading) {
+                            viewModel.refreshChannels()
+                        }
+                    }
+                    ChannelsScreen(
+                        state = channelsUiState,
+                        canCancel = selectedChannelId != null && switchChannelRequested,
+                        onRetry = viewModel::refreshChannels,
                         onSelectChannel = viewModel::selectChannel,
-                        onCreateChannel = viewModel::createPrivateChannel,
-                        onDisconnect = viewModel::disconnectTelegram,
                         onCancel = viewModel::cancelSwitchChannel
                     )
                 } else {
+                    val channelScanEntity by remember(selectedChannelId) {
+                        viewModel.observeChannelScanState(selectedChannelId)
+                    }.collectAsStateWithLifecycle(initialValue = null)
+
+                    val isSelectedChannelScanCompleted =
+                        channelScanEntity?.isCompleted == true ||
+                            AppSettingsRepository.isChannelScanCompletedSync(rootContext, selectedChannelId)
+
+                    if (!isSelectedChannelScanCompleted) {
+                        val liveScanState by viewModel.firstScanState.collectAsStateWithLifecycle()
+                        LaunchedEffect(selectedChannelId) {
+                            viewModel.startOrResumeInitialScan(selectedChannelId)
+                        }
+                        val displayScanState = liveScanState?.takeIf { it.channelId == selectedChannelId }
+                            ?: channelScanEntity?.let { entity ->
+                                FirstScanUiState.fromEntity(
+                                    entity = entity,
+                                    isScanning = entity.lastError == null,
+                                    errorMessage = entity.lastError
+                                )
+                            }
+                            ?: FirstScanUiState(
+                                channelId = selectedChannelId,
+                                isScanning = true
+                            )
+                        FirstScanScreen(
+                            state = displayScanState,
+                            onRetry = viewModel::retryInitialScan
+                        )
+                    } else {
                     val navController = rememberNavController()
                     var showUploadSheet by rememberSaveable { mutableStateOf(false) }
                     var shareTargetFile by remember { mutableStateOf<CloudFileEntity?>(null) }
@@ -882,6 +911,8 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val folders by viewModel.folders.collectAsStateWithLifecycle()
                                 val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
                                 val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+                                val deviceMediaItems by viewModel.deviceMediaItems.collectAsStateWithLifecycle()
+                                val bulkTransferState by viewModel.bulkFolderTransferState.collectAsStateWithLifecycle()
                                 val (_, storagePercent, storageDetail) = remember(allFiles) { computeStorageSummary(allFiles) }
 
                                 FilesScreen(
@@ -937,7 +968,13 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onUploadNewVersion = viewModel::uploadNewFileVersion,
                                     onDeleteFiles = viewModel::deleteFiles,
                                     onRequestThumb = viewModel::ensureThumbnail,
-                                    onBackupLocalFile = viewModel::backupLocalFile
+                                    onBackupLocalFile = viewModel::backupLocalFile,
+                                    deviceMediaItems = deviceMediaItems,
+                                    bulkTransferState = bulkTransferState,
+                                    onAddCloudItemsToFolder = viewModel::startBulkAddToFolder,
+                                    onCancelBulkTransfer = viewModel::cancelBulkFolderTransfer,
+                                    onRetryFailedBulkTransfer = viewModel::retryFailedBulkFolderTransfer,
+                                    onDismissBulkTransfer = viewModel::dismissBulkFolderTransferBanner
                                 )
                             }
 
@@ -972,6 +1009,7 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                 val takeoutEntries by viewModel.takeoutImportEntries.collectAsStateWithLifecycle()
                                 val takeoutActive by viewModel.takeoutImportActive.collectAsStateWithLifecycle()
                                 val takeoutSources by viewModel.takeoutSelectedSources.collectAsStateWithLifecycle()
+                                val takeoutQueueCloudBackup by viewModel.takeoutQueueCloudBackup.collectAsStateWithLifecycle()
                                 com.example.takeout.TakeoutImportScreen(
                                     job = takeoutJob,
                                     entries = takeoutEntries,
@@ -985,7 +1023,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                                     onResetReport = viewModel::resetTakeoutReport,
                                     onBack = {
                                         if (!navController.popBackStack()) navigateTopLevel(SettingsRoute)
-                                    }
+                                    },
+                                    queueForCloudBackup = takeoutQueueCloudBackup,
+                                    onToggleQueueForCloudBackup = viewModel::setTakeoutQueueCloudBackup,
+                                    onCancel = viewModel::cancelTakeoutImport,
+                                    onViewLibrary = { navigateTopLevel(HomeRoute) }
                                 )
                             }
 
@@ -1968,10 +2010,14 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                             )
                         }
                     }
+                    }
                 }
             }
 
-            else -> {
+            is TelegramAuthState.WaitApiCredentials,
+            is TelegramAuthState.WaitPhoneNumber,
+            is TelegramAuthState.WaitCode,
+            is TelegramAuthState.WaitPassword -> {
                 val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
                 val authFormError by viewModel.authFormError.collectAsStateWithLifecycle()
                 TelegramAuthScreen(
@@ -1985,6 +2031,11 @@ fun TeleVaultRoot(viewModel: VaultViewModel) {
                     onSubmitPassword = viewModel::submitTwoFactorPassword
                 )
             }
+
+            is TelegramAuthState.Uninitialized,
+            is TelegramAuthState.WaitTdlibParameters,
+            is TelegramAuthState.LoggingOut,
+            is TelegramAuthState.Closed -> Unit
         }
 
         val sharedImportProgress by viewModel.sharedImportProgress.collectAsStateWithLifecycle()

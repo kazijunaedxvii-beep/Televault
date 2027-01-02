@@ -6,6 +6,7 @@ import com.example.database.AudioMetadataDao
 import com.example.database.BackupFolderDao
 import com.example.database.BackupHistoryDao
 import com.example.database.BackupTrackedFileDao
+import com.example.database.ChannelScanStateDao
 import com.example.database.CloudDatabase
 import com.example.database.CloudDuplicateCheckpointDao
 import com.example.database.CloudDuplicateDeleteLogDao
@@ -54,7 +55,9 @@ object DatabaseModule {
                 CloudDatabase.MIGRATION_14_15,
                 CloudDatabase.MIGRATION_15_16,
                 CloudDatabase.MIGRATION_16_17,
-                CloudDatabase.MIGRATION_17_18
+                CloudDatabase.MIGRATION_17_18,
+                CloudDatabase.MIGRATION_18_19,
+                CloudDatabase.MIGRATION_19_20
             )
             .fallbackToDestructiveMigration()
             .build()
@@ -68,6 +71,9 @@ object DatabaseModule {
 
     @Provides
     fun providePhotoAlbumDao(db: CloudDatabase): PhotoAlbumDao = db.photoAlbumDao()
+
+    @Provides
+    fun provideMediaAlbumLinkDao(db: CloudDatabase): com.example.database.MediaAlbumLinkDao = db.mediaAlbumLinkDao()
 
     @Provides
     fun providePendingUploadDao(db: CloudDatabase): PendingUploadDao = db.pendingUploadDao()
@@ -104,6 +110,9 @@ object DatabaseModule {
 
     @Provides
     fun provideTakeoutImportDao(db: CloudDatabase): com.example.takeout.TakeoutImportDao = db.takeoutImportDao()
+
+    @Provides
+    fun provideChannelScanStateDao(db: CloudDatabase): ChannelScanStateDao = db.channelScanStateDao()
 }
 
 @Module

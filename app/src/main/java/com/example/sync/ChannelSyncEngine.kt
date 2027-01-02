@@ -2,8 +2,13 @@ package com.example.sync
 
 import androidx.compose.runtime.Immutable
 import com.example.core.prefs.AppSettingsRepository
+import com.example.core.util.CloudFileCategory
+import com.example.core.util.CloudFileClassifier
+import com.example.core.util.CloudHiddenFilter
 import com.example.core.util.MediaIdentityUtils
 import com.example.database.BackupTrackedFileDao
+import com.example.database.ChannelScanStateDao
+import com.example.database.ChannelScanStateEntity
 import com.example.database.CloudFileDao
 import com.example.database.CloudFileEntity
 import com.example.database.PhotoAlbumDao
@@ -19,7 +24,9 @@ import com.example.storage.MicroThumbnailStore
 import com.example.storage.ThumbnailCacheKeyBuilder
 import com.example.storage.VaultCloudManifestPayload
 import com.example.telegram.ChannelHistoryPage
+import com.example.telegram.TdLibException
 import com.example.telegram.TdLibGateway
+import com.example.telegram.TdLibRateLimitParser
 import com.example.telegram.TelegramMessageRecord
 import com.example.ui.theme.FolderColorPalette
 import kotlinx.coroutines.CancellationException
@@ -27,6 +34,9 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +47,7 @@ import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.coroutineContext
 
 enum class GallerySyncPhase {
     IDLE,
@@ -232,6 +243,119 @@ object SyncConflictResolver {
     }
 }
 
+enum class FirstScanBucket {
+    PHOTOS,
+    VIDEOS,
+    MUSIC,
+    DOCUMENTS,
+    OTHER
+}
+
+@Immutable
+data class FirstScanCounts(
+    val photos: Int = 0,
+    val videos: Int = 0,
+    val music: Int = 0,
+    val documents: Int = 0,
+    val other: Int = 0
+) {
+    val total: Int
+        get() = photos + videos + music + documents + other
+}
+
+object FirstScanCountHelper {
+    fun classifyCategoryBucket(mimeType: String?, fileName: String?): FirstScanBucket =
+        when (CloudFileClassifier.classifyMeta(mimeType, fileName)) {
+            CloudFileCategory.PHOTO -> FirstScanBucket.PHOTOS
+            CloudFileCategory.VIDEO -> FirstScanBucket.VIDEOS
+            CloudFileCategory.MUSIC -> FirstScanBucket.MUSIC
+            CloudFileCategory.DOCUMENT -> FirstScanBucket.DOCUMENTS
+            CloudFileCategory.ARCHIVE,
+            CloudFileCategory.OTHER -> FirstScanBucket.OTHER
+        }
+
+    fun computeCounts(bucketsByMessageId: Map<Long, FirstScanBucket>): FirstScanCounts {
+        var photos = 0
+        var videos = 0
+        var music = 0
+        var documents = 0
+        var other = 0
+        for (bucket in bucketsByMessageId.values) {
+            when (bucket) {
+                FirstScanBucket.PHOTOS -> photos++
+                FirstScanBucket.VIDEOS -> videos++
+                FirstScanBucket.MUSIC -> music++
+                FirstScanBucket.DOCUMENTS -> documents++
+                FirstScanBucket.OTHER -> other++
+            }
+        }
+        return FirstScanCounts(
+            photos = photos,
+            videos = videos,
+            music = music,
+            documents = documents,
+            other = other
+        )
+    }
+
+    fun isLikelyOfflineError(err: Throwable?): Boolean {
+        val msg = err?.message?.lowercase().orEmpty()
+        return msg.contains("network") ||
+            msg.contains("offline") ||
+            msg.contains("connection") ||
+            msg.contains("unreachable") ||
+            msg.contains("timeout") ||
+            msg.contains("socket") ||
+            msg.contains("dns") ||
+            msg.contains("unable to resolve") ||
+            msg.contains("failed to connect") ||
+            msg.contains("reset by peer")
+    }
+}
+
+@Immutable
+data class FirstScanUiState(
+    val channelId: Long = 0L,
+    val isScanning: Boolean = false,
+    val isCompleted: Boolean = false,
+    val totalFilesFound: Int = 0,
+    val photosCount: Int = 0,
+    val videosCount: Int = 0,
+    val musicCount: Int = 0,
+    val documentsCount: Int = 0,
+    val otherCount: Int = 0,
+    val rateLimitWaitSeconds: Long? = null,
+    val isOffline: Boolean = false,
+    val errorMessage: String? = null
+) {
+    companion object {
+        fun fromEntity(
+            entity: ChannelScanStateEntity,
+            isScanning: Boolean,
+            rateLimitWaitSeconds: Long? = null,
+            isOffline: Boolean = false,
+            errorMessage: String? = entity.lastError
+        ): FirstScanUiState {
+            val total = entity.photosCount + entity.videosCount +
+                entity.musicCount + entity.documentsCount + entity.otherCount
+            return FirstScanUiState(
+                channelId = entity.channelId,
+                isScanning = isScanning,
+                isCompleted = entity.isCompleted,
+                totalFilesFound = total,
+                photosCount = entity.photosCount,
+                videosCount = entity.videosCount,
+                musicCount = entity.musicCount,
+                documentsCount = entity.documentsCount,
+                otherCount = entity.otherCount,
+                rateLimitWaitSeconds = rateLimitWaitSeconds,
+                isOffline = isOffline,
+                errorMessage = errorMessage
+            )
+        }
+    }
+}
+
 /**
  * Reconstructs & continuously synchronizes the cloud index (files, nested folders, albums,
  * favorites, recycle bin, vault state, and multi-device conflict preservation) from Telegram
@@ -251,15 +375,342 @@ class ChannelSyncEngine @Inject constructor(
     private val photoAlbumDao: PhotoAlbumDao,
     private val backupTrackedFileDao: BackupTrackedFileDao,
     private val settingsRepository: AppSettingsRepository,
-    private val tombstoneStore: DeletedMediaTombstoneStore
+    private val tombstoneStore: DeletedMediaTombstoneStore,
+    private val channelScanStateDao: ChannelScanStateDao
 ) {
     private val syncMutex = Mutex()
     private val syncRequestVersion = java.util.concurrent.atomic.AtomicLong(0L)
     private val _syncState = MutableStateFlow(SyncProgressState())
     val syncState: StateFlow<SyncProgressState> = _syncState.asStateFlow()
 
+    private val _firstScanState = MutableStateFlow<FirstScanUiState?>(null)
+    val firstScanState: StateFlow<FirstScanUiState?> = _firstScanState.asStateFlow()
+
     private val _cloudVaultDiscovery = MutableStateFlow<CloudVaultDiscoveryState>(CloudVaultDiscoveryState.Unknown)
     val cloudVaultDiscovery: StateFlow<CloudVaultDiscoveryState> = _cloudVaultDiscovery.asStateFlow()
+
+    fun observeChannelScanState(channelId: Long): Flow<ChannelScanStateEntity?> =
+        channelScanStateDao.observeState(channelId)
+
+    suspend fun isChannelScanCompleted(channelId: Long): Boolean = withContext(Dispatchers.IO) {
+        channelScanStateDao.getState(channelId)?.isCompleted == true
+    }
+
+    suspend fun clearAllScanStates() = withContext(Dispatchers.IO) {
+        channelScanStateDao.clearAll()
+        _firstScanState.value = null
+    }
+
+    /**
+     * Scans the entire Telegram channel history page by page on first setup,
+     * persisting progress & exact deduplicated counts after every page so network
+     * drops, rate limits, and app restarts resume seamlessly from the last page.
+     *
+     * Marks [ChannelScanStateEntity.isCompleted] = true ONLY after the final page.
+     */
+    suspend fun runInitialChannelScan(
+        channelId: Long,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        onCompleted: (Long) -> Unit = {}
+    ): Result<ChannelScanStateEntity> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            val savedState = channelScanStateDao.getState(channelId)
+            if (savedState?.isCompleted == true) {
+                _firstScanState.value = FirstScanUiState.fromEntity(
+                    entity = savedState,
+                    isScanning = false,
+                    errorMessage = null
+                )
+                onCompleted(channelId)
+                return@withContext Result.success(savedState)
+            }
+
+            val existingEntities = cloudFileDao.getAllFilesForChannel(channelId)
+            val persistedById = existingEntities.associateByTo(HashMap(existingEntities.size * 2)) { it.internalId }
+            val existingByMsgId = existingEntities
+                .filter { it.telegramMessageId > 0L }
+                .associateByTo(HashMap(existingEntities.size * 2)) { it.telegramMessageId }
+            val existingFolders = virtualFolderDao.getAllFolders().associateBy { it.folderId }
+            val existingAlbums = photoAlbumDao.getAllAlbums().associateBy { it.albumId }
+            val countedBuckets = HashMap<Long, FirstScanBucket>(existingEntities.size * 2)
+
+            // Seed deduplicated message-ID -> bucket counts from already-persisted Room rows so resume
+            // after process death/offline retry never double-counts or loses prior progress.
+            val seedRows = cloudFileDao.getMessageIdAndMimeForChannel(channelId)
+            for (row in seedRows) {
+                if (row.telegramMessageId > 0L && !CloudHiddenFilter.isHiddenDotEntry(row.originalFilename)) {
+                    countedBuckets[row.telegramMessageId] =
+                        FirstScanCountHelper.classifyCategoryBucket(row.mimeType, row.originalFilename)
+                }
+            }
+
+            var fromMessageId = savedState?.resumeFromMessageId?.coerceAtLeast(0L) ?: 0L
+            var maxSeenMessageId = maxOf(
+                savedState?.maxSeenMessageId ?: 0L,
+                cloudFileDao.getMaxMessageIdForChannel(channelId) ?: 0L
+            )
+            val initialCounts = FirstScanCountHelper.computeCounts(countedBuckets)
+            val initialEntity = ChannelScanStateEntity(
+                channelId = channelId,
+                isCompleted = false,
+                resumeFromMessageId = fromMessageId,
+                maxSeenMessageId = maxSeenMessageId,
+                photosCount = initialCounts.photos,
+                videosCount = initialCounts.videos,
+                musicCount = initialCounts.music,
+                documentsCount = initialCounts.documents,
+                otherCount = initialCounts.other,
+                totalFilesFound = initialCounts.total,
+                lastError = null,
+                updatedAt = System.currentTimeMillis(),
+                completedAt = 0L
+            )
+            _firstScanState.value = FirstScanUiState.fromEntity(
+                entity = initialEntity,
+                isScanning = true,
+                rateLimitWaitSeconds = null,
+                isOffline = false,
+                errorMessage = null
+            )
+
+            while (true) {
+                coroutineContext.ensureActive()
+                val pageResult = tdLibGateway.getChatHistoryPage(
+                    chatId = channelId,
+                    fromMessageId = fromMessageId,
+                    limit = FULL_SYNC_PAGE_SIZE
+                )
+                if (pageResult.isFailure) {
+                    val err = pageResult.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    val tdErr = err as? TdLibException
+                    val waitSec = TdLibRateLimitParser.parseRetryAfterSeconds(
+                        code = tdErr?.code ?: -1,
+                        message = err?.message
+                    )
+                    if (waitSec != null) {
+                        val curCounts = FirstScanCountHelper.computeCounts(countedBuckets)
+                        _firstScanState.value = FirstScanUiState(
+                            channelId = channelId,
+                            isScanning = true,
+                            isCompleted = false,
+                            totalFilesFound = curCounts.total,
+                            photosCount = curCounts.photos,
+                            videosCount = curCounts.videos,
+                            musicCount = curCounts.music,
+                            documentsCount = curCounts.documents,
+                            otherCount = curCounts.other,
+                            rateLimitWaitSeconds = waitSec,
+                            isOffline = false,
+                            errorMessage = null
+                        )
+                        delayFn(waitSec * 1000L)
+                        coroutineContext.ensureActive()
+                        _firstScanState.value = _firstScanState.value?.copy(rateLimitWaitSeconds = null)
+                        continue
+                    }
+
+                    val offline = FirstScanCountHelper.isLikelyOfflineError(err)
+                    val curCounts = FirstScanCountHelper.computeCounts(countedBuckets)
+                    val pausedEntity = ChannelScanStateEntity(
+                        channelId = channelId,
+                        isCompleted = false,
+                        resumeFromMessageId = fromMessageId,
+                        maxSeenMessageId = maxSeenMessageId,
+                        photosCount = curCounts.photos,
+                        videosCount = curCounts.videos,
+                        musicCount = curCounts.music,
+                        documentsCount = curCounts.documents,
+                        otherCount = curCounts.other,
+                        totalFilesFound = curCounts.total,
+                        lastError = err?.message ?: if (offline) "You're offline" else "Scan failed",
+                        updatedAt = System.currentTimeMillis(),
+                        completedAt = 0L
+                    )
+                    channelScanStateDao.upsert(pausedEntity)
+                    _firstScanState.value = FirstScanUiState.fromEntity(
+                        entity = pausedEntity,
+                        isScanning = false,
+                        rateLimitWaitSeconds = null,
+                        isOffline = offline,
+                        errorMessage = pausedEntity.lastError
+                    )
+                    return@withContext Result.failure(err ?: IllegalStateException("Scan failed"))
+                }
+
+                val page = pageResult.getOrThrow()
+                val batchFolders = LinkedHashMap<String, VirtualFolderEntity>()
+                val batchAlbums = LinkedHashMap<String, PhotoAlbumEntity>()
+                val batchFiles = ArrayList<CloudFileEntity>(page.records.size)
+                val batchIdOwners = HashMap<String, Pair<Long, Long>>(page.records.size)
+
+                for (rec in page.records) {
+                    if (rec.messageId <= 0L) continue
+                    if (rec.messageId > maxSeenMessageId) {
+                        maxSeenMessageId = rec.messageId
+                    }
+                    val indexSnapshot = CloudMetadataCodec.decodeIndexMessage(rec.caption)
+                    if (indexSnapshot != null) {
+                        indexSnapshot.folders.forEach { f ->
+                            if (!com.example.core.util.CloudHiddenFilter.isHiddenDotEntry(f.name)) {
+                                val prev = batchFolders[f.folderId] ?: existingFolders[f.folderId]
+                                if (prev == null || rec.messageId >= prev.telegramIndexMessageId) {
+                                    batchFolders[f.folderId] = VirtualFolderEntity(
+                                        folderId = f.folderId,
+                                        name = f.name,
+                                        parentFolderId = f.parentFolderId,
+                                        createdAt = f.createdAt,
+                                        colorHex = f.colorHex,
+                                        telegramIndexMessageId = rec.messageId,
+                                        colorId = FolderColorPalette.normalizeId(f.colorId)
+                                    )
+                                }
+                            }
+                        }
+                        indexSnapshot.albums.forEach { a ->
+                            val prev = batchAlbums[a.albumId] ?: existingAlbums[a.albumId]
+                            if (prev == null || rec.messageId >= prev.telegramIndexMessageId) {
+                                batchAlbums[a.albumId] = PhotoAlbumEntity(
+                                    albumId = a.albumId,
+                                    name = a.name,
+                                    coverFileId = a.coverFileId,
+                                    createdAt = a.createdAt,
+                                    telegramIndexMessageId = rec.messageId
+                                )
+                            }
+                        }
+                        continue
+                    }
+                    if (CloudMetadataCodec.decodeVaultManifestText(rec.caption) != null ||
+                        CloudMetadataCodec.decodeVaultManifestFileCaption(rec.caption) != null
+                    ) {
+                        continue
+                    }
+                    if (rec.isSending || (rec.fileId == null && rec.remoteFileId == null)) {
+                        continue
+                    }
+                    val entity = mapMessageToEntity(
+                        msg = rec,
+                        channelId = channelId,
+                        existing = existingByMsgId[rec.messageId],
+                        existingByInternalId = persistedById,
+                        batchIdOwners = batchIdOwners
+                    ) ?: continue
+                    if (CloudHiddenFilter.isHiddenDotEntry(entity.originalFilename, entity.relativePath)) {
+                        continue
+                    }
+                    batchIdOwners[entity.internalId] = channelId to rec.messageId
+                    batchFiles.add(entity)
+                    if (entity.isDeleted) {
+                        countedBuckets.remove(entity.telegramMessageId)
+                    } else {
+                        countedBuckets[entity.telegramMessageId] =
+                            FirstScanCountHelper.classifyCategoryBucket(entity.mimeType, entity.originalFilename)
+                    }
+                }
+
+                if (batchFolders.isNotEmpty()) {
+                    virtualFolderDao.upsertAll(batchFolders.values.toList())
+                }
+                if (batchAlbums.isNotEmpty()) {
+                    photoAlbumDao.upsertAll(batchAlbums.values.toList())
+                }
+                if (batchFiles.isNotEmpty()) {
+                    val existingForBatch = batchFiles.mapNotNull { persistedById[it.internalId] }
+                    val changed = SyncConflictResolver.computeChangedEntities(
+                        existing = existingForBatch,
+                        merged = batchFiles
+                    )
+                    if (changed.isNotEmpty()) {
+                        cloudFileDao.upsertAll(changed)
+                        changed.forEach { saved ->
+                            persistedById[saved.internalId] = saved
+                            if (saved.telegramMessageId > 0L) {
+                                existingByMsgId[saved.telegramMessageId] = saved
+                            }
+                        }
+                    } else {
+                        batchFiles.forEach { saved ->
+                            persistedById[saved.internalId] = saved
+                            if (saved.telegramMessageId > 0L) {
+                                existingByMsgId[saved.telegramMessageId] = saved
+                            }
+                        }
+                    }
+                }
+
+                val oldestId = page.oldestRawMessageId
+                val isLastPage = page.rawCount == 0 || oldestId == null || oldestId == fromMessageId
+                val nextCursor = if (isLastPage) fromMessageId else oldestId
+                val pageCounts = FirstScanCountHelper.computeCounts(countedBuckets)
+                val nowMs = System.currentTimeMillis()
+
+                // Persist checkpoint BEFORE advancing to the next page; never mark complete early.
+                val progressEntity = ChannelScanStateEntity(
+                    channelId = channelId,
+                    isCompleted = false,
+                    resumeFromMessageId = nextCursor,
+                    maxSeenMessageId = maxSeenMessageId,
+                    photosCount = pageCounts.photos,
+                    videosCount = pageCounts.videos,
+                    musicCount = pageCounts.music,
+                    documentsCount = pageCounts.documents,
+                    otherCount = pageCounts.other,
+                    totalFilesFound = pageCounts.total,
+                    lastError = null,
+                    updatedAt = nowMs,
+                    completedAt = 0L
+                )
+                channelScanStateDao.upsert(progressEntity)
+                _firstScanState.value = FirstScanUiState.fromEntity(
+                    entity = progressEntity,
+                    isScanning = !isLastPage,
+                    rateLimitWaitSeconds = null,
+                    isOffline = false,
+                    errorMessage = null
+                )
+
+                if (isLastPage) {
+                    break
+                }
+                fromMessageId = nextCursor
+            }
+
+            val completedCounts = FirstScanCountHelper.computeCounts(countedBuckets)
+            val completedNowMs = System.currentTimeMillis()
+            val completedEntity = ChannelScanStateEntity(
+                channelId = channelId,
+                isCompleted = true,
+                resumeFromMessageId = 0L,
+                maxSeenMessageId = maxSeenMessageId,
+                photosCount = completedCounts.photos,
+                videosCount = completedCounts.videos,
+                musicCount = completedCounts.music,
+                documentsCount = completedCounts.documents,
+                otherCount = completedCounts.other,
+                totalFilesFound = completedCounts.total,
+                lastError = null,
+                updatedAt = completedNowMs,
+                completedAt = completedNowMs
+            )
+            channelScanStateDao.upsert(completedEntity)
+            settingsRepository.setLastSyncCursor(
+                channelId = channelId,
+                latestMessageId = maxSeenMessageId,
+                timestamp = completedNowMs,
+                forceLatest = true
+            )
+            onCompleted(channelId)
+            _firstScanState.value = FirstScanUiState.fromEntity(
+                entity = completedEntity,
+                isScanning = false,
+                rateLimitWaitSeconds = null,
+                isOffline = false,
+                errorMessage = null
+            )
+            Result.success(completedEntity)
+        }
+    }
 
     suspend fun discoverCloudVault(channelId: Long, forceRefresh: Boolean = false): CloudVaultDiscoveryState = withContext(Dispatchers.IO) {
         if (!forceRefresh) {

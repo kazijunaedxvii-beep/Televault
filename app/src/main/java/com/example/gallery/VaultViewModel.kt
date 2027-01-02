@@ -43,6 +43,7 @@ import com.example.database.BackupFileStatus
 import com.example.database.BackupFolderConfigEntity
 import com.example.database.BackupHistoryEntity
 import com.example.database.BackupTrackedFileEntity
+import com.example.database.ChannelScanStateEntity
 import com.example.database.CloudFileEntity
 import com.example.database.FileVersionEntity
 import com.example.database.MediaItemEntity
@@ -77,6 +78,8 @@ import com.example.share.SharedImportProgress
 import com.example.share.SharedMediaImportManager
 import com.example.sync.ChannelSyncEngine
 import com.example.sync.CloudVaultDiscoveryState
+import com.example.sync.FirstScanCountHelper
+import com.example.sync.FirstScanUiState
 import com.example.sync.SyncProgressState
 import com.example.telegram.ConnectionStatus
 import com.example.telegram.TdLibGateway
@@ -727,6 +730,7 @@ class VaultViewModel @Inject constructor(
     private var autoBackupRefreshJob: Job? = null
 
     val syncState: StateFlow<SyncProgressState> = channelSyncEngine.syncState
+    val firstScanState: StateFlow<FirstScanUiState?> = channelSyncEngine.firstScanState
     val downloadProgress: StateFlow<Map<Int, Float>> = storageRepository.activeDownloadProgress
     val uploadProgress: StateFlow<Map<String, Float>> = storageRepository.activeUploadProgress
 
@@ -735,6 +739,12 @@ class VaultViewModel @Inject constructor(
 
     private val _isLoadingChannels = MutableStateFlow(false)
     val isLoadingChannels: StateFlow<Boolean> = _isLoadingChannels.asStateFlow()
+
+    private val _channelsUiState = MutableStateFlow(ChannelsUiState())
+    val channelsUiState: StateFlow<ChannelsUiState> = _channelsUiState.asStateFlow()
+
+    private var initialScanJob: Job? = null
+    private var initialScanChannelId: Long? = null
 
     private val _isAuthBusy = MutableStateFlow(false)
     val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
@@ -874,16 +884,17 @@ class VaultViewModel @Inject constructor(
                         val snap = settingsRepository.getSnapshot()
                         refreshAutoBackupFolders()
                         if (snap.selectedChannelId == null) {
-                            refreshChannelsSilentOnStartup()
+                            refreshChannels()
                         } else {
                             val selectedChannelId = snap.selectedChannelId
                             launch(Dispatchers.IO) {
                                 channelSyncEngine.discoverCloudVault(selectedChannelId, forceRefresh = false)
                             }
-                            if (!channelSyncEngine.hasCachedSyncState(selectedChannelId)) {
-                                syncChannelHistory()
-                            } else {
+                            if (channelSyncEngine.isChannelScanCompleted(selectedChannelId)) {
+                                AppSettingsRepository.markChannelScanCompletedSync(context, selectedChannelId)
                                 channelSyncEngine.syncIncremental()
+                            } else {
+                                startOrResumeInitialScan(selectedChannelId)
                             }
                             if (!snap.backupPaused) {
                                 launch(Dispatchers.IO) {
@@ -1174,35 +1185,62 @@ class VaultViewModel @Inject constructor(
         }
     }
 
-    fun refreshChannels() {
-        viewModelScope.launch {
-            _isLoadingChannels.value = true
-            authManager.listChannels()
-                .onSuccess { _channels.value = it }
-                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Failed to load channels") }
-            _isLoadingChannels.value = false
+    fun observeChannelScanState(channelId: Long): Flow<ChannelScanStateEntity?> =
+        channelSyncEngine.observeChannelScanState(channelId)
+
+    fun startOrResumeInitialScan(channelId: Long) {
+        if (initialScanChannelId == channelId && initialScanJob?.isActive == true) {
+            return
+        }
+        initialScanJob?.cancel()
+        initialScanChannelId = channelId
+        initialScanJob = viewModelScope.launch {
+            channelSyncEngine.runInitialChannelScan(
+                channelId = channelId,
+                onCompleted = { completedId ->
+                    AppSettingsRepository.markChannelScanCompletedSync(context, completedId)
+                }
+            )
         }
     }
 
-    private fun refreshChannelsSilentOnStartup() {
-        viewModelScope.launch(Dispatchers.IO) {
+    fun retryInitialScan() {
+        val channelId = settings.value.selectedChannelId ?: initialScanChannelId ?: return
+        initialScanJob?.cancel()
+        initialScanChannelId = null
+        startOrResumeInitialScan(channelId)
+    }
+
+    fun refreshChannels() {
+        viewModelScope.launch {
+            _isLoadingChannels.value = true
+            _channelsUiState.value = _channelsUiState.value.copy(
+                isLoading = true,
+                isOffline = false,
+                errorMessage = null
+            )
             authManager.listChannels()
                 .onSuccess { list ->
                     _channels.value = list
-                    val snap = settingsRepository.getSnapshot()
-                    if (snap.selectedChannelId == null) {
-                        val existingVault = list.firstOrNull { ch ->
-                            ch.title.contains("televault", ignoreCase = true)
-                        }
-                        if (existingVault != null) {
-                            authManager.selectAndVerifyChannel(existingVault.chatId)
-                                .onSuccess { info ->
-                                    channelSyncEngine.reconstructFromChannelHistory(info.chatId)
-                                    backupFolderMonitor.triggerImmediateReconciliation()
-                                }
-                        }
-                    }
+                    _channelsUiState.value = ChannelsUiState(
+                        channels = list,
+                        isLoading = false,
+                        hasLoaded = true,
+                        isOffline = false,
+                        errorMessage = null
+                    )
                 }
+                .onFailure { err ->
+                    val offline = FirstScanCountHelper.isLikelyOfflineError(err)
+                    _channelsUiState.value = ChannelsUiState(
+                        channels = _channels.value,
+                        isLoading = false,
+                        hasLoaded = true,
+                        isOffline = offline,
+                        errorMessage = err.message ?: "Couldn't load channels"
+                    )
+                }
+            _isLoadingChannels.value = false
         }
     }
 
@@ -1213,14 +1251,23 @@ class VaultViewModel @Inject constructor(
             authManager.selectAndVerifyChannel(chatId)
                 .onSuccess { info ->
                     if (previousChannelId != null && previousChannelId != info.chatId) {
+                        initialScanJob?.cancel()
+                        initialScanChannelId = null
                         channelSyncEngine.resetSyncState()
-                        storageRepository.clearChannelCloudCaches()
+                        // Preserve every channel's Room index & scan progress across switches.
+                        storageRepository.clearInMemoryChannelCaches()
                         mediaRepository.clearCloudOnlyCache()
                         localMediaHashCache.clear()
                     }
                     _switchChannelRequested.value = false
-                    _snackbarEvents.tryEmit("Connected to ${info.title}")
-                    channelSyncEngine.reconstructFromChannelHistory(info.chatId)
+                    if (channelSyncEngine.isChannelScanCompleted(info.chatId)) {
+                        AppSettingsRepository.markChannelScanCompletedSync(context, info.chatId)
+                        launch(Dispatchers.IO) {
+                            channelSyncEngine.syncIncremental()
+                        }
+                    } else {
+                        startOrResumeInitialScan(info.chatId)
+                    }
                     launch(Dispatchers.IO) {
                         channelSyncEngine.discoverCloudVault(info.chatId, forceRefresh = true)
                     }
@@ -2341,10 +2388,58 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    private val bulkFolderTransferCoordinator by lazy {
+        BulkFolderTransferCoordinator(
+            scope = viewModelScope,
+            executeAdd = { ids, folderId, onProgress ->
+                storageRepository.addCloudItemsToFolder(ids, folderId, onProgress)
+            },
+            onFinished = { state ->
+                if (state.isComplete && state.failedIds.isEmpty()) {
+                    _snackbarEvents.tryEmit(state.phaseLabel)
+                }
+            }
+        )
+    }
+
+    val bulkFolderTransferState: StateFlow<BulkFolderTransferState?>
+        get() = bulkFolderTransferCoordinator.state
+
+    fun startBulkAddToFolder(ids: List<String>, folder: VirtualFolderEntity) {
+        bulkFolderTransferCoordinator.start(ids = ids, folder = folder)
+    }
+
+    fun cancelBulkFolderTransfer() {
+        bulkFolderTransferCoordinator.cancel()
+    }
+
+    fun retryFailedBulkFolderTransfer() {
+        bulkFolderTransferCoordinator.retryFailed()
+    }
+
+    fun dismissBulkFolderTransferBanner() {
+        bulkFolderTransferCoordinator.dismiss()
+    }
+
     fun moveFilesToFolder(ids: List<String>, folderId: String?) {
+        val distinctIds = ids.filter(String::isNotBlank).distinct()
+        if (distinctIds.isEmpty()) return
+        if (folderId != null) {
+            val targetFolder = folders.value.find { it.folderId == folderId }
+            if (targetFolder != null) {
+                bulkFolderTransferCoordinator.start(ids = distinctIds, folder = targetFolder)
+                return
+            }
+        }
         viewModelScope.launch {
-            storageRepository.moveFilesToFolder(ids, folderId)
-                .onSuccess { _snackbarEvents.tryEmit("Moved ${ids.size} item(s)") }
+            storageRepository.moveFilesToFolder(distinctIds, folderId)
+                .onSuccess { res ->
+                    if (res.failedIds.isNotEmpty()) {
+                        _snackbarEvents.tryEmit("Moved ${res.addedCount}, ${res.failedIds.size} failed")
+                    } else {
+                        _snackbarEvents.tryEmit("Moved ${res.addedCount} item(s)")
+                    }
+                }
                 .onFailure { _snackbarEvents.tryEmit(it.message ?: "Move failed") }
         }
     }
@@ -4228,8 +4323,12 @@ class VaultViewModel @Inject constructor(
         viewModelScope.launch {
             lockVault(silent = true)
             backupScheduler.schedulePeriodicBackup(false, true)
+            initialScanJob?.cancel()
+            initialScanChannelId = null
             localMediaHashCache.clear()
             channelSyncEngine.resetSyncState()
+            channelSyncEngine.clearAllScanStates()
+            AppSettingsRepository.clearCompletedChannelScansSync(context)
             deviceMediaRepository.clearCachedMetadata()
             mediaRepository.clearAllMediaCache()
             authManager.disconnectAccount()
@@ -4244,6 +4343,13 @@ class VaultViewModel @Inject constructor(
         MutableStateFlow<List<com.example.takeout.TakeoutImportSource>>(emptyList())
     val takeoutSelectedSources: StateFlow<List<com.example.takeout.TakeoutImportSource>> =
         _takeoutSelectedSources.asStateFlow()
+
+    private val _takeoutQueueCloudBackup = MutableStateFlow(false)
+    val takeoutQueueCloudBackup: StateFlow<Boolean> = _takeoutQueueCloudBackup.asStateFlow()
+
+    fun setTakeoutQueueCloudBackup(enabled: Boolean) {
+        _takeoutQueueCloudBackup.value = enabled
+    }
 
     val takeoutImportJob: StateFlow<com.example.takeout.TakeoutImportJobEntity?> =
         takeoutImportDao.observeLatestJob()
@@ -4306,12 +4412,14 @@ class VaultViewModel @Inject constructor(
                 return@launch
             }
             val encoded = com.example.takeout.TakeoutImportSource.encodeList(sources)
+            val queueBackup = _takeoutQueueCloudBackup.value
             val canReuseLatest = latest != null &&
                 latest.sourcesJson == encoded &&
                 latest.status != com.example.takeout.TakeoutJobStatus.COMPLETED
             val job = if (canReuseLatest && latest != null) {
                 latest.copy(
                     status = com.example.takeout.TakeoutJobStatus.RUNNING,
+                    queueForCloudBackup = queueBackup,
                     lastError = null,
                     updatedAt = System.currentTimeMillis()
                 )
@@ -4322,7 +4430,8 @@ class VaultViewModel @Inject constructor(
                     phase = com.example.takeout.TakeoutJobPhase.SCANNING_SIDECARS,
                     sourcesJson = encoded,
                     startedAt = System.currentTimeMillis(),
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    queueForCloudBackup = queueBackup
                 )
             }
             takeoutImportDao.upsertJob(job)
@@ -4343,6 +4452,21 @@ class VaultViewModel @Inject constructor(
                     )
                 )
             }
+        }
+    }
+
+    fun cancelTakeoutImport() {
+        viewModelScope.launch {
+            takeoutImportDao.getLatestJob()?.let { job ->
+                takeoutImportDao.upsertJob(
+                    job.copy(
+                        status = com.example.takeout.TakeoutJobStatus.CANCELLED,
+                        currentItemName = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            takeoutImportScheduler.cancelImport()
         }
     }
 

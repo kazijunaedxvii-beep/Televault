@@ -1,7 +1,9 @@
 package com.example.takeout
 
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -16,7 +18,9 @@ data class TakeoutSidecarMetadata(
     val takenTimestampMs: Long?,
     val latitude: Double?,
     val longitude: Double?,
-    val altitude: Double?
+    val altitude: Double?,
+    val people: List<String> = emptyList(),
+    val favorited: Boolean = false
 ) {
     val hasGps: Boolean
         get() = latitude != null && longitude != null &&
@@ -24,7 +28,7 @@ data class TakeoutSidecarMetadata(
             latitude in -90.0..90.0 && longitude in -180.0..180.0
 
     fun toExifSummary(): String? {
-        val parts = ArrayList<String>(3)
+        val parts = ArrayList<String>(5)
         if (takenTimestampMs != null && takenTimestampMs > 0L) {
             val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
                 timeZone = TimeZone.getDefault()
@@ -37,6 +41,9 @@ data class TakeoutSidecarMetadata(
         val cleanDesc = description?.trim()?.replace('\n', ' ')
         if (!cleanDesc.isNullOrEmpty()) {
             parts.add(cleanDesc.take(120))
+        }
+        if (people.isNotEmpty()) {
+            parts.add("People: ${people.take(5).joinToString(", ")}")
         }
         return if (parts.isEmpty()) null else parts.joinToString(" • ")
     }
@@ -69,17 +76,26 @@ class TakeoutSidecarIndex {
     private val byFolderEntries = HashMap<String, MutableList<Pair<String, TakeoutSidecarMetadata>>>()
     private val allEntriesByName = HashMap<String, MutableList<Pair<String, TakeoutSidecarMetadata>>>()
     private val albumTitlesByFolder = HashMap<String, String>()
+    private val albumDescriptionsByFolder = HashMap<String, String>()
 
     val sidecarCount: Int get() = byGlobalKey.size
 
     fun registerAlbumMetadata(entryPath: String, jsonText: String) {
         val folder = TakeoutSidecarMatcher.parentFolderNormalized(entryPath)
-        val title = runCatching {
-            JSONObject(jsonText).optString("title").trim()
-        }.getOrNull()
-        if (!title.isNullOrEmpty()) {
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return
+        val title = obj.optString("title").trim()
+        if (title.isNotEmpty()) {
             albumTitlesByFolder[folder] = title
         }
+        val desc = obj.optString("description").trim()
+        if (desc.isNotEmpty()) {
+            albumDescriptionsByFolder[folder] = desc
+        }
+    }
+
+    fun resolveAlbumDescription(mediaEntryPath: String): String? {
+        val folder = TakeoutSidecarMatcher.parentFolderNormalized(mediaEntryPath)
+        return albumDescriptionsByFolder[folder]
     }
 
     fun registerSidecar(entryPath: String, jsonText: String): Boolean {
@@ -179,7 +195,27 @@ class TakeoutSidecarIndex {
             }
         }
 
-        // 5. Cross-ZIP truncated prefix match when filename is long (>= 24 chars)
+        // 5. Live Photo / Motion Photo video fallback: match companion still image sidecar in same folder
+        if (TakeoutSidecarMatcher.isVideoEntry(fileName)) {
+            val dotIdx = fileName.lastIndexOf('.')
+            val rawStem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+            val (stemNoDup, dupIdx) = TakeoutSidecarMatcher.splitDuplicateSuffix(rawStem)
+            val stemClean = TakeoutSidecarMatcher.stripEditedSuffix(stemNoDup).lowercase(Locale.ROOT)
+            val stillExtensions = listOf(".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp")
+            for (ext in stillExtensions) {
+                byFolderAndKey[SidecarLookupKey(folder, "$stemClean$ext", dupIdx)]?.let { return it }
+                byFolderAndTitle[SidecarLookupKey(folder, "$stemClean$ext", dupIdx)]?.let { return it }
+                if (dupIdx.isNotEmpty()) {
+                    byFolderAndKey[SidecarLookupKey(folder, "$stemClean$ext", "")]?.let { return it }
+                    byFolderAndTitle[SidecarLookupKey(folder, "$stemClean$ext", "")]?.let { return it }
+                }
+            }
+            // Extensionless stem in same folder
+            byFolderAndKey[SidecarLookupKey(folder, stemClean, dupIdx)]?.let { return it }
+            byFolderAndTitle[SidecarLookupKey(folder, stemClean, dupIdx)]?.let { return it }
+        }
+
+        // 6. Cross-ZIP truncated prefix match when filename is long (>= 24 chars)
         if (primaryBase.length >= 24) {
             val prefixKey = primaryBase.take(24)
             for ((sidecarBase, entries) in allEntriesByName) {
@@ -188,6 +224,20 @@ class TakeoutSidecarIndex {
                     (primaryBase.startsWith(sidecarBase) || sidecarBase.startsWith(primaryBase))
                 ) {
                     entries.firstOrNull()?.second?.let { return it }
+                }
+            }
+        }
+
+        // 7. Orphan JSON `title` fallback inside the same folder (handles renamed/suffixed media)
+        if (primaryBase.length >= 6) {
+            val folderList = byFolderEntries[folder]
+            if (!folderList.isNullOrEmpty()) {
+                for ((_, meta) in folderList) {
+                    val t = meta.title?.trim()?.lowercase(Locale.ROOT) ?: continue
+                    val tStem = t.substringBeforeLast('.', t)
+                    if (tStem == primaryBase || t == fileName.lowercase(Locale.ROOT)) {
+                        return meta
+                    }
                 }
             }
         }
@@ -202,14 +252,21 @@ class TakeoutSidecarIndex {
  */
 object TakeoutSidecarMatcher {
 
-    private val SUPPORTED_MEDIA_EXTENSIONS = setOf(
-        "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "avif", "dng", "raw", "tif", "tiff",
+    private val SUPPORTED_VIDEO_EXTENSIONS = setOf(
         "mp4", "mov", "mkv", "webm", "m4v", "3gp", "avi", "mts", "m2ts"
     )
+
+    private val SUPPORTED_MEDIA_EXTENSIONS = setOf(
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "avif", "dng", "raw", "tif", "tiff"
+    ) + SUPPORTED_VIDEO_EXTENSIONS
 
     private val EDITED_SUFFIXES = listOf(
         "-edited", "-editado", "-modifié", "-modifie", "-bearbeitet", "-modificato",
         "-bewerkt", "-muokattu", "-redigeret", "-redigerad", "-已编辑", "-編集済み"
+    )
+
+    private val FILENAME_TIMESTAMP_REGEX = Regex(
+        """(?<!\d)(20\d{2}|19\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[-_T ]?([0-2]\d)?[-_]?([0-5]\d)?[-_]?([0-5]\d)?(?!\d)"""
     )
 
     private val SUPPLEMENTAL_MARKER = "supplemental-metadata"
@@ -244,6 +301,57 @@ object TakeoutSidecarMatcher {
         if (lowerPath.contains("__macosx/")) return false
         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return ext in SUPPORTED_MEDIA_EXTENSIONS
+    }
+
+    fun isVideoEntry(entryPath: String): Boolean {
+        val ext = leafName(entryPath).substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext in SUPPORTED_VIDEO_EXTENSIONS
+    }
+
+    fun isZipFileName(name: String): Boolean {
+        return name.trim().lowercase(Locale.ROOT).endsWith(".zip")
+    }
+
+    /**
+     * Zip Slip canonical path traversal guard. Rejects any entry path that attempts to escape
+     * [targetDir] via `../`, leading slashes, Windows drive letters, or null bytes.
+     */
+    fun resolveSafeZipDestination(targetDir: File, entryName: String): File {
+        if (entryName.isBlank() || entryName.contains('\u0000')) {
+            throw SecurityException("Invalid ZIP entry name")
+        }
+        val normalized = entryName.replace('\\', '/')
+        if (normalized.startsWith("/") || Regex("^[a-zA-Z]:").containsMatchIn(normalized)) {
+            throw SecurityException("Blocked absolute ZIP entry path: $entryName")
+        }
+        val canonicalBase = targetDir.canonicalFile
+        val candidate = File(canonicalBase, normalized).canonicalFile
+        val basePrefix = canonicalBase.path.let { if (it.endsWith(File.separator)) it else "$it${File.separator}" }
+        if (candidate.path != canonicalBase.path && !candidate.path.startsWith(basePrefix)) {
+            throw SecurityException("Blocked Zip Slip path traversal: $entryName")
+        }
+        return candidate
+    }
+
+    /**
+     * Fallback timestamp parser for common camera/Google Photos filenames (e.g., `IMG_20240315_143022.jpg`).
+     */
+    fun parseFilenameTimestampMs(fileName: String): Long? {
+        val match = FILENAME_TIMESTAMP_REGEX.find(leafName(fileName)) ?: return null
+        val year = match.groupValues[1].toIntOrNull() ?: return null
+        val month = match.groupValues[2].toIntOrNull() ?: return null
+        val day = match.groupValues[3].toIntOrNull() ?: return null
+        if (month !in 1..12 || day !in 1..31) return null
+        val hour = match.groupValues[4].toIntOrNull()?.takeIf { it in 0..23 } ?: 12
+        val minute = match.groupValues[5].toIntOrNull()?.takeIf { it in 0..59 } ?: 0
+        val second = match.groupValues[6].toIntOrNull()?.takeIf { it in 0..59 } ?: 0
+        return runCatching {
+            Calendar.getInstance(TimeZone.getDefault()).apply {
+                isLenient = false
+                set(year, month - 1, day, hour, minute, second)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis.takeIf { it > 0L }
+        }.getOrNull()
     }
 
     fun leafName(entryPath: String): String {
@@ -281,17 +389,36 @@ object TakeoutSidecarMatcher {
         val title = obj.optString("title").takeIf { it.isNotBlank() }
         val description = obj.optString("description").takeIf { it.isNotBlank() }
 
-        val takenSec = obj.optJSONObject("photoTakenTime")
+        // Prefer photoTakenTime.timestamp (Unix seconds UTC) > creationTime.timestamp ONLY when missing or 0.
+        // Never parse human-formatted `formatted` strings.
+        val photoTakenSec = obj.optJSONObject("photoTakenTime")
             ?.optString("timestamp")
             ?.toLongOrNull()
-            ?: obj.optJSONObject("creationTime")
-                ?.optString("timestamp")
-                ?.toLongOrNull()
-        val takenMs = if (takenSec != null && takenSec > 0L) takenSec * 1000L else null
+            ?.takeIf { it > 0L }
+        val creationSec = obj.optJSONObject("creationTime")
+            ?.optString("timestamp")
+            ?.toLongOrNull()
+            ?.takeIf { it > 0L }
+        val takenSec = photoTakenSec ?: creationSec
+        val takenMs = takenSec?.let { it * 1000L }
 
-        val primaryGeo = parseValidGeo(obj.optJSONObject("geoData"))
-        val fallbackGeo = parseValidGeo(obj.optJSONObject("geoDataExif"))
+        // Prefer geoDataExif FIRST, fall back to geoData; ignore (0.0, 0.0).
+        val primaryGeo = parseValidGeo(obj.optJSONObject("geoDataExif"))
+        val fallbackGeo = parseValidGeo(obj.optJSONObject("geoData"))
         val geo = primaryGeo ?: fallbackGeo
+
+        val peopleList = ArrayList<String>()
+        val peopleArr = obj.optJSONArray("people")
+        if (peopleArr != null) {
+            for (i in 0 until peopleArr.length()) {
+                val pObj = peopleArr.optJSONObject(i) ?: continue
+                val name = pObj.optString("name").trim()
+                if (name.isNotEmpty() && name !in peopleList) {
+                    peopleList.add(name)
+                }
+            }
+        }
+        val favorited = obj.optBoolean("favorited", false)
 
         return TakeoutSidecarMetadata(
             sourceEntryPath = entryPath,
@@ -300,7 +427,9 @@ object TakeoutSidecarMatcher {
             takenTimestampMs = takenMs,
             latitude = geo?.first,
             longitude = geo?.second,
-            altitude = geo?.third
+            altitude = geo?.third,
+            people = peopleList,
+            favorited = favorited
         )
     }
 

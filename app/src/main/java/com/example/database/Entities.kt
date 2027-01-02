@@ -163,6 +163,25 @@ data class PhotoAlbumEntity(
     val isHidden: Boolean = false
 )
 
+/**
+ * Join table linking a single deduplicated media record (`cloud_files.internalId`)
+ * to multiple albums without duplicating bytes on disk.
+ */
+@Immutable
+@Entity(
+    tableName = "media_album_links",
+    primaryKeys = ["albumId", "cloudFileInternalId"],
+    indices = [
+        Index(value = ["cloudFileInternalId"])
+    ]
+)
+data class MediaAlbumLinkEntity(
+    val albumId: String,
+    val cloudFileInternalId: String,
+    val albumName: String,
+    val addedAt: Long = System.currentTimeMillis()
+)
+
 @Immutable
 @Entity(tableName = "pending_uploads")
 data class PendingUploadEntity(
@@ -541,3 +560,26 @@ data class CloudDuplicateDeleteLogEntity(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+@Immutable
+@Entity(tableName = "channel_scan_states")
+data class ChannelScanStateEntity(
+    @PrimaryKey val channelId: Long,
+    val isCompleted: Boolean = false,
+    val resumeFromMessageId: Long = 0L,
+    val maxSeenMessageId: Long = 0L,
+    val photosCount: Int = 0,
+    val videosCount: Int = 0,
+    val musicCount: Int = 0,
+    val documentsCount: Int = 0,
+    val otherCount: Int = 0,
+    val totalFilesFound: Int = 0,
+    val lastError: String? = null,
+    val updatedAt: Long = 0L,
+    val completedAt: Long = 0L
+)
+
+data class ChannelFileCountRow(
+    val telegramMessageId: Long,
+    val mimeType: String,
+    val originalFilename: String
+)

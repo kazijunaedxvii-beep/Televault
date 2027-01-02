@@ -70,8 +70,8 @@ class CloudOperationsRepository @Inject constructor(
 
     fun observeFavoriteFiles(): Flow<List<CloudFileEntity>> =
         settingsRepository.settingsFlow.flatMapLatest { settings ->
-            val id = settings.selectedChannelId
-            if (id == null) flowOf(emptyList()) else cloudFileDao.observeFavoriteFiles(id)
+            val id = settings.selectedChannelId ?: 0L
+            cloudFileDao.observeFavoriteFiles(id)
         }
 
     fun observeRecentlyViewed(): Flow<List<CloudFileEntity>> =

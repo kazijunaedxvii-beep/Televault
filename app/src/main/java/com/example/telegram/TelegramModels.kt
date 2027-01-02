@@ -80,7 +80,8 @@ data class ChannelPermissionStatus(
     val canEditMessages: Boolean,
     val canDeleteMessages: Boolean,
     val isCreatorOrAdmin: Boolean,
-    val statusLabel: String
+    val statusLabel: String,
+    val isCreator: Boolean = false
 ) {
     val isFullyAuthorized: Boolean
         get() = canPostMessages && canEditMessages && canDeleteMessages
@@ -187,6 +188,10 @@ sealed class TdLibUpdateEvent {
     ) : TdLibUpdateEvent()
 
     data class NewChannelMessage(
+        val message: TelegramMessageRecord
+    ) : TdLibUpdateEvent()
+
+    data class MessageEdited(
         val message: TelegramMessageRecord
     ) : TdLibUpdateEvent()
 

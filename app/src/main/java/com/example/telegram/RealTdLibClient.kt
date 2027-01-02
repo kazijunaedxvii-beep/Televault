@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 
 @Singleton
@@ -98,6 +100,19 @@ class RealTdLibClient @Inject constructor(
                             errorMessage = obj.error?.message ?: "Upload failed"
                         )
                     )
+                }
+            }
+            is TdApi.UpdateMessageContent -> {
+                val chatId = obj.chatId
+                val messageId = obj.messageId
+                messageCache.invalidate(chatId to messageId)
+                scope.launch {
+                    val res = sendAsync(TdApi.GetMessage(chatId, messageId))
+                    val msg = res.getOrNull() as? TdApi.Message ?: return@launch
+                    mapMessageToRecord(msg)?.let { record ->
+                        messageCache.put(record.chatId to record.messageId, record)
+                        _updates.emit(TdLibUpdateEvent.MessageEdited(record))
+                    }
                 }
             }
             is TdApi.UpdateDeleteMessages -> {
@@ -308,13 +323,14 @@ class RealTdLibClient @Inject constructor(
         var attempt = 0
         var lastResult: Result<TdApi.Object> = Result.failure(IllegalStateException("Request not executed"))
         while (attempt < maxAttempts) {
+            coroutineContext.ensureActive()
             attempt++
             lastResult = sendAsync(functionFactory())
             val err = lastResult.exceptionOrNull() as? TdLibException ?: return lastResult
             val retrySeconds = TdLibRateLimitParser.parseRetryAfterSeconds(err.code, err.message)
                 ?: return lastResult
             if (attempt >= maxAttempts) return lastResult
-            delay((retrySeconds.coerceIn(1L, 30L) * 1000L) + 250L)
+            delay((retrySeconds.coerceIn(1L, 15L) * 1000L) + 250L)
         }
         return lastResult
     }
@@ -443,22 +459,56 @@ class RealTdLibClient @Inject constructor(
     }
 
     override suspend fun loadChannels(limit: Int): Result<List<TelegramChannelInfo>> {
-        // Load chats from main chat list until TDLib reports all chats loaded (404) or limit reached
-        repeat(4) {
-            val loadRes = sendAsync(TdApi.LoadChats(TdApi.ChatListMain(), limit))
-            if (loadRes.isFailure) return@repeat
+        val chatLists = listOf<TdApi.ChatList>(TdApi.ChatListMain(), TdApi.ChatListArchive())
+        val fetchedChatIds = LinkedHashSet<Long>()
+        var anyListSucceeded = false
+        var lastError: Throwable? = null
+        val fetchLimit = maxOf(limit, 1000)
+
+        for (chatList in chatLists) {
+            var loadFailedNon404: Throwable? = null
+            // Loop LoadChats until TDLib returns 404 (all chats loaded for this list).
+            var batches = 0
+            while (batches < 50) {
+                coroutineContext.ensureActive()
+                batches++
+                val loadRes = sendAsyncWithRetry { TdApi.LoadChats(chatList, 100) }
+                if (loadRes.isFailure) {
+                    val err = loadRes.exceptionOrNull()
+                    val code = (err as? TdLibException)?.code
+                    // TDLib signals end-of-list with HTTP-style 404.
+                    if (code != 404) {
+                        loadFailedNon404 = err
+                    }
+                    break
+                }
+            }
+            val chatsResult = sendAsyncWithRetry { TdApi.GetChats(chatList, fetchLimit) }
+            val ids = (chatsResult.getOrNull() as? TdApi.Chats)?.chatIds
+            if (ids != null) {
+                anyListSucceeded = true
+                ids.forEach { fetchedChatIds.add(it) }
+            } else {
+                lastError = chatsResult.exceptionOrNull() ?: loadFailedNon404
+            }
+            if (loadFailedNon404 != null && ids.isNullOrEmpty()) {
+                lastError = loadFailedNon404
+            }
         }
-        val chatsResult = sendAsync(TdApi.GetChats(TdApi.ChatListMain(), limit))
-        val chatIds = (chatsResult.getOrNull() as? TdApi.Chats)?.chatIds ?: return chatsResult.map { emptyList() }
+
+        if (!anyListSucceeded && lastError != null) {
+            return Result.failure(lastError)
+        }
 
         val channels = mutableListOf<TelegramChannelInfo>()
-        for (chatId in chatIds) {
+        for (chatId in fetchedChatIds) {
+            coroutineContext.ensureActive()
             val chat = sendAsync(TdApi.GetChat(chatId)).getOrNull() as? TdApi.Chat ?: continue
-            if (chat.type is TdApi.ChatTypeSupergroup) {
-                val info = verifyChannelPermissions(chat.id).getOrNull()
-                if (info != null && info.isChannel) {
-                    channels.add(info)
-                }
+            val sgType = chat.type as? TdApi.ChatTypeSupergroup ?: continue
+            if (!sgType.isChannel) continue
+            val info = verifyChannelPermissions(chat.id).getOrNull() ?: continue
+            if (info.isChannel && info.permissions.isCreator) {
+                channels.add(info)
             }
         }
         return Result.success(channels)
@@ -527,7 +577,8 @@ class RealTdLibClient @Inject constructor(
                 canEditMessages = true,
                 canDeleteMessages = true,
                 isCreatorOrAdmin = true,
-                statusLabel = "Channel Owner (Full Access)"
+                statusLabel = "Channel Owner (Full Access)",
+                isCreator = true
             )
             is TdApi.ChatMemberStatusAdministrator -> {
                 val rights = status.rights

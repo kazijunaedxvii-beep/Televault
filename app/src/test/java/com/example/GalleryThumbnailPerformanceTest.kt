@@ -296,7 +296,8 @@ class GalleryThumbnailPerformanceTest {
                 photoAlbumDao = db.photoAlbumDao(),
                 backupTrackedFileDao = db.backupTrackedFileDao(),
                 settingsRepository = settings,
-                tombstoneStore = DeletedMediaTombstoneStore(context)
+                tombstoneStore = DeletedMediaTombstoneStore(context),
+                channelScanStateDao = db.channelScanStateDao()
             )
             engine.attachScrollGate(scrollGate)
 

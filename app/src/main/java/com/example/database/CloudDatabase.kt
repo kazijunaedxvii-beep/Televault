@@ -22,15 +22,18 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CloudDuplicateScanCheckpointEntity::class,
         CloudDuplicateDeleteLogEntity::class,
         com.example.takeout.TakeoutImportJobEntity::class,
-        com.example.takeout.TakeoutImportEntryEntity::class
+        com.example.takeout.TakeoutImportEntryEntity::class,
+        MediaAlbumLinkEntity::class,
+        ChannelScanStateEntity::class
     ],
-    version = 18,
+    version = 20,
     exportSchema = false
 )
 abstract class CloudDatabase : RoomDatabase() {
     abstract fun cloudFileDao(): CloudFileDao
     abstract fun virtualFolderDao(): VirtualFolderDao
     abstract fun photoAlbumDao(): PhotoAlbumDao
+    abstract fun mediaAlbumLinkDao(): MediaAlbumLinkDao
     abstract fun pendingUploadDao(): PendingUploadDao
     abstract fun fileVersionDao(): FileVersionDao
     abstract fun transferRecordDao(): TransferRecordDao
@@ -43,6 +46,7 @@ abstract class CloudDatabase : RoomDatabase() {
     abstract fun cloudDuplicateCheckpointDao(): CloudDuplicateCheckpointDao
     abstract fun cloudDuplicateDeleteLogDao(): CloudDuplicateDeleteLogDao
     abstract fun takeoutImportDao(): com.example.takeout.TakeoutImportDao
+    abstract fun channelScanStateDao(): ChannelScanStateDao
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {
@@ -597,6 +601,69 @@ abstract class CloudDatabase : RoomDatabase() {
                 if (!hasColumn(db, "virtual_folders", "colorId")) {
                     db.execSQL("ALTER TABLE `virtual_folders` ADD COLUMN `colorId` TEXT DEFAULT NULL")
                 }
+            }
+        }
+
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_album_links` (
+                        `albumId` TEXT NOT NULL,
+                        `cloudFileInternalId` TEXT NOT NULL,
+                        `albumName` TEXT NOT NULL,
+                        `addedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`albumId`, `cloudFileInternalId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_album_links_cloudFileInternalId` " +
+                        "ON `media_album_links` (`cloudFileInternalId`)"
+                )
+                if (!hasColumn(db, "takeout_import_jobs", "queueForCloudBackup")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `queueForCloudBackup` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "takeout_import_jobs", "photosImported")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `photosImported` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "takeout_import_jobs", "videosImported")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `videosImported` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "takeout_import_jobs", "albumsCreated")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `albumsCreated` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "takeout_import_jobs", "totalArchives")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `totalArchives` INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "takeout_import_jobs", "currentArchiveIndex")) {
+                    db.execSQL("ALTER TABLE `takeout_import_jobs` ADD COLUMN `currentArchiveIndex` INTEGER NOT NULL DEFAULT 0")
+                }
+            }
+        }
+
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `channel_scan_states` (
+                        `channelId` INTEGER NOT NULL,
+                        `isCompleted` INTEGER NOT NULL DEFAULT 0,
+                        `resumeFromMessageId` INTEGER NOT NULL DEFAULT 0,
+                        `maxSeenMessageId` INTEGER NOT NULL DEFAULT 0,
+                        `photosCount` INTEGER NOT NULL DEFAULT 0,
+                        `videosCount` INTEGER NOT NULL DEFAULT 0,
+                        `musicCount` INTEGER NOT NULL DEFAULT 0,
+                        `documentsCount` INTEGER NOT NULL DEFAULT 0,
+                        `otherCount` INTEGER NOT NULL DEFAULT 0,
+                        `totalFilesFound` INTEGER NOT NULL DEFAULT 0,
+                        `lastError` TEXT,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0,
+                        `completedAt` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`channelId`)
+                    )
+                    """.trimIndent()
+                )
             }
         }
 

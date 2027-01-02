@@ -342,6 +342,8 @@ class AppSettingsRepository @Inject constructor(
     companion object {
         private const val SYNC_THEME_PREFS = "televault_theme_sync"
         private const val SYNC_THEME_KEY = "theme_preference"
+        private const val SYNC_CHANNEL_SCAN_PREFS = "televault_channel_scan_sync"
+        private const val SYNC_COMPLETED_CHANNELS_KEY = "completed_channel_ids"
 
         fun writePersistedThemeSync(context: Context, preference: ThemePreference) {
             runCatching {
@@ -359,5 +361,32 @@ class AppSettingsRepository @Inject constructor(
                 ThemePreference.fromStoredValue(raw)
             }.getOrDefault(ThemePreference.PURE_BLACK)
         }
+
+        fun markChannelScanCompletedSync(context: Context, channelId: Long) {
+            runCatching {
+                val prefs = context.getSharedPreferences(SYNC_CHANNEL_SCAN_PREFS, Context.MODE_PRIVATE)
+                val existing = prefs.getStringSet(SYNC_COMPLETED_CHANNELS_KEY, emptySet()).orEmpty()
+                val updated = existing.toMutableSet().apply { add(channelId.toString()) }
+                prefs.edit().putStringSet(SYNC_COMPLETED_CHANNELS_KEY, updated).apply()
+            }
+        }
+
+        fun isChannelScanCompletedSync(context: Context, channelId: Long): Boolean {
+            return runCatching {
+                context.getSharedPreferences(SYNC_CHANNEL_SCAN_PREFS, Context.MODE_PRIVATE)
+                    .getStringSet(SYNC_COMPLETED_CHANNELS_KEY, emptySet())
+                    ?.contains(channelId.toString()) == true
+            }.getOrDefault(false)
+        }
+
+        fun clearCompletedChannelScansSync(context: Context) {
+            runCatching {
+                context.getSharedPreferences(SYNC_CHANNEL_SCAN_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(SYNC_COMPLETED_CHANNELS_KEY)
+                    .apply()
+            }
+        }
     }
 }
+

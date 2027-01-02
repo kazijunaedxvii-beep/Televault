@@ -60,10 +60,23 @@ interface CloudFileDao {
         limit: Int
     ): List<CloudFileEntity>
 
-    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND isVaultLocked = 0 AND albumId = :albumId AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
+    @Query(
+        """
+        SELECT DISTINCT c.* FROM cloud_files c
+        LEFT JOIN media_album_links l
+          ON c.internalId = l.cloudFileInternalId AND l.albumId = :albumId
+        WHERE (c.telegramChannelId = :channelId OR c.telegramChannelId = 0)
+          AND c.isDeleted = 0
+          AND c.isVaultLocked = 0
+          AND (c.albumId = :albumId OR l.albumId = :albumId)
+          AND c.originalFilename NOT LIKE '.%'
+          AND (c.relativePath IS NULL OR (c.relativePath NOT LIKE '.%' AND c.relativePath NOT LIKE '%/.%'))
+        ORDER BY c.uploadTimestamp DESC, c.telegramMessageId DESC, c.internalId ASC
+        """
+    )
     fun observeFilesByAlbum(channelId: Long, albumId: String): Flow<List<CloudFileEntity>>
 
-    @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND isVaultLocked = 0 AND isFavorite = 1 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
+    @Query("SELECT * FROM cloud_files WHERE (telegramChannelId = :channelId OR telegramChannelId = 0) AND isDeleted = 0 AND isVaultLocked = 0 AND isFavorite = 1 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY uploadTimestamp DESC, telegramMessageId DESC, internalId ASC")
     fun observeFavoriteFiles(channelId: Long): Flow<List<CloudFileEntity>>
 
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND isVaultLocked = 0 AND lastViewedAt > 0 AND originalFilename NOT LIKE '.%' AND (relativePath IS NULL OR (relativePath NOT LIKE '.%' AND relativePath NOT LIKE '%/.%')) ORDER BY lastViewedAt DESC, telegramMessageId DESC LIMIT 25")
@@ -104,6 +117,9 @@ interface CloudFileDao {
 
     @Query("SELECT MAX(telegramMessageId) FROM cloud_files WHERE telegramChannelId = :channelId AND telegramMessageId > 0")
     suspend fun getMaxMessageIdForChannel(channelId: Long): Long?
+
+    @Query("SELECT telegramMessageId, mimeType, originalFilename FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND telegramMessageId > 0")
+    suspend fun getMessageIdAndMimeForChannel(channelId: Long): List<ChannelFileCountRow>
 
     @Query("SELECT * FROM cloud_files WHERE telegramChannelId = :channelId AND isDeleted = 0 AND sha256Hash != '' AND sha256Hash = :sha256 LIMIT 1")
     suspend fun findBySha256(channelId: Long, sha256: String): CloudFileEntity?
@@ -214,6 +230,20 @@ interface CloudFileDao {
     @Query("UPDATE cloud_files SET ocrText = :ocrText, aiLabels = :aiLabels, exifSummary = COALESCE(:exifSummary, exifSummary) WHERE internalId = :internalId")
     suspend fun updateSearchEnrichment(internalId: String, ocrText: String?, aiLabels: String?, exifSummary: String? = null)
 
+    @Query("UPDATE cloud_files SET folderId = :folderId WHERE internalId IN (:ids)")
+    suspend fun updateFolderIdForIds(ids: List<String>, folderId: String?)
+
+    @Transaction
+    suspend fun bulkAssignFolder(ids: List<String>, folderId: String?, chunkSize: Int = 400) {
+        val safeChunk = chunkSize.coerceIn(1, 500)
+        ids.filter(String::isNotBlank)
+            .distinct()
+            .chunked(safeChunk)
+            .forEach { chunk ->
+                updateFolderIdForIds(chunk, folderId)
+            }
+    }
+
     @Query("DELETE FROM cloud_files WHERE internalId IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
 
@@ -269,6 +299,33 @@ interface PhotoAlbumDao {
     suspend fun deleteAlbum(albumId: String)
 
     @Query("DELETE FROM photo_albums")
+    suspend fun clearAll()
+}
+
+@Dao
+interface MediaAlbumLinkDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(link: MediaAlbumLinkEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAllIgnore(links: List<MediaAlbumLinkEntity>)
+
+    @Query("SELECT * FROM media_album_links WHERE cloudFileInternalId = :fileId ORDER BY albumName ASC")
+    suspend fun getLinksForFile(fileId: String): List<MediaAlbumLinkEntity>
+
+    @Query("SELECT * FROM media_album_links WHERE cloudFileInternalId = :fileId ORDER BY albumName ASC")
+    fun observeLinksForFile(fileId: String): Flow<List<MediaAlbumLinkEntity>>
+
+    @Query("SELECT cloudFileInternalId FROM media_album_links WHERE albumId = :albumId")
+    suspend fun getFileIdsForAlbum(albumId: String): List<String>
+
+    @Query("DELETE FROM media_album_links WHERE albumId = :albumId")
+    suspend fun deleteForAlbum(albumId: String)
+
+    @Query("DELETE FROM media_album_links WHERE cloudFileInternalId IN (:fileIds)")
+    suspend fun deleteForFiles(fileIds: List<String>)
+
+    @Query("DELETE FROM media_album_links")
     suspend fun clearAll()
 }
 
@@ -815,3 +872,20 @@ interface CloudDuplicateDeleteLogDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface ChannelScanStateDao {
+    @Query("SELECT * FROM channel_scan_states WHERE channelId = :channelId LIMIT 1")
+    fun observeState(channelId: Long): Flow<ChannelScanStateEntity?>
+
+    @Query("SELECT * FROM channel_scan_states WHERE channelId = :channelId LIMIT 1")
+    suspend fun getState(channelId: Long): ChannelScanStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: ChannelScanStateEntity)
+
+    @Query("DELETE FROM channel_scan_states WHERE channelId = :channelId")
+    suspend fun deleteForChannel(channelId: Long)
+
+    @Query("DELETE FROM channel_scan_states")
+    suspend fun clearAll()
+}

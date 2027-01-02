@@ -1,14 +1,20 @@
 package com.example.takeout
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import android.os.StatFs
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.hilt.work.HiltWorker
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -16,7 +22,10 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.database.CloudFileDao
 import com.example.database.CloudFileEntity
+import com.example.database.MediaAlbumLinkDao
+import com.example.database.MediaAlbumLinkEntity
 import com.example.database.PendingUploadDao
+import com.example.database.PendingUploadEntity
 import com.example.database.PhotoAlbumDao
 import com.example.database.PhotoAlbumEntity
 import com.example.database.SyncStatus
@@ -52,7 +61,8 @@ enum class TakeoutSourceKind {
 data class TakeoutImportSource(
     val uriString: String,
     val displayName: String,
-    val kind: TakeoutSourceKind
+    val kind: TakeoutSourceKind,
+    val sizeBytes: Long = 0L
 ) {
     companion object {
         fun encodeList(sources: List<TakeoutImportSource>): String {
@@ -63,6 +73,7 @@ data class TakeoutImportSource(
                         put("uri", s.uriString)
                         put("name", s.displayName)
                         put("kind", s.kind.name)
+                        if (s.sizeBytes > 0L) put("size", s.sizeBytes)
                     }
                 )
             }
@@ -82,7 +93,8 @@ data class TakeoutImportSource(
                     val kind = runCatching {
                         TakeoutSourceKind.valueOf(obj.optString("kind"))
                     }.getOrDefault(TakeoutSourceKind.ZIP)
-                    out.add(TakeoutImportSource(uri, name, kind))
+                    val size = obj.optLong("size", 0L).coerceAtLeast(0L)
+                    out.add(TakeoutImportSource(uri, name, kind, size))
                 }
                 out
             }.getOrDefault(emptyList())
@@ -108,7 +120,8 @@ class TakeoutImportWorker @AssistedInject constructor(
     private val takeoutImportDao: TakeoutImportDao,
     private val cloudFileDao: CloudFileDao,
     private val pendingUploadDao: PendingUploadDao,
-    private val photoAlbumDao: PhotoAlbumDao
+    private val photoAlbumDao: PhotoAlbumDao,
+    private val mediaAlbumLinkDao: MediaAlbumLinkDao
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -144,6 +157,11 @@ class TakeoutImportWorker @AssistedInject constructor(
         )
         takeoutImportDao.upsertJob(currentJob)
 
+        ensureNotificationChannel()
+        runCatching {
+            setForeground(createForegroundInfo(TakeoutJobPhase.SCANNING_SIDECARS, 0, 0, 0, 0, "Preparing import…"))
+        }
+
         try {
             if (!hasSafeFreeStorage()) {
                 takeoutImportDao.upsertJob(
@@ -157,9 +175,13 @@ class TakeoutImportWorker @AssistedInject constructor(
                 return@withContext Result.retry()
             }
 
-            // Pass 1: Stream ONLY small JSON sidecars across ALL selected sources (supports split ZIPs).
+            // Pass 1: Stream ONLY small JSON sidecars across ALL selected sources (supports split ZIPs
+            // and folders containing either extracted files or nested .zip archives).
             val sidecarIndex = TakeoutSidecarIndex()
             var totalMediaCount = 0
+            var totalArchives = 0
+            var scanArchiveIndex = 0
+
             for (source in sources) {
                 coroutineContext.ensureActive()
                 currentJob = currentJob.copy(
@@ -170,14 +192,48 @@ class TakeoutImportWorker @AssistedInject constructor(
 
                 when (source.kind) {
                     TakeoutSourceKind.ZIP -> {
-                        scanZipSidecarsAndCount(Uri.parse(source.uriString), sidecarIndex) {
+                        totalArchives++
+                        scanArchiveIndex++
+                        currentJob = currentJob.copy(
+                            totalArchives = totalArchives,
+                            currentArchiveIndex = scanArchiveIndex,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        takeoutImportDao.upsertJob(currentJob)
+                        runCatching {
+                            setForeground(
+                                createForegroundInfo(
+                                    TakeoutJobPhase.SCANNING_SIDECARS,
+                                    0,
+                                    0,
+                                    scanArchiveIndex,
+                                    totalArchives,
+                                    source.displayName
+                                )
+                            )
+                        }
+                        scanZipSidecarsAndCount(Uri.parse(source.uriString), stagingDir, sidecarIndex) {
                             totalMediaCount++
                         }
                     }
                     TakeoutSourceKind.FOLDER -> {
-                        scanFolderSidecarsAndCount(Uri.parse(source.uriString), sidecarIndex) {
-                            totalMediaCount++
-                        }
+                        scanFolderSidecarsAndCount(
+                            treeUri = Uri.parse(source.uriString),
+                            stagingDir = stagingDir,
+                            index = sidecarIndex,
+                            onNestedZipFound = { zipName ->
+                                totalArchives++
+                                scanArchiveIndex++
+                                currentJob = currentJob.copy(
+                                    totalArchives = totalArchives,
+                                    currentArchiveIndex = scanArchiveIndex,
+                                    currentItemName = "Scanning $zipName",
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                                takeoutImportDao.upsertJob(currentJob)
+                            },
+                            onMediaFound = { totalMediaCount++ }
+                        )
                     }
                 }
             }
@@ -189,11 +245,32 @@ class TakeoutImportWorker @AssistedInject constructor(
             var failedCount = takeoutImportDao.countByStatus(job.jobId, TakeoutEntryStatus.FAILED)
             var sidecarsMatched = job.sidecarsMatched
             var bytesImported = job.bytesImported
+            var photosImported = job.photosImported
+            var videosImported = job.videosImported
+            var albumsCreated = job.albumsCreated
+            var currentArchiveIndex = 0
 
             // Cache existing albums by lowercased name to avoid duplicate albums on reruns.
             val albumsByNameLower = HashMap<String, PhotoAlbumEntity>()
             for (album in photoAlbumDao.getAllAlbums()) {
                 albumsByNameLower[album.name.trim().lowercase(Locale.ROOT)] = album
+            }
+
+            suspend fun ensureAlbum(albumName: String?, fallbackTimestampMs: Long): PhotoAlbumEntity? {
+                val trimmed = albumName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+                if (TakeoutSidecarMatcher.isIgnoredAlbumFolder(trimmed)) return null
+                val keyLower = trimmed.lowercase(Locale.ROOT)
+                albumsByNameLower[keyLower]?.let { return it }
+                val created = PhotoAlbumEntity(
+                    albumId = "takeout_album_${keyLower.hashCode().toUInt()}",
+                    name = trimmed,
+                    coverFileId = null,
+                    createdAt = fallbackTimestampMs
+                )
+                photoAlbumDao.upsert(created)
+                albumsByNameLower[keyLower] = created
+                albumsCreated++
+                return created
             }
 
             currentJob = currentJob.copy(
@@ -202,6 +279,11 @@ class TakeoutImportWorker @AssistedInject constructor(
                 importedCount = importedCount,
                 duplicatesSkipped = duplicatesSkipped,
                 failedCount = failedCount,
+                photosImported = photosImported,
+                videosImported = videosImported,
+                albumsCreated = albumsCreated,
+                totalArchives = totalArchives,
+                currentArchiveIndex = 0,
                 updatedAt = System.currentTimeMillis()
             )
             takeoutImportDao.upsertJob(currentJob)
@@ -215,13 +297,57 @@ class TakeoutImportWorker @AssistedInject constructor(
                     duplicatesSkipped = duplicatesSkipped,
                     failedCount = failedCount,
                     bytesImported = bytesImported,
+                    photosImported = photosImported,
+                    videosImported = videosImported,
+                    albumsCreated = albumsCreated,
+                    totalArchives = totalArchives,
+                    currentArchiveIndex = currentArchiveIndex,
                     currentItemName = activeName,
                     updatedAt = System.currentTimeMillis()
                 )
                 takeoutImportDao.upsertJob(currentJob)
+                val processedNow = importedCount + duplicatesSkipped + failedCount
+                runCatching {
+                    setForeground(
+                        createForegroundInfo(
+                            phase = TakeoutJobPhase.IMPORTING_MEDIA,
+                            processed = processedNow,
+                            total = maxOf(totalMediaCount, processedNow),
+                            archiveIndex = currentArchiveIndex,
+                            totalArchives = totalArchives,
+                            itemName = activeName ?: "Importing…"
+                        )
+                    )
+                }
             }
 
-            // Pass 2: Stream media files one by one, deduplicate by SHA-256, restore metadata & albums.
+            val recordSecurityFailure: suspend (String, String, String) -> Unit = { sourceUri, entryPath, reason ->
+                val entryKey = "${job.jobId}|$sourceUri|$entryPath"
+                if (entryKey !in completedKeys) {
+                    failedCount++
+                    Log.w(TAG, "Blocked unsafe ZIP entry $entryPath: $reason")
+                    takeoutImportDao.upsertEntry(
+                        TakeoutImportEntryEntity(
+                            entryKey = entryKey,
+                            jobId = job.jobId,
+                            sourceUri = sourceUri,
+                            entryPath = entryPath,
+                            displayName = TakeoutSidecarMatcher.leafName(entryPath).ifBlank { entryPath },
+                            status = TakeoutEntryStatus.FAILED,
+                            errorMessage = reason.take(180),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    updatesSinceFlush++
+                    if (updatesSinceFlush >= PROGRESS_FLUSH_INTERVAL) {
+                        updatesSinceFlush = 0
+                        flushProgress(TakeoutSidecarMatcher.leafName(entryPath))
+                    }
+                }
+            }
+
+            // Pass 2: Stream media files one by one, deduplicate by SHA-256, preserve ALL album links,
+            // restore dates/GPS/description, and queue for cloud backup ONLY if opted in.
             val processStream: suspend (sourceUri: String, entryPath: String, streamProvider: () -> InputStream?) -> Unit =
                 process@{ sourceUri, entryPath, openStream ->
                     coroutineContext.ensureActive()
@@ -237,6 +363,11 @@ class TakeoutImportWorker @AssistedInject constructor(
                                 failedCount = failedCount,
                                 sidecarsMatched = sidecarsMatched,
                                 bytesImported = bytesImported,
+                                photosImported = photosImported,
+                                videosImported = videosImported,
+                                albumsCreated = albumsCreated,
+                                totalArchives = totalArchives,
+                                currentArchiveIndex = currentArchiveIndex,
                                 currentItemName = null,
                                 lastError = "Paused: low device storage (< 100 MB free).",
                                 updatedAt = System.currentTimeMillis()
@@ -245,11 +376,13 @@ class TakeoutImportWorker @AssistedInject constructor(
                         throw LowStoragePauseException()
                     }
 
-                    val leafName = TakeoutSidecarMatcher.leafName(entryPath)
+                    val lookupPath = entryPath.substringAfter("!/", entryPath)
+                    val leafName = TakeoutSidecarMatcher.leafName(lookupPath)
                     val safeName = TakeoutSidecarMatcher.sanitizeFileName(leafName)
                     val mimeType = TakeoutSidecarMatcher.inferMimeType(leafName)
-                    val sidecar = sidecarIndex.findForMedia(entryPath)
-                    val albumName = sidecarIndex.resolveAlbumName(entryPath)
+                    val isVideo = TakeoutSidecarMatcher.isVideoEntry(leafName)
+                    val sidecar = sidecarIndex.findForMedia(lookupPath)
+                    val albumName = sidecarIndex.resolveAlbumName(lookupPath)
                     val stagingFile = File(stagingDir, "stage_${UUID.randomUUID()}.tmp")
 
                     try {
@@ -261,14 +394,36 @@ class TakeoutImportWorker @AssistedInject constructor(
                             throw IllegalStateException("Empty media entry")
                         }
 
-                        // Skip duplicates by SHA-256 across cloud/local DB, pending uploads, and prior imports.
-                        val isDuplicate =
-                            cloudFileDao.findBySha256AnyChannel(sha256) != null ||
-                                pendingUploadDao.findBySha256(sha256) != null ||
-                                takeoutImportDao.hasImportedHash(sha256)
+                        // Deduplicate strictly by SHA-256 content hash across cloud/local DB, pending uploads,
+                        // and prior imports while preserving ALL album associations discovered across folders.
+                        val existingFile = cloudFileDao.findBySha256AnyChannel(sha256)
+                            ?: cloudFileDao.getFileById("takeout_${sha256.take(24)}")
+                        val isDuplicate = existingFile != null ||
+                            pendingUploadDao.findBySha256(sha256) != null ||
+                            takeoutImportDao.hasImportedHash(sha256)
 
                         if (isDuplicate) {
                             stagingFile.delete()
+                            if (existingFile != null && !albumName.isNullOrBlank()) {
+                                val albumEntity = ensureAlbum(albumName, existingFile.uploadTimestamp)
+                                if (albumEntity != null) {
+                                    mediaAlbumLinkDao.insertIgnore(
+                                        MediaAlbumLinkEntity(
+                                            albumId = albumEntity.albumId,
+                                            cloudFileInternalId = existingFile.internalId,
+                                            albumName = albumEntity.name
+                                        )
+                                    )
+                                    if (existingFile.albumId == null) {
+                                        cloudFileDao.upsert(existingFile.copy(albumId = albumEntity.albumId))
+                                    }
+                                    if (albumEntity.coverFileId == null) {
+                                        val updatedAlbum = albumEntity.copy(coverFileId = existingFile.internalId)
+                                        photoAlbumDao.upsert(updatedAlbum)
+                                        albumsByNameLower[albumEntity.name.trim().lowercase(Locale.ROOT)] = updatedAlbum
+                                    }
+                                }
+                            }
                             duplicatesSkipped++
                             completedKeys.add(entryKey)
                             takeoutImportDao.upsertEntry(
@@ -286,36 +441,40 @@ class TakeoutImportWorker @AssistedInject constructor(
                                 )
                             )
                         } else {
-                            val destFile = File(mediaDir, "${sha256.take(12)}_$safeName")
-                            if (destFile.exists()) destFile.delete()
+                            val destFile = resolveUniqueDestFile(mediaDir, "${sha256.take(12)}_$safeName")
                             val moved = stagingFile.renameTo(destFile)
                             if (!moved) {
-                                stagingFile.copyTo(destFile, overwrite = true)
+                                stagingFile.copyTo(destFile, overwrite = false)
                                 stagingFile.delete()
                             }
 
                             TakeoutMetadataWriter.applyMetadata(destFile, leafName, sidecar)
-                            val (width, height) = TakeoutMetadataWriter.readImageDimensions(destFile, mimeType)
-                            val effectiveTimestampMs = sidecar?.takenTimestampMs
-                                ?: TakeoutMetadataWriter.readExistingExifTimestampMs(destFile, mimeType)
-                                ?: System.currentTimeMillis()
-
-                            val albumEntity = if (!albumName.isNullOrBlank()) {
-                                val keyLower = albumName.trim().lowercase(Locale.ROOT)
-                                albumsByNameLower[keyLower] ?: PhotoAlbumEntity(
-                                    albumId = "takeout_album_${keyLower.hashCode().toUInt()}",
-                                    name = albumName.trim(),
-                                    coverFileId = null,
-                                    createdAt = effectiveTimestampMs
-                                ).also { created ->
-                                    photoAlbumDao.upsert(created)
-                                    albumsByNameLower[keyLower] = created
-                                }
+                            val width: Int
+                            val height: Int
+                            val durationSeconds: Int
+                            if (isVideo) {
+                                val videoMeta = TakeoutMetadataWriter.readVideoMetadata(destFile, mimeType)
+                                width = videoMeta.first
+                                height = videoMeta.second
+                                durationSeconds = videoMeta.third
                             } else {
-                                null
+                                val dims = TakeoutMetadataWriter.readImageDimensions(destFile, mimeType)
+                                width = dims.first
+                                height = dims.second
+                                durationSeconds = 0
                             }
 
+                            val effectiveTimestampMs = sidecar?.takenTimestampMs
+                                ?: TakeoutMetadataWriter.readExistingExifTimestampMs(destFile, mimeType)
+                                ?: TakeoutMetadataWriter.readVideoTimestampMs(destFile, mimeType)
+                                ?: TakeoutSidecarMatcher.parseFilenameTimestampMs(leafName)
+                                ?: System.currentTimeMillis()
+
+                            val albumEntity = ensureAlbum(albumName, effectiveTimestampMs)
                             val cloudInternalId = "takeout_${sha256.take(24)}"
+                            val relativePath = albumName?.let { "Takeout/$it" } ?: "Takeout"
+                            val exifSummary = sidecar?.toExifSummary()
+
                             val fileEntity = CloudFileEntity(
                                 internalId = cloudInternalId,
                                 telegramChannelId = 0L,
@@ -325,24 +484,58 @@ class TakeoutImportWorker @AssistedInject constructor(
                                 fileSize = fileSize,
                                 sha256Hash = sha256,
                                 uploadTimestamp = effectiveTimestampMs,
-                                relativePath = albumName?.let { "Takeout/$it" } ?: "Takeout",
+                                relativePath = relativePath,
                                 albumId = albumEntity?.albumId,
                                 localCachedPath = destFile.absolutePath,
                                 isOfflinePinned = true,
                                 mediaWidth = width,
                                 mediaHeight = height,
+                                durationSeconds = durationSeconds,
                                 syncStatus = SyncStatus.PENDING.name,
-                                exifSummary = sidecar?.toExifSummary()
+                                isFavorite = sidecar?.favorited == true,
+                                exifSummary = exifSummary
                             )
                             cloudFileDao.upsert(fileEntity)
 
-                            if (albumEntity != null && albumEntity.coverFileId == null) {
-                                val updatedAlbum = albumEntity.copy(coverFileId = cloudInternalId)
-                                photoAlbumDao.upsert(updatedAlbum)
-                                albumsByNameLower[albumEntity.name.trim().lowercase(Locale.ROOT)] = updatedAlbum
+                            if (albumEntity != null) {
+                                mediaAlbumLinkDao.insertIgnore(
+                                    MediaAlbumLinkEntity(
+                                        albumId = albumEntity.albumId,
+                                        cloudFileInternalId = cloudInternalId,
+                                        albumName = albumEntity.name
+                                    )
+                                )
+                                if (albumEntity.coverFileId == null) {
+                                    val updatedAlbum = albumEntity.copy(coverFileId = cloudInternalId)
+                                    photoAlbumDao.upsert(updatedAlbum)
+                                    albumsByNameLower[albumEntity.name.trim().lowercase(Locale.ROOT)] = updatedAlbum
+                                }
+                            }
+
+                            // Queue for cloud backup ONLY when user explicitly opted in (default: OFF).
+                            if (job.queueForCloudBackup) {
+                                pendingUploadDao.upsert(
+                                    PendingUploadEntity(
+                                        uploadId = "takeout_upload_${sha256.take(24)}",
+                                        sourceUri = destFile.toURI().toString(),
+                                        stagedFilePath = destFile.absolutePath,
+                                        originalFilename = leafName,
+                                        mimeType = mimeType,
+                                        fileSize = fileSize,
+                                        sha256Hash = sha256,
+                                        relativePath = relativePath,
+                                        albumId = albumEntity?.albumId,
+                                        mediaWidth = width,
+                                        mediaHeight = height,
+                                        durationSeconds = durationSeconds,
+                                        status = SyncStatus.PENDING.name,
+                                        exifSummary = exifSummary
+                                    )
+                                )
                             }
 
                             if (sidecar != null) sidecarsMatched++
+                            if (isVideo) videosImported++ else photosImported++
                             importedCount++
                             bytesImported += fileSize
                             completedKeys.add(entryKey)
@@ -398,16 +591,34 @@ class TakeoutImportWorker @AssistedInject constructor(
                 coroutineContext.ensureActive()
                 when (source.kind) {
                     TakeoutSourceKind.ZIP -> {
-                        streamZipMedia(Uri.parse(source.uriString)) { entryPath, zipStream ->
-                            processStream(source.uriString, entryPath) { NonClosingInputStream(zipStream) }
-                        }
+                        currentArchiveIndex++
+                        flushProgress(source.displayName)
+                        streamZipMedia(
+                            zipUri = Uri.parse(source.uriString),
+                            stagingDir = stagingDir,
+                            onUnsafeEntry = { entryPath, reason ->
+                                recordSecurityFailure(source.uriString, entryPath, reason)
+                            },
+                            onMediaEntry = { entryPath, zipStream ->
+                                processStream(source.uriString, entryPath) { NonClosingInputStream(zipStream) }
+                            }
+                        )
                     }
                     TakeoutSourceKind.FOLDER -> {
-                        streamFolderMedia(Uri.parse(source.uriString)) { entryPath, docUri ->
-                            processStream(source.uriString, entryPath) {
-                                applicationContext.contentResolver.openInputStream(docUri)
+                        streamFolderMedia(
+                            treeUri = Uri.parse(source.uriString),
+                            stagingDir = stagingDir,
+                            onNestedZipStart = { zipName ->
+                                currentArchiveIndex++
+                                flushProgress(zipName)
+                            },
+                            onUnsafeEntry = { entryPath, reason ->
+                                recordSecurityFailure(source.uriString, entryPath, reason)
+                            },
+                            onMediaEntry = { entryPath, streamProvider ->
+                                processStream(source.uriString, entryPath, streamProvider)
                             }
-                        }
+                        )
                     }
                 }
             }
@@ -423,6 +634,11 @@ class TakeoutImportWorker @AssistedInject constructor(
                     duplicatesSkipped = duplicatesSkipped,
                     failedCount = failedCount,
                     bytesImported = bytesImported,
+                    photosImported = photosImported,
+                    videosImported = videosImported,
+                    albumsCreated = albumsCreated,
+                    totalArchives = totalArchives,
+                    currentArchiveIndex = currentArchiveIndex,
                     currentItemName = null,
                     lastError = null,
                     updatedAt = doneAt,
@@ -435,9 +651,14 @@ class TakeoutImportWorker @AssistedInject constructor(
         } catch (ce: CancellationException) {
             runCatching {
                 val latest = takeoutImportDao.getJob(job.jobId) ?: currentJob
+                val nextStatus = if (latest.status == TakeoutJobStatus.CANCELLED) {
+                    TakeoutJobStatus.CANCELLED
+                } else {
+                    TakeoutJobStatus.PAUSED
+                }
                 takeoutImportDao.upsertJob(
                     latest.copy(
-                        status = TakeoutJobStatus.PAUSED,
+                        status = nextStatus,
                         currentItemName = null,
                         updatedAt = System.currentTimeMillis()
                     )
@@ -467,6 +688,7 @@ class TakeoutImportWorker @AssistedInject constructor(
 
     private suspend fun scanZipSidecarsAndCount(
         zipUri: Uri,
+        stagingDir: File,
         index: TakeoutSidecarIndex,
         onMediaFound: () -> Unit
     ) {
@@ -478,17 +700,22 @@ class TakeoutImportWorker @AssistedInject constructor(
                     coroutineContext.ensureActive()
                     if (!entry.isDirectory) {
                         val path = entry.name
-                        when {
-                            TakeoutSidecarMatcher.isAlbumMetadataFile(path) -> {
-                                val text = readBoundedUtf8(zis, MAX_JSON_BYTES)
-                                index.registerAlbumMetadata(path, text)
-                            }
-                            TakeoutSidecarMatcher.isJsonSidecar(path) -> {
-                                val text = readBoundedUtf8(zis, MAX_JSON_BYTES)
-                                index.registerSidecar(path, text)
-                            }
-                            TakeoutSidecarMatcher.isSupportedMediaEntry(path) -> {
-                                onMediaFound()
+                        val isSafe = runCatching {
+                            TakeoutSidecarMatcher.resolveSafeZipDestination(stagingDir, path)
+                        }.isSuccess
+                        if (isSafe) {
+                            when {
+                                TakeoutSidecarMatcher.isAlbumMetadataFile(path) -> {
+                                    val text = readBoundedUtf8(zis, MAX_JSON_BYTES)
+                                    index.registerAlbumMetadata(path, text)
+                                }
+                                TakeoutSidecarMatcher.isJsonSidecar(path) -> {
+                                    val text = readBoundedUtf8(zis, MAX_JSON_BYTES)
+                                    index.registerSidecar(path, text)
+                                }
+                                TakeoutSidecarMatcher.isSupportedMediaEntry(path) -> {
+                                    onMediaFound()
+                                }
                             }
                         }
                     }
@@ -501,6 +728,8 @@ class TakeoutImportWorker @AssistedInject constructor(
 
     private suspend fun streamZipMedia(
         zipUri: Uri,
+        stagingDir: File,
+        onUnsafeEntry: suspend (entryPath: String, reason: String) -> Unit,
         onMediaEntry: suspend (entryPath: String, zis: ZipInputStream) -> Unit
     ) {
         val raw = applicationContext.contentResolver.openInputStream(zipUri) ?: return
@@ -509,8 +738,18 @@ class TakeoutImportWorker @AssistedInject constructor(
                 var entry = zis.nextEntry
                 while (entry != null) {
                     coroutineContext.ensureActive()
-                    if (!entry.isDirectory && TakeoutSidecarMatcher.isSupportedMediaEntry(entry.name)) {
-                        onMediaEntry(entry.name, zis)
+                    if (!entry.isDirectory) {
+                        val safeCheck = runCatching {
+                            TakeoutSidecarMatcher.resolveSafeZipDestination(stagingDir, entry.name)
+                        }
+                        if (safeCheck.isFailure) {
+                            onUnsafeEntry(
+                                entry.name,
+                                safeCheck.exceptionOrNull()?.message ?: "Unsafe ZIP entry path"
+                            )
+                        } else if (TakeoutSidecarMatcher.isSupportedMediaEntry(entry.name)) {
+                            onMediaEntry(entry.name, zis)
+                        }
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
@@ -521,13 +760,19 @@ class TakeoutImportWorker @AssistedInject constructor(
 
     private suspend fun scanFolderSidecarsAndCount(
         treeUri: Uri,
+        stagingDir: File,
         index: TakeoutSidecarIndex,
+        onNestedZipFound: suspend (zipName: String) -> Unit,
         onMediaFound: () -> Unit
     ) {
         val root = DocumentFile.fromTreeUri(applicationContext, treeUri) ?: return
         walkDocumentTree(root, "") { relPath, doc ->
             coroutineContext.ensureActive()
             when {
+                TakeoutSidecarMatcher.isZipFileName(relPath) -> {
+                    onNestedZipFound(doc.name ?: TakeoutSidecarMatcher.leafName(relPath))
+                    scanZipSidecarsAndCount(doc.uri, stagingDir, index, onMediaFound)
+                }
                 TakeoutSidecarMatcher.isAlbumMetadataFile(relPath) -> {
                     val text = applicationContext.contentResolver.openInputStream(doc.uri)?.use {
                         readBoundedUtf8(it, MAX_JSON_BYTES)
@@ -549,13 +794,30 @@ class TakeoutImportWorker @AssistedInject constructor(
 
     private suspend fun streamFolderMedia(
         treeUri: Uri,
-        onMediaEntry: suspend (entryPath: String, docUri: Uri) -> Unit
+        stagingDir: File,
+        onNestedZipStart: suspend (zipName: String) -> Unit,
+        onUnsafeEntry: suspend (entryPath: String, reason: String) -> Unit,
+        onMediaEntry: suspend (entryPath: String, streamProvider: () -> InputStream?) -> Unit
     ) {
         val root = DocumentFile.fromTreeUri(applicationContext, treeUri) ?: return
         walkDocumentTree(root, "") { relPath, doc ->
             coroutineContext.ensureActive()
-            if (TakeoutSidecarMatcher.isSupportedMediaEntry(relPath)) {
-                onMediaEntry(relPath, doc.uri)
+            if (TakeoutSidecarMatcher.isZipFileName(relPath)) {
+                onNestedZipStart(doc.name ?: TakeoutSidecarMatcher.leafName(relPath))
+                streamZipMedia(
+                    zipUri = doc.uri,
+                    stagingDir = stagingDir,
+                    onUnsafeEntry = { innerPath, reason ->
+                        onUnsafeEntry("$relPath!/$innerPath", reason)
+                    },
+                    onMediaEntry = { innerPath, zis ->
+                        onMediaEntry("$relPath!/$innerPath") { NonClosingInputStream(zis) }
+                    }
+                )
+            } else if (TakeoutSidecarMatcher.isSupportedMediaEntry(relPath)) {
+                onMediaEntry(relPath) {
+                    applicationContext.contentResolver.openInputStream(doc.uri)
+                }
             }
         }
     }
@@ -575,6 +837,73 @@ class TakeoutImportWorker @AssistedInject constructor(
             } else if (child.isFile) {
                 onFile(relPath, child)
             }
+        }
+    }
+
+    private fun resolveUniqueDestFile(dir: File, desiredName: String): File {
+        val initial = File(dir, desiredName)
+        if (!initial.exists()) return initial
+        val dot = desiredName.lastIndexOf('.')
+        val stem = if (dot > 0) desiredName.substring(0, dot) else desiredName
+        val ext = if (dot > 0) desiredName.substring(dot) else ""
+        var index = 1
+        while (index < 10_000) {
+            val candidate = File(dir, "${stem}_$index$ext")
+            if (!candidate.exists()) return candidate
+            index++
+        }
+        return File(dir, "${stem}_${UUID.randomUUID()}$ext")
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm != null && nm.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        NOTIFICATION_CHANNEL_ID,
+                        "Google Takeout Import",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description = "Shows progress while importing Google Takeout photos and videos."
+                        setShowBadge(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                }
+            }
+        }
+    }
+
+    private fun createForegroundInfo(
+        phase: String,
+        processed: Int,
+        total: Int,
+        archiveIndex: Int,
+        totalArchives: Int,
+        itemName: String
+    ): ForegroundInfo {
+        val title = if (totalArchives > 0 && archiveIndex > 0) {
+            "Importing Takeout ($archiveIndex/$totalArchives)"
+        } else {
+            "Importing Google Takeout"
+        }
+        val text = if (total > 0) {
+            "$phase • $processed / $total • $itemName"
+        } else {
+            "$phase • $itemName"
+        }
+        val notification = NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(total.coerceAtLeast(0), processed.coerceAtLeast(0), total <= 0)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notification)
         }
     }
 
@@ -632,6 +961,8 @@ class TakeoutImportWorker @AssistedInject constructor(
 
     companion object {
         private const val TAG = "TakeoutImportWorker"
+        private const val NOTIFICATION_CHANNEL_ID = "televault_takeout_import"
+        private const val NOTIFICATION_ID = 4109
         private const val MAX_JSON_BYTES = 512 * 1024
         private const val PROGRESS_FLUSH_INTERVAL = 4
         private const val MIN_FREE_STORAGE_BYTES = 100L * 1024L * 1024L
@@ -672,6 +1003,12 @@ class TakeoutImportScheduler @Inject constructor(
     }
 
     fun pauseImport() {
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(TakeoutImportWorker.UNIQUE_WORK_NAME)
+        }
+    }
+
+    fun cancelImport() {
         runCatching {
             WorkManager.getInstance(context).cancelUniqueWork(TakeoutImportWorker.UNIQUE_WORK_NAME)
         }

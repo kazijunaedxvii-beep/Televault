@@ -13,6 +13,7 @@ object TakeoutJobStatus {
     const val IDLE = "IDLE"
     const val RUNNING = "RUNNING"
     const val PAUSED = "PAUSED"
+    const val CANCELLED = "CANCELLED"
     const val COMPLETED = "COMPLETED"
     const val FAILED = "FAILED"
 }
@@ -50,7 +51,13 @@ data class TakeoutImportJobEntity(
     val lastError: String? = null,
     val startedAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val completedAt: Long = 0L
+    val completedAt: Long = 0L,
+    val queueForCloudBackup: Boolean = false,
+    val photosImported: Int = 0,
+    val videosImported: Int = 0,
+    val albumsCreated: Int = 0,
+    val totalArchives: Int = 0,
+    val currentArchiveIndex: Int = 0
 )
 
 /**
