@@ -287,10 +287,10 @@ object MusicQueueEngine {
             val cachedFile = cloud.localCachedPath?.takeIf { it.isNotBlank() }?.let(::File)
             val hasValidOffline = cloud.isOfflinePinned && cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L
             val artPath = meta?.artworkPath?.takeIf {
-                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = false) &&
                     AudioMetadataNormalizer.isValidImageFile(File(it))
             } ?: cloud.thumbnailLocalPath?.takeIf {
-                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = true) &&
                     AudioMetadataNormalizer.isValidImageFile(File(it))
             }
             val resolvedMime = CloudHiddenFilter.inferMimeType(cloud.mimeType, cloud.originalFilename)
@@ -344,10 +344,10 @@ object MusicQueueEngine {
             val offlineFile = local.offlineFilePath?.takeIf { it.isNotBlank() }?.let(::File)
             val hasOffline = offlineFile != null && offlineFile.exists() && offlineFile.length() > 0L
             val artPath = meta?.artworkPath?.takeIf {
-                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = false) &&
                     AudioMetadataNormalizer.isValidImageFile(File(it))
             } ?: local.artworkPath?.takeIf {
-                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) &&
+                ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = false) &&
                     AudioMetadataNormalizer.isValidImageFile(File(it))
             }
             val resolvedMime = CloudHiddenFilter.inferMimeType(local.mimeType, local.displayFilename)

@@ -160,7 +160,7 @@ class AudioMetadataReader @Inject constructor(
         )
         val priorMeta = existingRoom?.takeIf { it.stableFileKey == stableKey }?.toAudioTrackMeta()
         val thumb = priorMeta?.artworkPath?.takeIf { isValidArtPath(it) }
-            ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+            ?: file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
         val durationMs = listOf(
             priorMeta?.durationMs ?: 0L,
             (file.durationSeconds * 1000L).coerceAtLeast(0L)
@@ -274,13 +274,13 @@ class AudioMetadataReader @Inject constructor(
         val cacheKey = buildVersionedKey(MediaIdentityUtils.buildAudioMetaKey(file))
         memoryCache[cacheKey]?.let { cached ->
             val resolvedArt = cached.artworkPath?.takeIf { isValidArtPath(it) }
-                ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+                ?: file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
             return if (resolvedArt != cached.artworkPath) cached.copy(artworkPath = resolvedArt) else cached
         }
         roomByFileId[file.internalId]?.let { row ->
             val meta = row.toAudioTrackMeta()
             val resolvedArt = meta.artworkPath?.takeIf { isValidArtPath(it) }
-                ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+                ?: file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
             return if (resolvedArt != meta.artworkPath) meta.copy(artworkPath = resolvedArt) else meta
         }
         return buildFallbackMeta(file)
@@ -321,7 +321,7 @@ class AudioMetadataReader @Inject constructor(
                 saveArtworkPreservingQuality(cacheKey, bytes, parsed.artworkMimeType)
             }
             ?: priorMeta?.artworkPath?.takeIf { isValidArtPath(it) }
-            ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+            ?: file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
 
         val hasHdArt = existingHdArt != null || (validArtBytes != null && savedArtPath != null)
 
@@ -571,7 +571,7 @@ class AudioMetadataReader @Inject constructor(
             val resolvedMtime = sourceFile?.lastModified() ?: file.uploadTimestamp
             val uriOrRef = sourceFile?.absolutePath ?: "cloud://${file.telegramChannelId}/${file.telegramMessageId}"
 
-            val validFallbackThumb = file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+            val validFallbackThumb = file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
             if (!forceVerify) {
                 memoryCache[cacheKey]?.let { cached ->
                     val hasValidArt = cached.artworkPath == null || isValidArtPath(cached.artworkPath)
@@ -637,7 +637,7 @@ class AudioMetadataReader @Inject constructor(
                     val storedArt = obj.optString("artworkPath").takeIf { isValidArtPath(it) }
                     val art = extractedCacheArt
                         ?: storedArt
-                        ?: file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+                        ?: file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
                     val meta = AudioTrackMeta(
                         internalId = file.internalId,
                         title = AudioMetadataNormalizer.cleanDisplayTitle(
@@ -698,7 +698,7 @@ class AudioMetadataReader @Inject constructor(
                     existingRoom.stableFileKey == stableKey
                 ) {
                     val preserved = existingRoom.toAudioTrackMeta(
-                        fallbackThumbPath = file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+                        fallbackThumbPath = file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
                     )
                     memoryCache[cacheKey] = preserved
                     return@withContext preserved
@@ -731,7 +731,7 @@ class AudioMetadataReader @Inject constructor(
                 displayFilename = file.originalFilename,
                 fallbackDurationMs = (file.durationSeconds * 1000L).coerceAtLeast(0L),
                 existingExtractedArtPath = extractedCacheArt,
-                fallbackThumbPath = file.thumbnailLocalPath?.takeIf { isValidArtPath(it) },
+                fallbackThumbPath = file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) },
                 sourceFile = sourceFile,
                 sourceUri = null,
                 priorRoomMeta = existingRoom?.takeIf { it.stableFileKey == stableKey }?.toAudioTrackMeta()
@@ -1504,7 +1504,13 @@ class AudioMetadataReader @Inject constructor(
 
     private fun isValidArtPath(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
-        if (!com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(path)) return false
+        if (!com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(path, requireAudioThumbsDir = false)) return false
+        return AudioMetadataNormalizer.isValidImageFile(File(path))
+    }
+
+    private fun isValidCloudThumbArtPath(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        if (!com.example.storage.ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(path, requireAudioThumbsDir = true)) return false
         return AudioMetadataNormalizer.isValidImageFile(File(path))
     }
 
@@ -1561,7 +1567,7 @@ class AudioMetadataReader @Inject constructor(
 
     private fun buildFallbackMeta(file: CloudFileEntity): AudioTrackMeta {
         val resolved = AudioMetadataPriorityResolver.resolve(filename = file.originalFilename)
-        val thumb = file.thumbnailLocalPath?.takeIf { isValidArtPath(it) }
+        val thumb = file.thumbnailLocalPath?.takeIf { isValidCloudThumbArtPath(it) }
         val durationMs = (file.durationSeconds * 1000L).coerceAtLeast(0L)
         val estBitrate = AudioBitrateEstimator.estimateKbps(
             fileSizeBytes = file.fileSize.takeIf { it > 0L },

@@ -305,7 +305,9 @@ class TeleVaultMasterFixesTest {
         assertTrue(track.stableArtworkCacheKey(256).startsWith("audio_art_v2_VAULT_CLOUD_track_99"))
 
         // Directory isolation check
-        assertTrue(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/data/user/0/pkg/files/audio_thumbs/t1_art.jpg"))
+        assertTrue(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/data/user/0/pkg/files/audio_thumbs/t1_art.jpg", requireAudioThumbsDir = true))
+        assertTrue(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/tmp/local_music/cover.png", requireAudioThumbsDir = false))
+        assertFalse(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/tmp/cloud_photo/thumb.png", requireAudioThumbsDir = true))
         assertFalse(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/data/user/0/pkg/files/vault_thumbs/p1_thumb.jpg"))
         assertFalse(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/storage/emulated/0/DCIM/Camera/IMG_1.jpg"))
         assertFalse(ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath("/storage/emulated/0/Pictures/photo.png"))

@@ -87,16 +87,30 @@ object ThumbnailCacheKeyBuilder {
     }
 
     /**
-     * Verifies a local artwork file path resides strictly inside TeleVault's isolated
-     * `audio_thumbs/` directory so gallery/vault photo thumbnails can never bleed into music UI.
+     * Blocks any photo/gallery/vault thumbnail directory from bleeding into music UI.
+     * When [requireAudioThumbsDir] is true (used for raw `CloudFileEntity.thumbnailLocalPath`
+     * fallbacks), the path must also reside strictly inside `audio_thumbs/`.
      */
-    fun isIsolatedAudioArtworkPath(path: String?): Boolean {
+    fun isIsolatedAudioArtworkPath(
+        path: String?,
+        requireAudioThumbsDir: Boolean = false
+    ): Boolean {
         if (path.isNullOrBlank()) return false
         val normalized = path.replace('\\', '/').lowercase(java.util.Locale.US)
-        if (!normalized.contains("/$AUDIO_THUMBS_DIR_NAME/")) return false
-        return !normalized.contains("/vault_thumbs/") &&
-            !normalized.contains("/dcim/") &&
-            !normalized.contains("/pictures/")
+        val inBlockedMediaDir = normalized.contains("/vault_thumbs/") ||
+            normalized.contains("/vault_minithumbs/") ||
+            normalized.contains("/vault_decrypted/") ||
+            normalized.contains("/vault_cache/") ||
+            normalized.contains("/dcim/") ||
+            normalized.contains("/pictures/") ||
+            normalized.contains("/movies/") ||
+            normalized.contains("/screenshots/")
+        if (inBlockedMediaDir) return false
+        return if (requireAudioThumbsDir) {
+            normalized.contains("/$AUDIO_THUMBS_DIR_NAME/")
+        } else {
+            true
+        }
     }
 
     fun buildStableThumbnailKey(

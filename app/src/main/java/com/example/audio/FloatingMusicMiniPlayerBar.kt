@@ -130,15 +130,18 @@ fun FloatingMusicMiniPlayerBar(
     }
 
     val artworkFile = remember(liveMeta?.artworkPath, activeTrack?.artworkPath, activeCloud?.thumbnailLocalPath) {
-        listOfNotNull(
+        val explicitArt = listOfNotNull(
             liveMeta?.artworkPath,
-            activeTrack?.artworkPath,
-            activeCloud?.thumbnailLocalPath
+            activeTrack?.artworkPath
         ).firstNotNullOfOrNull { path ->
-            path.takeIf { ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it) }
+            path.takeIf { ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = false) }
                 ?.let(::File)
                 ?.takeIf { it.exists() && it.length() > 0L }
         }
+        explicitArt ?: activeCloud?.thumbnailLocalPath
+            ?.takeIf { ThumbnailCacheKeyBuilder.isIsolatedAudioArtworkPath(it, requireAudioThumbsDir = true) }
+            ?.let(::File)
+            ?.takeIf { it.exists() && it.length() > 0L }
     }
 
     val durationMs = playbackState.durationMs.takeIf { it > 0L }
